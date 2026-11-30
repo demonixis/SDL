@@ -32,6 +32,7 @@
 #define XR_USE_GRAPHICS_API_METAL 1
 #include "../xr/SDL_openxr_internal.h"
 #include "../xr/SDL_openxrdyn.h"
+#include "../xr/SDL_gpu_openxr.h"
 #endif
 
 #include "../SDL_sysgpu.h"
@@ -698,6 +699,12 @@ struct MetalRenderer
     SDL_PropertiesID props;
     Uint32 allowedFramesInFlight;
 
+#ifdef HAVE_GPU_OPENXR
+    XrInstancePfns *xr;
+    XrInstance xrInstance;
+    XrSystemId xrSystemId;
+#endif
+
     MetalWindowData **claimedWindows;
     Uint32 claimedWindowCount;
     Uint32 claimedWindowCapacity;
@@ -822,6 +829,14 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     renderer->timestampCounterSet = nil;
     renderer->queue = nil;
     renderer->device = nil;
+
+#ifdef HAVE_GPU_OPENXR
+    if (renderer->xr != NULL) {
+        renderer->xr->xrDestroyInstance(renderer->xrInstance);
+        SDL_free(renderer->xr);
+        SDL_OpenXR_UnloadLibrary();
+    }
+#endif
 
     // Release properties
     SDL_DestroyProperties(renderer->props);
@@ -5585,19 +5600,127 @@ static bool METAL_SupportsTextureFormat(
 
 // Device Creation
 
-static bool METAL_PrepareDriver(SDL_VideoDevice *this, SDL_PropertiesID props)
+#ifdef HAVE_GPU_OPENXR
+static bool METAL_INTERNAL_SearchForOpenXrGpuExtension(XrExtensionProperties *found_extension)
 {
-    if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN, false)) {
+    Uint32 i, extension_count;
+    XrResult result;
+    XrExtensionProperties *extension_properties;
+
+    if (xrEnumerateInstanceExtensionProperties == NULL) {
         return false;
     }
+
+    result = xrEnumerateInstanceExtensionProperties(NULL, 0, &extension_count, NULL);
+    if (result != XR_SUCCESS || extension_count == 0) {
+        return false;
+    }
+
+    extension_properties = SDL_calloc(extension_count, sizeof(XrExtensionProperties));
+    if (extension_properties == NULL) {
+        return false;
+    }
+    for (i = 0; i < extension_count; i += 1) {
+        extension_properties[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+    }
+
+    result = xrEnumerateInstanceExtensionProperties(NULL, extension_count, &extension_count, extension_properties);
+    if (result != XR_SUCCESS) {
+        SDL_free(extension_properties);
+        return false;
+    }
+
+    for (i = 0; i < extension_count; i += 1) {
+        if (SDL_strcmp(extension_properties[i].extensionName, XR_KHR_METAL_ENABLE_EXTENSION_NAME) == 0) {
+            *found_extension = extension_properties[i];
+            SDL_free(extension_properties);
+            return true;
+        }
+    }
+
+    SDL_free(extension_properties);
+    return false;
+}
+
+static XrResult METAL_INTERNAL_GetXrMetalDevice(
+    XrInstance instance,
+    XrSystemId systemId,
+    id<MTLDevice> *outDevice)
+{
+    XrResult xrResult;
+    PFN_xrGetMetalGraphicsRequirementsKHR xrGetMetalGraphicsRequirementsKHR = NULL;
+
+    xrResult = xrGetInstanceProcAddr(
+        instance,
+        "xrGetMetalGraphicsRequirementsKHR",
+        (PFN_xrVoidFunction *)&xrGetMetalGraphicsRequirementsKHR);
+    if (xrResult != XR_SUCCESS || xrGetMetalGraphicsRequirementsKHR == NULL) {
+        SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to load xrGetMetalGraphicsRequirementsKHR");
+        return (xrResult != XR_SUCCESS) ? xrResult : XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+
+    XrGraphicsRequirementsMetalKHR graphicsRequirements;
+    SDL_zero(graphicsRequirements);
+    graphicsRequirements.type = XR_TYPE_GRAPHICS_REQUIREMENTS_METAL_KHR;
+
+    xrResult = xrGetMetalGraphicsRequirementsKHR(instance, systemId, &graphicsRequirements);
+    if (xrResult != XR_SUCCESS) {
+        SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "xrGetMetalGraphicsRequirementsKHR failed (%d)", (int)xrResult);
+        return xrResult;
+    }
+
+    if (graphicsRequirements.metalDevice == NULL) {
+        SDL_SetError("OpenXR runtime returned a NULL Metal device");
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+
+    *outDevice = (__bridge id<MTLDevice>)graphicsRequirements.metalDevice;
+    return XR_SUCCESS;
+}
+
+static void METAL_INTERNAL_FreeXRTextures(MetalTextureContainer **textures)
+{
+    if (textures == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        for (Uint32 i = 0; textures[i] != NULL; i += 1) {
+            METAL_INTERNAL_DestroyTextureContainer(textures[i]);
+        }
+    }
+    SDL_free(textures);
+}
+#endif // HAVE_GPU_OPENXR
+
+static bool METAL_PrepareDriver(SDL_VideoDevice *this, SDL_PropertiesID props)
+{
+    bool xr = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN, false);
 
     if (!SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, false) &&
         !SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB_BOOLEAN, false)) {
         return false;
     }
 
+    if (xr) {
+#ifdef HAVE_GPU_OPENXR
+        if (!SDL_OpenXR_LoadLibrary()) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Metal: Failed to load OpenXR: %s", SDL_GetError());
+            return false;
+        }
+        XrExtensionProperties gpuExtension;
+        bool hasMetalXr = METAL_INTERNAL_SearchForOpenXrGpuExtension(&gpuExtension);
+        SDL_OpenXR_UnloadLibrary();
+        if (!hasMetalXr) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Metal: OpenXR runtime does not provide " XR_KHR_METAL_ENABLE_EXTENSION_NAME);
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
+
     if (@available(macOS 10.14, iOS 13.0, tvOS 13.0, *)) {
-        return (this->Metal_CreateView != NULL);
+        return (xr || this->Metal_CreateView != NULL);
     }
     return false;
 }
@@ -5757,8 +5880,22 @@ static XrResult METAL_DestroyXRSwapchain(
     XrSwapchain swapchain,
     SDL_GPUTexture **swapchainImages)
 {
-    SDL_SetError("The metal backend does not currently support OpenXR");
+#ifdef HAVE_GPU_OPENXR
+    MetalRenderer *renderer = (MetalRenderer *)driverData;
+    if (renderer->xr == NULL) {
+        SDL_SetError("GPU device was not created with OpenXR enabled");
+        return XR_ERROR_HANDLE_INVALID;
+    }
+    METAL_Wait(driverData);
+    METAL_INTERNAL_FreeXRTextures((MetalTextureContainer **)swapchainImages);
+    return renderer->xr->xrDestroySwapchain(swapchain);
+#else
+    (void)driverData;
+    (void)swapchain;
+    (void)swapchainImages;
+    SDL_SetError("SDL not built with OpenXR support");
     return XR_ERROR_FUNCTION_UNSUPPORTED;
+#endif
 }
 
 static SDL_GPUTextureFormat* METAL_GetXRSwapchainFormats(
@@ -5766,8 +5903,89 @@ static SDL_GPUTextureFormat* METAL_GetXRSwapchainFormats(
     XrSession session,
     int *num_formats)
 {
-    SDL_SetError("The metal backend does not currently support OpenXR");
+#ifdef HAVE_GPU_OPENXR
+    MetalRenderer *renderer = (MetalRenderer *)driverData;
+    XrResult result;
+    Uint32 i, j, num_supported_formats = 0;
+
+    if (renderer->xr == NULL) {
+        SDL_SetError("GPU device was not created with OpenXR enabled");
+        return NULL;
+    }
+
+    result = renderer->xr->xrEnumerateSwapchainFormats(session, 0, &num_supported_formats, NULL);
+    if (result != XR_SUCCESS) {
+        SDL_SetError("xrEnumerateSwapchainFormats failed (%d)", (int)result);
+        return NULL;
+    }
+    if (num_supported_formats == 0) {
+        SDL_SetError("OpenXR runtime reported zero swapchain formats");
+        return NULL;
+    }
+
+    int64_t *supported_formats = SDL_stack_alloc(int64_t, num_supported_formats);
+    if (supported_formats == NULL) {
+        return NULL;
+    }
+    result = renderer->xr->xrEnumerateSwapchainFormats(session, num_supported_formats, &num_supported_formats, supported_formats);
+    if (result != XR_SUCCESS) {
+        SDL_stack_free(supported_formats);
+        SDL_SetError("xrEnumerateSwapchainFormats failed (%d)", (int)result);
+        return NULL;
+    }
+
+    SDL_GPUTextureFormat *sdl_formats = SDL_stack_alloc(SDL_GPUTextureFormat, num_supported_formats);
+    if (sdl_formats == NULL) {
+        SDL_stack_free(supported_formats);
+        return NULL;
+    }
+    Uint32 num_found_formats = 0;
+
+    for (i = 0; i < num_supported_formats; i += 1) {
+        MTLPixelFormat xrFormat = (MTLPixelFormat)supported_formats[i];
+        if (xrFormat == MTLPixelFormatInvalid) {
+            continue;
+        }
+#ifdef SDL_PLATFORM_MACOS
+        if (xrFormat == MTLPixelFormatDepth24Unorm_Stencil8) {
+            sdl_formats[num_found_formats++] = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+            continue;
+        }
+#endif
+        for (j = 1; j < SDL_GPU_TEXTUREFORMAT_MAX_ENUM_VALUE; j += 1) {
+            if (SDLToMetal_TextureFormat((SDL_GPUTextureFormat)j) == xrFormat) {
+                sdl_formats[num_found_formats++] = (SDL_GPUTextureFormat)j;
+                break;
+            }
+        }
+    }
+
+    SDL_stack_free(supported_formats);
+
+    if (num_found_formats == 0) {
+        SDL_SetError("Failed to find a swapchain format supported by both OpenXR and SDL Metal");
+        SDL_stack_free(sdl_formats);
+        return NULL;
+    }
+
+    SDL_GPUTextureFormat *retval = (SDL_GPUTextureFormat *)SDL_calloc((size_t)num_found_formats + 1, sizeof(SDL_GPUTextureFormat));
+    if (retval == NULL) {
+        SDL_stack_free(sdl_formats);
+        return NULL;
+    }
+    SDL_memcpy(retval, sdl_formats, sizeof(SDL_GPUTextureFormat) * num_found_formats);
+    retval[num_found_formats] = SDL_GPU_TEXTUREFORMAT_INVALID;
+    *num_formats = (int)num_found_formats;
+
+    SDL_stack_free(sdl_formats);
+    return retval;
+#else
+    (void)driverData;
+    (void)session;
+    (void)num_formats;
+    SDL_SetError("SDL not built with OpenXR support");
     return NULL;
+#endif
 }
 
 static XrResult METAL_CreateXRSwapchain(
@@ -5778,8 +5996,174 @@ static XrResult METAL_CreateXRSwapchain(
     XrSwapchain *swapchain,
     SDL_GPUTexture ***textures)
 {
-    SDL_SetError("The metal backend does not currently support OpenXR");
+#ifdef HAVE_GPU_OPENXR
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        XrResult result;
+        Uint32 i;
+        XrSwapchainImageMetalKHR *swapchainImages = NULL;
+        MetalTextureContainer **textureContainers = NULL;
+
+        *swapchain = XR_NULL_HANDLE;
+        *textures = NULL;
+
+        if (renderer->xr == NULL) {
+            SDL_SetError("GPU device was not created with OpenXR enabled");
+            return XR_ERROR_HANDLE_INVALID;
+        }
+
+        XrSwapchainCreateInfo createInfo = *oldCreateInfo;
+        const bool isDepth = IsDepthFormat(format);
+        const XrSwapchainUsageFlags attachment = isDepth
+            ? XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+            : XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+
+        if (!(createInfo.usageFlags & attachment) ||
+            createInfo.faceCount != 1 ||
+            createInfo.arraySize == 0 ||
+            createInfo.mipCount == 0) {
+            SDL_SetError("SDL Metal XR swapchains require 2D or 2D-array attachment targets");
+            return XR_ERROR_FEATURE_UNSUPPORTED;
+        }
+
+        SDL_GPUSampleCount sampleCount = SDL_GPU_SAMPLECOUNT_1;
+        switch (createInfo.sampleCount) {
+        case 1:
+            sampleCount = SDL_GPU_SAMPLECOUNT_1;
+            break;
+        case 2:
+            sampleCount = SDL_GPU_SAMPLECOUNT_2;
+            break;
+        case 4:
+            sampleCount = SDL_GPU_SAMPLECOUNT_4;
+            break;
+        case 8:
+            sampleCount = SDL_GPU_SAMPLECOUNT_8;
+            break;
+        default:
+            SDL_SetError("Unsupported OpenXR swapchain sampleCount (%u)", createInfo.sampleCount);
+            return XR_ERROR_FEATURE_UNSUPPORTED;
+        }
+
+        if (sampleCount > SDL_GPU_SAMPLECOUNT_1 &&
+            createInfo.arraySize > 1 &&
+            !renderer->supportsMultiviewMSAA) {
+            SDL_SetError("Multisampled multi-layer OpenXR swapchains require multiview MSAA support");
+            return XR_ERROR_FEATURE_UNSUPPORTED;
+        }
+
+        MTLPixelFormat metalFormat = SDLToMetal_TextureFormat(format);
+        if (metalFormat == MTLPixelFormatInvalid) {
+            SDL_SetError("Unsupported SDL_GPUTextureFormat (%d) for Metal OpenXR swapchain", (int)format);
+            return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+        }
+
+        createInfo.format = (int64_t)metalFormat;
+
+        result = renderer->xr->xrCreateSwapchain(session, &createInfo, swapchain);
+        if (result != XR_SUCCESS) {
+            return result;
+        }
+
+        Uint32 numImages = 0;
+        result = renderer->xr->xrEnumerateSwapchainImages(*swapchain, 0, &numImages, NULL);
+        if (result != XR_SUCCESS || numImages == 0) {
+            if (result == XR_SUCCESS) {
+                result = XR_ERROR_RUNTIME_FAILURE;
+            }
+            goto fail;
+        }
+
+        swapchainImages = (XrSwapchainImageMetalKHR *)SDL_calloc(numImages, sizeof(XrSwapchainImageMetalKHR));
+        textureContainers = (MetalTextureContainer **)SDL_calloc((size_t)numImages + 1, sizeof(MetalTextureContainer *));
+        if (swapchainImages == NULL || textureContainers == NULL) {
+            result = XR_ERROR_OUT_OF_MEMORY;
+            goto fail;
+        }
+
+        for (i = 0; i < numImages; i += 1) {
+            swapchainImages[i].type = XR_TYPE_SWAPCHAIN_IMAGE_METAL_KHR;
+        }
+
+        result = renderer->xr->xrEnumerateSwapchainImages(
+            *swapchain,
+            numImages,
+            &numImages,
+            (XrSwapchainImageBaseHeader *)swapchainImages);
+        if (result != XR_SUCCESS) {
+            goto fail;
+        }
+
+        SDL_GPUTextureUsageFlags sdlUsage = isDepth
+            ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
+            : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        if (createInfo.usageFlags & XR_SWAPCHAIN_USAGE_SAMPLED_BIT) {
+            sdlUsage |= SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        }
+        if (createInfo.usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) {
+            sdlUsage |= SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        }
+
+        for (i = 0; i < numImages; i += 1) {
+            id<MTLTexture> mtlTex = (__bridge id<MTLTexture>)swapchainImages[i].texture;
+            if (mtlTex == nil) {
+                SDL_SetError("OpenXR runtime returned a NULL MTLTexture for swapchain image %u", i);
+                result = XR_ERROR_RUNTIME_FAILURE;
+                goto fail;
+            }
+
+            bool isArrayTex = (createInfo.arraySize > 1) || (mtlTex.textureType == MTLTextureType2DArray);
+            if (@available(macOS 10.14, iOS 14.0, tvOS 16.0, *)) {
+                if (mtlTex.textureType == MTLTextureType2DMultisampleArray) {
+                    isArrayTex = true;
+                }
+            }
+
+            SDL_GPUTextureCreateInfo texCreateInfo;
+            SDL_zero(texCreateInfo);
+            texCreateInfo.type = isArrayTex ? SDL_GPU_TEXTURETYPE_2D_ARRAY : SDL_GPU_TEXTURETYPE_2D;
+            texCreateInfo.format = format;
+            texCreateInfo.usage = sdlUsage;
+            texCreateInfo.width = createInfo.width;
+            texCreateInfo.height = createInfo.height;
+            texCreateInfo.layer_count_or_depth = createInfo.arraySize;
+            texCreateInfo.num_levels = createInfo.mipCount;
+            texCreateInfo.sample_count = sampleCount;
+
+            textureContainers[i] = METAL_INTERNAL_CreateExternalTextureContainer(
+                renderer,
+                mtlTex,
+                &texCreateInfo);
+            if (textureContainers[i] == NULL) {
+                result = XR_ERROR_RUNTIME_FAILURE;
+                goto fail;
+            }
+        }
+
+        *textures = (SDL_GPUTexture **)textureContainers;
+        SDL_free(swapchainImages);
+        return XR_SUCCESS;
+
+    fail:
+        METAL_INTERNAL_FreeXRTextures(textureContainers);
+        SDL_free(swapchainImages);
+        if (*swapchain != XR_NULL_HANDLE) {
+            renderer->xr->xrDestroySwapchain(*swapchain);
+            *swapchain = XR_NULL_HANDLE;
+        }
+        *textures = NULL;
+        return result;
+    }
+#else
+    (void)driverData;
+    (void)session;
+    (void)oldCreateInfo;
+    (void)format;
+    (void)swapchain;
+    (void)textures;
+    SDL_SetError("SDL not built with OpenXR support");
     return XR_ERROR_FUNCTION_UNSUPPORTED;
+#endif
 }
 
 static SDL_GPUTexture *METAL_GetXRSwapchainFoveationTexture(
@@ -5796,8 +6180,33 @@ static XrResult METAL_CreateXRSession(
     const XrSessionCreateInfo *createinfo,
     XrSession *session)
 {
-    SDL_SetError("The metal backend does not currently support OpenXR");
+#ifdef HAVE_GPU_OPENXR
+    MetalRenderer *renderer = (MetalRenderer *)driverData;
+    if (renderer->xr == NULL) {
+        SDL_SetError("GPU device was not created with OpenXR enabled");
+        return XR_ERROR_HANDLE_INVALID;
+    }
+
+    const void *XR_MAY_ALIAS currentNextPtr = createinfo->next;
+
+    XrGraphicsBindingMetalKHR graphicsBinding;
+    SDL_zero(graphicsBinding);
+    graphicsBinding.type = XR_TYPE_GRAPHICS_BINDING_METAL_KHR;
+    graphicsBinding.next = currentNextPtr;
+    graphicsBinding.commandQueue = (__bridge void *)renderer->queue;
+
+    XrSessionCreateInfo sessionCreateInfo = *createinfo;
+    sessionCreateInfo.systemId = renderer->xrSystemId;
+    sessionCreateInfo.next = &graphicsBinding;
+
+    return renderer->xr->xrCreateSession(renderer->xrInstance, &sessionCreateInfo, session);
+#else
+    (void)driverData;
+    (void)createinfo;
+    (void)session;
+    SDL_SetError("SDL not built with OpenXR support");
     return XR_ERROR_FUNCTION_UNSUPPORTED;
+#endif
 }
 
 #include "af_frame_timing.h"
@@ -5824,12 +6233,60 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         }
 
         // Create or adopt the Metal device and command queue
-        void *externalDevicePtr = SDL_GetPointerProperty(
-            props,
-            SDL_PROP_GPU_DEVICE_CREATE_METAL_DEVICE_POINTER,
-            NULL);
-        if (externalDevicePtr != NULL) {
-            device = (__bridge id<MTLDevice>)externalDevicePtr;
+#ifdef HAVE_GPU_OPENXR
+        bool xr = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN, false);
+        XrInstance *xrInstanceOut = SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_INSTANCE_POINTER, NULL);
+        XrSystemId *xrSystemIdOut = SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_SYSTEM_ID_POINTER, NULL);
+        XrInstancePfns *xrPfns = NULL;
+        XrInstance xrInstanceHandle = XR_NULL_HANDLE;
+        XrSystemId xrSystemIdHandle = XR_NULL_SYSTEM_ID;
+
+        if (xr) {
+            XrExtensionProperties gpuExtension;
+
+            if (xrInstanceOut == NULL) {
+                SDL_SetError("You must specify an out pointer for the OpenXR instance");
+                return NULL;
+            }
+            if (xrSystemIdOut == NULL) {
+                SDL_SetError("You must specify an out pointer for the OpenXR system ID");
+                return NULL;
+            }
+            if (!SDL_OpenXR_LoadLibrary()) {
+                return NULL;
+            }
+            if (!METAL_INTERNAL_SearchForOpenXrGpuExtension(&gpuExtension)) {
+                SDL_SetError("The OpenXR runtime does not provide " XR_KHR_METAL_ENABLE_EXTENSION_NAME);
+                SDL_OpenXR_UnloadLibrary();
+                return NULL;
+            }
+            if (!SDL_OPENXR_INTERNAL_GPUInitOpenXR(debugMode, gpuExtension, props, xrInstanceOut, xrSystemIdOut, &xrPfns)) {
+                SDL_OpenXR_UnloadLibrary();
+                return NULL;
+            }
+
+            xrInstanceHandle = *xrInstanceOut;
+            xrSystemIdHandle = *xrSystemIdOut;
+
+            if (METAL_INTERNAL_GetXrMetalDevice(xrInstanceHandle, xrSystemIdHandle, &device) != XR_SUCCESS) {
+                xrPfns->xrDestroyInstance(xrInstanceHandle);
+                SDL_free(xrPfns);
+                SDL_OpenXR_UnloadLibrary();
+                *xrInstanceOut = XR_NULL_HANDLE;
+                *xrSystemIdOut = XR_NULL_SYSTEM_ID;
+                return NULL;
+            }
+        }
+#endif // HAVE_GPU_OPENXR
+
+        if (device == NULL) {
+            void *externalDevicePtr = SDL_GetPointerProperty(
+                props,
+                SDL_PROP_GPU_DEVICE_CREATE_METAL_DEVICE_POINTER,
+                NULL);
+            if (externalDevicePtr != NULL) {
+                device = (__bridge id<MTLDevice>)externalDevicePtr;
+            }
         }
 #ifdef SDL_PLATFORM_MACOS
         if (device == NULL && preferLowPower) {
@@ -5845,6 +6302,15 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         if (device == NULL) {
             device = MTLCreateSystemDefaultDevice();
             if (device == NULL) {
+#ifdef HAVE_GPU_OPENXR
+                if (xrPfns != NULL) {
+                    xrPfns->xrDestroyInstance(xrInstanceHandle);
+                    SDL_free(xrPfns);
+                    SDL_OpenXR_UnloadLibrary();
+                    *xrInstanceOut = XR_NULL_HANDLE;
+                    *xrSystemIdOut = XR_NULL_SYSTEM_ID;
+                }
+#endif
                 SDL_SetError("Failed to create Metal device");
                 return NULL;
             }
@@ -5874,6 +6340,15 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
 #endif
 
         if (!hasHardwareSupport) {
+#ifdef HAVE_GPU_OPENXR
+            if (xrPfns != NULL) {
+                xrPfns->xrDestroyInstance(xrInstanceHandle);
+                SDL_free(xrPfns);
+                SDL_OpenXR_UnloadLibrary();
+                *xrInstanceOut = XR_NULL_HANDLE;
+                *xrSystemIdOut = XR_NULL_SYSTEM_ID;
+            }
+#endif
             SDL_SetError("Device does not meet the hardware requirements for SDL_GPU Metal");
             return NULL;
         }
@@ -5883,6 +6358,11 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
 
         renderer->device = device;
         renderer->queue = [device newCommandQueue];
+#ifdef HAVE_GPU_OPENXR
+        renderer->xr = xrPfns;
+        renderer->xrInstance = xrInstanceHandle;
+        renderer->xrSystemId = xrSystemIdHandle;
+#endif
 
         renderer->props = SDL_CreateProperties();
         SDL_SetBooleanProperty(
