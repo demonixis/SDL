@@ -180,6 +180,7 @@ static const IID D3D_IID_ID3D12CommandAllocator = { 0x6102dee4, 0xaf59, 0x4b09, 
 static const IID D3D_IID_ID3D12CommandList = { 0x7116d91c, 0xe7e4, 0x47ce, { 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5 } };
 static const IID D3D_IID_ID3D12GraphicsCommandList = { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
 static const IID D3D_IID_ID3D12GraphicsCommandList1 = { 0x553103fb, 0x1fe7, 0x4557, { 0xbb, 0x38, 0x94, 0x6d, 0x7d, 0x0e, 0x7c, 0xa7 } };
+static const IID D3D_IID_ID3D12GraphicsCommandList5 = { 0x55050859, 0x4024, 0x474c, { 0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea } };
 static const IID D3D_IID_ID3D12Fence = { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 } };
 static const IID D3D_IID_ID3D12RootSignature = { 0xc54a6b66, 0x72df, 0x4ee8, { 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 } };
 static const IID D3D_IID_ID3D12CommandSignature = { 0xc36a797c, 0xec80, 0x4f0a, { 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1 } };
@@ -974,6 +975,7 @@ struct D3D12Renderer
     D3D12_VIEW_INSTANCING_TIER viewInstancingTier;
     Uint32 maxMultiviewViews;
     bool supportsMultiviewMSAA;
+    SDL_GPUFoveationCapabilities foveationCaps;
     SDL_PropertiesID props;
     Uint32 allowedFramesInFlight;
 
@@ -1081,6 +1083,7 @@ struct D3D12CommandBuffer
     ID3D12CommandAllocator *commandAllocator;
     ID3D12GraphicsCommandList *graphicsCommandList;
     ID3D12GraphicsCommandList1 *graphicsCommandList1;
+    ID3D12GraphicsCommandList5 *graphicsCommandList5;
     D3D12Fence *inFlightFence;
     bool autoReleaseFence;
     D3D12CommandBufferTimingSlot *timingSlot;
@@ -1106,6 +1109,7 @@ struct D3D12CommandBuffer
     Uint32 renderPassLayerCount;
     Uint32 activeViewportCount;
     bool renderPassUsesViewInstanceMask;
+    bool renderPassUsesVRS;
     D3D12GraphicsPipeline *currentGraphicsPipeline;
     D3D12ComputePipeline *currentComputePipeline;
 
@@ -1914,6 +1918,9 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     if (!commandBuffer) {
         return;
     }
+    if (commandBuffer->graphicsCommandList5) {
+        ID3D12GraphicsCommandList5_Release(commandBuffer->graphicsCommandList5);
+    }
     if (commandBuffer->graphicsCommandList1) {
         ID3D12GraphicsCommandList1_Release(commandBuffer->graphicsCommandList1);
     }
@@ -2251,7 +2258,9 @@ static D3D12_RESOURCE_STATES D3D12_INTERNAL_DefaultTextureResourceState(
 {
     // NOTE: order matters here!
 
-    if (usageFlags & SDL_GPU_TEXTUREUSAGE_SAMPLER) {
+    if (usageFlags & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) {
+        return D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE;
+    } else if (usageFlags & SDL_GPU_TEXTUREUSAGE_SAMPLER) {
         return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     } else if (usageFlags & SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ) {
         return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
@@ -3990,6 +3999,7 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     pipeline->header.num_fragment_storage_buffers = fragShader->numStorageBuffers;
     pipeline->header.num_fragment_uniform_buffers = fragShader->numUniformBuffers;
     pipeline->header.view_mask = viewMask;
+    pipeline->header.enable_foveation = createinfo->target_info.enable_foveation;
 
     SDL_SetAtomicInt(&pipeline->referenceCount, 0);
 
@@ -5233,13 +5243,15 @@ static bool D3D12_INTERNAL_BeginRenderPass(
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
     const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo,
-    Uint32 viewMask)
+    Uint32 viewMask,
+    SDL_GPUTexture *foveationMap)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
     const Uint32 requiredLayers = (viewMask != 0) ? SDL_GPU_ViewMaskRequiredLayers(viewMask) : 1;
     const bool isLayered = (requiredLayers > 1);
     const bool isSparseMask = (viewMask != 0) && (viewMask != ((1u << requiredLayers) - 1u));
+    D3D12Texture *foveationTexture = NULL;
 
     if (viewMask != 0) {
         if (renderer->device2 == NULL || renderer->maxMultiviewViews == 0 ||
@@ -5252,6 +5264,20 @@ static bool D3D12_INTERNAL_BeginRenderPass(
             SDL_SetError("Sparse multiview view_mask requires ID3D12GraphicsCommandList1");
             return false;
         }
+    }
+
+    if (foveationMap != NULL) {
+        D3D12TextureContainer *mapContainer = (D3D12TextureContainer *)foveationMap;
+        if (renderer->foveationCaps.method != SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE ||
+            d3d12CommandBuffer->graphicsCommandList5 == NULL) {
+            SDL_SetError("D3D12 Variable Rate Shading Tier 2 is not available on this device");
+            return false;
+        }
+        if (mapContainer->activeTexture == NULL || mapContainer->activeTexture->resource == NULL) {
+            SDL_SetError("foveation_map has no active D3D12 resource");
+            return false;
+        }
+        foveationTexture = mapContainer->activeTexture;
     }
 
     Uint32 framebufferWidth = SDL_MAX_UINT32;
@@ -5481,11 +5507,27 @@ static bool D3D12_INTERNAL_BeginRenderPass(
     d3d12CommandBuffer->renderPassLayerCount = requiredLayers;
     d3d12CommandBuffer->activeViewportCount = (viewMask != 0) ? SDL_min(requiredLayers, (Uint32)MAX_VIEWPORT_COUNT) : 1;
     d3d12CommandBuffer->renderPassUsesViewInstanceMask = isSparseMask;
+    d3d12CommandBuffer->renderPassUsesVRS = (foveationTexture != NULL);
 
     if (isSparseMask) {
         ID3D12GraphicsCommandList1_SetViewInstanceMask(
             d3d12CommandBuffer->graphicsCommandList1,
             viewMask);
+    }
+
+    if (foveationTexture != NULL) {
+        static const D3D12_SHADING_RATE_COMBINER kVrsCombiners[2] = {
+            D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+            D3D12_SHADING_RATE_COMBINER_OVERRIDE
+        };
+        D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, foveationTexture);
+        ID3D12GraphicsCommandList5_RSSetShadingRate(
+            d3d12CommandBuffer->graphicsCommandList5,
+            D3D12_SHADING_RATE_1X1,
+            kVrsCombiners);
+        ID3D12GraphicsCommandList5_RSSetShadingRateImage(
+            d3d12CommandBuffer->graphicsCommandList5,
+            foveationTexture->resource);
     }
 
     ID3D12GraphicsCommandList_OMSetRenderTargets(
@@ -5548,7 +5590,8 @@ static void D3D12_BeginRenderPass(
         colorTargetInfos,
         numColorTargets,
         depthStencilTargetInfo,
-        0);
+        0,
+        NULL);
 }
 
 static bool D3D12_BeginRenderPassEx(
@@ -5560,7 +5603,8 @@ static bool D3D12_BeginRenderPassEx(
         createinfo->color_target_infos,
         createinfo->num_color_targets,
         createinfo->depth_stencil_target_info,
-        createinfo->view_mask);
+        createinfo->view_mask,
+        createinfo->foveation_map);
 }
 
 static void D3D12_INTERNAL_TrackUniformBuffer(
@@ -6511,6 +6555,18 @@ static void D3D12_EndRenderPass(
 
         d3d12CommandBuffer->depthStencilTextureSubresource = NULL;
     }
+
+    if (d3d12CommandBuffer->renderPassUsesVRS &&
+        d3d12CommandBuffer->graphicsCommandList5 != NULL) {
+        ID3D12GraphicsCommandList5_RSSetShadingRateImage(
+            d3d12CommandBuffer->graphicsCommandList5,
+            NULL);
+        ID3D12GraphicsCommandList5_RSSetShadingRate(
+            d3d12CommandBuffer->graphicsCommandList5,
+            D3D12_SHADING_RATE_1X1,
+            NULL);
+    }
+    d3d12CommandBuffer->renderPassUsesVRS = false;
 
     if (d3d12CommandBuffer->renderPassUsesViewInstanceMask &&
         d3d12CommandBuffer->graphicsCommandList1 != NULL) {
@@ -8554,6 +8610,13 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
             (void **)&commandBuffer->graphicsCommandList1))) {
         commandBuffer->graphicsCommandList1 = NULL;
     }
+    commandBuffer->graphicsCommandList5 = NULL;
+    if (FAILED(ID3D12GraphicsCommandList_QueryInterface(
+            commandList,
+            D3D_GUID(D3D_IID_ID3D12GraphicsCommandList5),
+            (void **)&commandBuffer->graphicsCommandList5))) {
+        commandBuffer->graphicsCommandList5 = NULL;
+    }
 
     commandBuffer->renderer = renderer;
     commandBuffer->inFlightFence = NULL;
@@ -9557,6 +9620,19 @@ static bool D3D12_SupportsTextureFormat(
         return false;
     }
 
+    if (usage & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) {
+        const SDL_GPUFoveationCapabilities *caps = &renderer->foveationCaps;
+        const SDL_GPUTextureUsageFlags allowedUsage =
+            SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP |
+            (caps->supports_compute_write ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE : 0);
+        if (caps->method != SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE ||
+            format != SDL_GPU_TEXTUREFORMAT_R8_UINT ||
+            type != SDL_GPU_TEXTURETYPE_2D ||
+            (usage & ~allowedUsage) != 0) {
+            return false;
+        }
+    }
+
     // Are the usage flags supported?
     if ((usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) && !(formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) {
         return false;
@@ -9632,9 +9708,81 @@ static bool D3D12_GetFoveationCapabilities(
     SDL_GPURenderer *driverData,
     SDL_GPUFoveationCapabilities *capabilities)
 {
-    (void)driverData;
-    SDL_zerop(capabilities);
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    *capabilities = renderer->foveationCaps;
     return true;
+}
+
+static SDL_GPURasterizationRateMap *D3D12_CreateRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    const SDL_GPURasterizationRateMapCreateInfo *createinfo)
+{
+    (void)driverData;
+    (void)createinfo;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Direct3D 12");
+    return NULL;
+}
+
+static void D3D12_ReleaseRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map)
+{
+    (void)driverData;
+    (void)map;
+}
+
+static bool D3D12_GetRasterizationRateMapPhysicalSize(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    Uint32 *width,
+    Uint32 *height)
+{
+    (void)driverData;
+    (void)map;
+    (void)layer;
+    (void)width;
+    (void)height;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Direct3D 12");
+    return false;
+}
+
+static bool D3D12_GetRasterizationRateMapParameterData(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    void *data,
+    size_t *size,
+    size_t *alignment)
+{
+    (void)driverData;
+    (void)map;
+    (void)data;
+    (void)size;
+    (void)alignment;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Direct3D 12");
+    return false;
+}
+
+static bool D3D12_MapRasterizationRateCoordinates(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    bool screen_to_physical,
+    float x,
+    float y,
+    float *out_x,
+    float *out_y)
+{
+    (void)driverData;
+    (void)map;
+    (void)layer;
+    (void)screen_to_physical;
+    (void)x;
+    (void)y;
+    (void)out_x;
+    (void)out_y;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Direct3D 12");
+    return false;
 }
 
 static void D3D12_INTERNAL_InitBlitResources(
@@ -11126,6 +11274,56 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
                     renderer->maxMultiviewViews = D3D12_MAX_VIEW_INSTANCE_COUNT;
                     renderer->supportsMultiviewMSAA = true;
                 }
+            }
+        }
+    }
+
+    SDL_zero(renderer->foveationCaps);
+    if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_FOVEATION_BOOLEAN, true)) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS6 options6;
+        SDL_zero(options6);
+        if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(
+                renderer->device,
+                D3D12_FEATURE_D3D12_OPTIONS6,
+                &options6,
+                sizeof(options6))) &&
+            options6.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_2 &&
+            options6.ShadingRateImageTileSize > 0) {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT vrsFormatSupport = {
+                DXGI_FORMAT_R8_UINT,
+                D3D12_FORMAT_SUPPORT1_NONE,
+                D3D12_FORMAT_SUPPORT2_NONE
+            };
+            if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(
+                    renderer->device,
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    &vrsFormatSupport,
+                    sizeof(vrsFormatSupport))) &&
+                (vrsFormatSupport.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D)) {
+                const Uint16 baseMask =
+                    (Uint16)((1u << SDL_GPU_SHADINGRATE_1X1) |
+                             (1u << SDL_GPU_SHADINGRATE_1X2) |
+                             (1u << SDL_GPU_SHADINGRATE_2X1) |
+                             (1u << SDL_GPU_SHADINGRATE_2X2));
+                const Uint16 additional1xMask =
+                    (Uint16)((1u << SDL_GPU_SHADINGRATE_2X4) |
+                             (1u << SDL_GPU_SHADINGRATE_4X2) |
+                             (1u << SDL_GPU_SHADINGRATE_4X4));
+                renderer->foveationCaps.method = SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE;
+                renderer->foveationCaps.map_format = SDL_GPU_TEXTUREFORMAT_R8_UINT;
+                renderer->foveationCaps.tile_width = options6.ShadingRateImageTileSize;
+                renderer->foveationCaps.tile_height = options6.ShadingRateImageTileSize;
+                renderer->foveationCaps.max_layers = 1;
+                renderer->foveationCaps.supports_layered_map = false;
+                renderer->foveationCaps.supports_dynamic_update = true;
+                renderer->foveationCaps.supports_compute_write =
+                    (vrsFormatSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+                renderer->foveationCaps.rate_mask[SDL_GPU_SAMPLECOUNT_1] =
+                    (Uint16)(baseMask | (options6.AdditionalShadingRatesSupported ? additional1xMask : 0));
+                renderer->foveationCaps.rate_mask[SDL_GPU_SAMPLECOUNT_2] =
+                    (Uint16)(baseMask | (options6.AdditionalShadingRatesSupported ? (1u << SDL_GPU_SHADINGRATE_2X4) : 0));
+                renderer->foveationCaps.rate_mask[SDL_GPU_SAMPLECOUNT_4] = baseMask;
+                renderer->foveationCaps.rate_mask[SDL_GPU_SAMPLECOUNT_8] = 0;
             }
         }
     }

@@ -1379,3 +1379,8 @@ SDL_DYNAPI_PROC(SDL_GPURenderPass*,SDL_BeginGPURenderPassEx,(SDL_GPUCommandBuffe
 SDL_DYNAPI_PROC(void,SDL_SetGPUViewports,(SDL_GPURenderPass *a,const SDL_GPUViewport *b,Uint32 c),(a,b,c),)
 SDL_DYNAPI_PROC(void,SDL_SetGPUScissors,(SDL_GPURenderPass *a,const SDL_Rect *b,Uint32 c),(a,b,c),)
 SDL_DYNAPI_PROC(bool,SDL_GetGPUFoveationCapabilities,(SDL_GPUDevice *a,SDL_GPUFoveationCapabilities *b),(a,b),return)
+SDL_DYNAPI_PROC(SDL_GPURasterizationRateMap*,SDL_CreateGPURasterizationRateMap,(SDL_GPUDevice *a,const SDL_GPURasterizationRateMapCreateInfo *b),(a,b),return)
+SDL_DYNAPI_PROC(void,SDL_ReleaseGPURasterizationRateMap,(SDL_GPUDevice *a,SDL_GPURasterizationRateMap *b),(a,b),)
+SDL_DYNAPI_PROC(bool,SDL_GetGPURasterizationRateMapPhysicalSize,(SDL_GPUDevice *a,SDL_GPURasterizationRateMap *b,Uint32 c,Uint32 *d,Uint32 *e),(a,b,c,d,e),return)
+SDL_DYNAPI_PROC(bool,SDL_GetGPURasterizationRateMapParameterData,(SDL_GPUDevice *a,SDL_GPURasterizationRateMap *b,void *c,size_t *d,size_t *e),(a,b,c,d,e),return)
+SDL_DYNAPI_PROC(bool,SDL_MapGPURasterizationRateCoordinates,(SDL_GPUDevice *a,SDL_GPURasterizationRateMap *b,Uint32 c,bool d,float e,float f,float *g,float *h),(a,b,c,d,e,f,g,h),return)

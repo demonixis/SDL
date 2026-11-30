@@ -136,6 +136,7 @@ static bool VULKAN_INTERNAL_QueryDensityMap(
     out->caps.tile_width = tile.width;
     out->caps.tile_height = tile.height;
     out->caps.supports_layered_map = map.maxArrayLayers >= 2;
+    out->caps.max_layers = out->caps.supports_layered_map ? (Uint8)SDL_min(map.maxArrayLayers, 32u) : 1u;
     out->supportsDynamic = density.fragmentDensityMapDynamic != VK_FALSE;
     out->supportsDeferred = hasDensityMap2 && density2.fragmentDensityMapDeferred != VK_FALSE;
     out->caps.supports_dynamic_update = out->supportsDynamic || out->supportsDeferred;

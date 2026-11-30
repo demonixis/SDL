@@ -139,6 +139,13 @@ typedef struct ComputePipelineCommonHeader
     Uint32 numUniformBuffers;
 } ComputePipelineCommonHeader;
 
+typedef struct RasterizationRateMapCommonHeader
+{
+    Uint32 screen_width;
+    Uint32 screen_height;
+    Uint32 num_layers;
+} RasterizationRateMapCommonHeader;
+
 typedef struct BlitFragmentUniforms
 {
     // texcoord space
@@ -1246,6 +1253,38 @@ struct SDL_GPUDevice
         SDL_GPURenderer *driverData,
         SDL_GPUFoveationCapabilities *capabilities);
 
+    SDL_GPURasterizationRateMap *(*CreateRasterizationRateMap)(
+        SDL_GPURenderer *driverData,
+        const SDL_GPURasterizationRateMapCreateInfo *createinfo);
+
+    void (*ReleaseRasterizationRateMap)(
+        SDL_GPURenderer *driverData,
+        SDL_GPURasterizationRateMap *map);
+
+    bool (*GetRasterizationRateMapPhysicalSize)(
+        SDL_GPURenderer *driverData,
+        SDL_GPURasterizationRateMap *map,
+        Uint32 layer,
+        Uint32 *width,
+        Uint32 *height);
+
+    bool (*GetRasterizationRateMapParameterData)(
+        SDL_GPURenderer *driverData,
+        SDL_GPURasterizationRateMap *map,
+        void *data,
+        size_t *size,
+        size_t *alignment);
+
+    bool (*MapRasterizationRateCoordinates)(
+        SDL_GPURenderer *driverData,
+        SDL_GPURasterizationRateMap *map,
+        Uint32 layer,
+        bool screen_to_physical,
+        float x,
+        float y,
+        float *out_x,
+        float *out_y);
+
     // Opaque pointer for the Driver
     SDL_GPURenderer *driverData;
 
@@ -1373,7 +1412,12 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(GetTimestampQueryResultsNS, name)          \
     ASSIGN_DRIVER_FUNC(SupportsTextureFormat, name)         \
     ASSIGN_DRIVER_FUNC(SupportsSampleCount, name)           \
-    ASSIGN_DRIVER_FUNC(GetFoveationCapabilities, name)
+    ASSIGN_DRIVER_FUNC(GetFoveationCapabilities, name)      \
+    ASSIGN_DRIVER_FUNC(CreateRasterizationRateMap, name)    \
+    ASSIGN_DRIVER_FUNC(ReleaseRasterizationRateMap, name)   \
+    ASSIGN_DRIVER_FUNC(GetRasterizationRateMapPhysicalSize, name)  \
+    ASSIGN_DRIVER_FUNC(GetRasterizationRateMapParameterData, name) \
+    ASSIGN_DRIVER_FUNC(MapRasterizationRateCoordinates, name)
 
 typedef struct SDL_GPUBootstrap
 {

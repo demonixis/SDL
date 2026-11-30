@@ -5793,6 +5793,78 @@ static bool WEBGPU_GetFoveationCapabilities(
     return true;
 }
 
+static SDL_GPURasterizationRateMap *WEBGPU_CreateRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    const SDL_GPURasterizationRateMapCreateInfo *createinfo)
+{
+    (void)driverData;
+    (void)createinfo;
+    SDL_SetError("Parametric rasterization rate maps are not supported on WebGPU");
+    return NULL;
+}
+
+static void WEBGPU_ReleaseRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map)
+{
+    (void)driverData;
+    (void)map;
+}
+
+static bool WEBGPU_GetRasterizationRateMapPhysicalSize(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    Uint32 *width,
+    Uint32 *height)
+{
+    (void)driverData;
+    (void)map;
+    (void)layer;
+    (void)width;
+    (void)height;
+    SDL_SetError("Parametric rasterization rate maps are not supported on WebGPU");
+    return false;
+}
+
+static bool WEBGPU_GetRasterizationRateMapParameterData(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    void *data,
+    size_t *size,
+    size_t *alignment)
+{
+    (void)driverData;
+    (void)map;
+    (void)data;
+    (void)size;
+    (void)alignment;
+    SDL_SetError("Parametric rasterization rate maps are not supported on WebGPU");
+    return false;
+}
+
+static bool WEBGPU_MapRasterizationRateCoordinates(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    bool screen_to_physical,
+    float x,
+    float y,
+    float *out_x,
+    float *out_y)
+{
+    (void)driverData;
+    (void)map;
+    (void)layer;
+    (void)screen_to_physical;
+    (void)x;
+    (void)y;
+    (void)out_x;
+    (void)out_y;
+    SDL_SetError("Parametric rasterization rate maps are not supported on WebGPU");
+    return false;
+}
+
 static void WEBGPU_DownloadFromBuffer(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUBufferRegion *source, const SDL_GPUTransferBufferLocation *destination)
 {
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;

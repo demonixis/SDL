@@ -7612,6 +7612,78 @@ static bool VULKAN_GetFoveationCapabilities(
     return true;
 }
 
+static SDL_GPURasterizationRateMap *VULKAN_CreateRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    const SDL_GPURasterizationRateMapCreateInfo *createinfo)
+{
+    (void)driverData;
+    (void)createinfo;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Vulkan");
+    return NULL;
+}
+
+static void VULKAN_ReleaseRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map)
+{
+    (void)driverData;
+    (void)map;
+}
+
+static bool VULKAN_GetRasterizationRateMapPhysicalSize(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    Uint32 *width,
+    Uint32 *height)
+{
+    (void)driverData;
+    (void)map;
+    (void)layer;
+    (void)width;
+    (void)height;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Vulkan");
+    return false;
+}
+
+static bool VULKAN_GetRasterizationRateMapParameterData(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    void *data,
+    size_t *size,
+    size_t *alignment)
+{
+    (void)driverData;
+    (void)map;
+    (void)data;
+    (void)size;
+    (void)alignment;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Vulkan");
+    return false;
+}
+
+static bool VULKAN_MapRasterizationRateCoordinates(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    bool screen_to_physical,
+    float x,
+    float y,
+    float *out_x,
+    float *out_y)
+{
+    (void)driverData;
+    (void)map;
+    (void)layer;
+    (void)screen_to_physical;
+    (void)x;
+    (void)y;
+    (void)out_x;
+    (void)out_y;
+    SDL_SetError("Parametric rasterization rate maps are not supported on Vulkan");
+    return false;
+}
+
 static SDL_GPUTexture *VULKAN_CreateTexture(
     SDL_GPURenderer *driverData,
     const SDL_GPUTextureCreateInfo *createinfo)

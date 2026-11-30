@@ -567,6 +567,12 @@ typedef struct MetalTimestampQueryPool
     id sampleBuffer; /* id<MTLCounterSampleBuffer> */
 } MetalTimestampQueryPool;
 
+typedef struct MetalRasterizationRateMap
+{
+    RasterizationRateMapCommonHeader header;
+    id handle; /* id<MTLRasterizationRateMap> */
+} MetalRasterizationRateMap;
+
 typedef struct MetalCommandBuffer
 {
     CommandBufferCommonHeader common;
@@ -684,6 +690,7 @@ struct MetalRenderer
     Uint32 maxMultiviewViews;
     bool supportsMultiviewMSAA;
     Uint32 maxViewports;
+    SDL_GPUFoveationCapabilities foveationCaps;
 
     bool debugMode;
     SDL_PropertiesID props;
@@ -1340,6 +1347,7 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
         result->header.num_fragment_storage_buffers = fragmentShader->numStorageBuffers;
         result->header.num_fragment_storage_textures = fragmentShader->numStorageTextures;
         result->header.view_mask = viewMask;
+        result->header.enable_foveation = createinfo->target_info.enable_foveation;
         return (SDL_GPUGraphicsPipeline *)result;
     }
 }
@@ -1628,9 +1636,187 @@ static bool METAL_GetFoveationCapabilities(
     SDL_GPURenderer *driverData,
     SDL_GPUFoveationCapabilities *capabilities)
 {
-    (void)driverData;
-    SDL_zerop(capabilities);
+    MetalRenderer *renderer = (MetalRenderer *)driverData;
+    *capabilities = renderer->foveationCaps;
     return true;
+}
+
+static SDL_GPURasterizationRateMap *METAL_CreateRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    const SDL_GPURasterizationRateMapCreateInfo *createinfo)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        if (renderer->foveationCaps.method != SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP) {
+            SET_STRING_ERROR_AND_RETURN("Metal rasterization rate maps are not enabled on this device", NULL);
+        }
+
+        if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+            MTLRasterizationRateMapDescriptor *descriptor =
+                [MTLRasterizationRateMapDescriptor
+                    rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(
+                                                                     createinfo->screen_width,
+                                                                     createinfo->screen_height,
+                                                                     0)];
+            if (descriptor == nil) {
+                SET_STRING_ERROR_AND_RETURN("Failed to create MTLRasterizationRateMapDescriptor", NULL);
+            }
+
+            if (createinfo->props != 0) {
+                const char *debugName = SDL_GetStringProperty(
+                    createinfo->props,
+                    SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_NAME_STRING,
+                    NULL);
+                if (debugName != NULL) {
+                    descriptor.label = @(debugName);
+                }
+            }
+
+            for (Uint32 i = 0; i < createinfo->num_layers; i += 1) {
+                const SDL_GPURasterizationRateLayerInfo *layerInfo = &createinfo->layers[i];
+                MTLSize sampleCount = MTLSizeMake(
+                    layerInfo->num_horizontal_rates,
+                    layerInfo->num_vertical_rates,
+                    0);
+                MTLRasterizationRateLayerDescriptor *layerDesc =
+                    [[MTLRasterizationRateLayerDescriptor alloc]
+                        initWithSampleCount:sampleCount
+                                 horizontal:layerInfo->horizontal_rates
+                                   vertical:layerInfo->vertical_rates];
+                if (layerDesc == nil) {
+                    SET_STRING_ERROR_AND_RETURN("Failed to create MTLRasterizationRateLayerDescriptor", NULL);
+                }
+                [descriptor setLayer:layerDesc atIndex:i];
+            }
+
+            id<MTLRasterizationRateMap> mtlMap =
+                [renderer->device newRasterizationRateMapWithDescriptor:descriptor];
+            if (mtlMap == nil) {
+                SET_STRING_ERROR_AND_RETURN("Failed to compile MTLRasterizationRateMap", NULL);
+            }
+
+            MetalRasterizationRateMap *map =
+                (MetalRasterizationRateMap *)SDL_calloc(1, sizeof(MetalRasterizationRateMap));
+            if (map == NULL) {
+                return NULL;
+            }
+
+            map->header.screen_width = (Uint32)mtlMap.screenSize.width;
+            map->header.screen_height = (Uint32)mtlMap.screenSize.height;
+            map->header.num_layers = (Uint32)mtlMap.layerCount;
+            map->handle = mtlMap;
+            return (SDL_GPURasterizationRateMap *)map;
+        }
+
+        SET_STRING_ERROR_AND_RETURN("Metal rasterization rate maps require macOS 10.15.4 / iOS 13.0 / tvOS 16.0 or newer", NULL);
+    }
+}
+
+static void METAL_ReleaseRasterizationRateMap(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map)
+{
+    (void)driverData;
+    @autoreleasepool {
+        MetalRasterizationRateMap *metalMap = (MetalRasterizationRateMap *)map;
+        metalMap->handle = nil;
+        SDL_free(metalMap);
+    }
+}
+
+static bool METAL_GetRasterizationRateMapPhysicalSize(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    Uint32 *width,
+    Uint32 *height)
+{
+    MetalRenderer *renderer = (MetalRenderer *)driverData;
+    (void)renderer;
+    @autoreleasepool {
+        if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+            MetalRasterizationRateMap *metalMap = (MetalRasterizationRateMap *)map;
+            id<MTLRasterizationRateMap> mtlMap = (id<MTLRasterizationRateMap>)metalMap->handle;
+            MTLSize phys = [mtlMap physicalSizeForLayer:layer];
+            if (width != NULL) {
+                *width = (Uint32)phys.width;
+            }
+            if (height != NULL) {
+                *height = (Uint32)phys.height;
+            }
+            return true;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal rasterization rate maps are unavailable on this OS version", false);
+    }
+}
+
+static bool METAL_GetRasterizationRateMapParameterData(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    void *data,
+    size_t *size,
+    size_t *alignment)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+            MetalRasterizationRateMap *metalMap = (MetalRasterizationRateMap *)map;
+            id<MTLRasterizationRateMap> mtlMap = (id<MTLRasterizationRateMap>)metalMap->handle;
+            MTLSizeAndAlign pba = mtlMap.parameterBufferSizeAndAlign;
+            if (alignment != NULL) {
+                *alignment = (size_t)pba.align;
+            }
+            if (data == NULL) {
+                *size = (size_t)pba.size;
+                return true;
+            }
+            if (*size < (size_t)pba.size) {
+                *size = (size_t)pba.size;
+                SET_STRING_ERROR_AND_RETURN("Destination buffer is too small for rasterization rate map parameter data", false);
+            }
+            if (pba.size == 0) {
+                *size = 0;
+                return true;
+            }
+            id<MTLBuffer> staging =
+                [renderer->device newBufferWithLength:pba.size options:MTLResourceStorageModeShared];
+            if (staging == nil) {
+                SET_STRING_ERROR_AND_RETURN("Failed to allocate staging buffer for rasterization rate map parameter data", false);
+            }
+            [mtlMap copyParameterDataToBuffer:staging offset:0];
+            SDL_memcpy(data, staging.contents, (size_t)pba.size);
+            *size = (size_t)pba.size;
+            return true;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal rasterization rate maps are unavailable on this OS version", false);
+    }
+}
+
+static bool METAL_MapRasterizationRateCoordinates(
+    SDL_GPURenderer *driverData,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    bool screen_to_physical,
+    float x,
+    float y,
+    float *out_x,
+    float *out_y)
+{
+    MetalRenderer *renderer = (MetalRenderer *)driverData;
+    (void)renderer;
+    @autoreleasepool {
+        if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+            MetalRasterizationRateMap *metalMap = (MetalRasterizationRateMap *)map;
+            id<MTLRasterizationRateMap> mtlMap = (id<MTLRasterizationRateMap>)metalMap->handle;
+            MTLCoordinate2D mapped = screen_to_physical
+                ? [mtlMap mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(x, y) forLayer:layer]
+                : [mtlMap mapPhysicalToScreenCoordinates:MTLCoordinate2DMake(x, y) forLayer:layer];
+            *out_x = mapped.x;
+            *out_y = mapped.y;
+            return true;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal rasterization rate maps are unavailable on this OS version", false);
+    }
 }
 
 static SDL_GPUTexture *METAL_CreateTexture(
@@ -2621,7 +2807,8 @@ static bool METAL_INTERNAL_BeginRenderPass(
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
     const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo,
-    Uint32 viewMask)
+    Uint32 viewMask,
+    SDL_GPURasterizationRateMap *rasterizationRateMap)
 {
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
@@ -2634,11 +2821,26 @@ static bool METAL_INTERNAL_BeginRenderPass(
         SDL_FColor blendConstants;
         const Uint32 requiredLayers = (viewMask != 0) ? SDL_GPU_ViewMaskRequiredLayers(viewMask) : 1;
         const bool isLayered = (requiredLayers > 1);
+        MetalRasterizationRateMap *metalRrm = (MetalRasterizationRateMap *)rasterizationRateMap;
 
         if (viewMask != 0 && (renderer->maxMultiviewViews == 0 || requiredLayers > renderer->maxMultiviewViews)) {
             SDL_SetError("Render pass view_mask requires %u views, but Metal device supports at most %u",
                          requiredLayers, renderer->maxMultiviewViews);
             return false;
+        }
+
+        if (metalRrm != NULL) {
+            if (renderer->foveationCaps.method != SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP ||
+                metalRrm->handle == nil) {
+                SDL_SetError("Metal rasterization rate map is not available on this device");
+                return false;
+            }
+            if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+                passDescriptor.rasterizationRateMap = (id<MTLRasterizationRateMap>)metalRrm->handle;
+            } else {
+                SDL_SetError("Metal rasterization rate maps are unavailable on this OS version");
+                return false;
+            }
         }
 
         if (isLayered) {
@@ -2800,32 +3002,38 @@ static bool METAL_INTERNAL_BeginRenderPass(
             }
         }
 
-        // The viewport cannot be larger than the smallest target.
-        for (Uint32 i = 0; i < numColorTargets; i += 1) {
-            MetalTextureContainer *container = (MetalTextureContainer *)colorTargetInfos[i].texture;
-            Uint32 w = container->header.info.width >> colorTargetInfos[i].mip_level;
-            Uint32 h = container->header.info.height >> colorTargetInfos[i].mip_level;
+        if (metalRrm != NULL) {
+            // Metal rasterization rate map viewports and scissors operate in logical screen space.
+            vpWidth = metalRrm->header.screen_width;
+            vpHeight = metalRrm->header.screen_height;
+        } else {
+            // The viewport cannot be larger than the smallest target.
+            for (Uint32 i = 0; i < numColorTargets; i += 1) {
+                MetalTextureContainer *container = (MetalTextureContainer *)colorTargetInfos[i].texture;
+                Uint32 w = container->header.info.width >> colorTargetInfos[i].mip_level;
+                Uint32 h = container->header.info.height >> colorTargetInfos[i].mip_level;
 
-            if (w < vpWidth) {
-                vpWidth = w;
+                if (w < vpWidth) {
+                    vpWidth = w;
+                }
+
+                if (h < vpHeight) {
+                    vpHeight = h;
+                }
             }
 
-            if (h < vpHeight) {
-                vpHeight = h;
-            }
-        }
+            if (depthStencilTargetInfo != NULL) {
+                MetalTextureContainer *container = (MetalTextureContainer *)depthStencilTargetInfo->texture;
+                Uint32 w = container->header.info.width >> depthStencilTargetInfo->mip_level;
+                Uint32 h = container->header.info.height >> depthStencilTargetInfo->mip_level;
 
-        if (depthStencilTargetInfo != NULL) {
-            MetalTextureContainer *container = (MetalTextureContainer *)depthStencilTargetInfo->texture;
-            Uint32 w = container->header.info.width >> depthStencilTargetInfo->mip_level;
-            Uint32 h = container->header.info.height >> depthStencilTargetInfo->mip_level;
+                if (w < vpWidth) {
+                    vpWidth = w;
+                }
 
-            if (w < vpWidth) {
-                vpWidth = w;
-            }
-
-            if (h < vpHeight) {
-                vpHeight = h;
+                if (h < vpHeight) {
+                    vpHeight = h;
+                }
             }
         }
 
@@ -2871,7 +3079,8 @@ static void METAL_BeginRenderPass(
         colorTargetInfos,
         numColorTargets,
         depthStencilTargetInfo,
-        0);
+        0,
+        NULL);
 }
 
 static bool METAL_BeginRenderPassEx(
@@ -2883,7 +3092,8 @@ static bool METAL_BeginRenderPassEx(
         createinfo->color_target_infos,
         createinfo->num_color_targets,
         createinfo->depth_stencil_target_info,
-        createinfo->view_mask);
+        createinfo->view_mask,
+        createinfo->rasterization_rate_map);
 }
 
 static void METAL_BindGraphicsPipeline(
@@ -5483,6 +5693,49 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         renderer->maxMultiviewViews = METAL_INTERNAL_MaxMultiviewViews(renderer->device);
         renderer->supportsMultiviewMSAA =
             (renderer->maxMultiviewViews > 0) && METAL_INTERNAL_SupportsMultisampleArray(renderer->device);
+        SDL_zero(renderer->foveationCaps);
+        if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_FOVEATION_BOOLEAN, true)) {
+            if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+                Uint32 maxRrmLayers = 0;
+                const Uint32 maxProbeLayers = SDL_max(renderer->maxMultiviewViews, 1u);
+                for (Uint32 lc = 1; lc <= maxProbeLayers && lc <= 32u; lc += 1) {
+                    if ([renderer->device supportsRasterizationRateMapWithLayerCount:lc]) {
+                        maxRrmLayers = lc;
+                    } else {
+                        break;
+                    }
+                }
+                if (maxRrmLayers > 0) {
+                    float unitRate = 1.0f;
+                    MTLRasterizationRateLayerDescriptor *probeLayer =
+                        [[MTLRasterizationRateLayerDescriptor alloc]
+                            initWithSampleCount:MTLSizeMake(1, 1, 0)
+                                     horizontal:&unitRate
+                                       vertical:&unitRate];
+                    MTLRasterizationRateMapDescriptor *probeDesc =
+                        [MTLRasterizationRateMapDescriptor
+                            rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(64, 64, 0)];
+                    if (probeLayer != nil && probeDesc != nil) {
+                        [probeDesc setLayer:probeLayer atIndex:0];
+                        id<MTLRasterizationRateMap> probeMap =
+                            [renderer->device newRasterizationRateMapWithDescriptor:probeDesc];
+                        if (probeMap != nil) {
+                            MTLSize gran = probeMap.physicalGranularity;
+                            renderer->foveationCaps.method = SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP;
+                            renderer->foveationCaps.map_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+                            renderer->foveationCaps.tile_width = (Uint32)gran.width;
+                            renderer->foveationCaps.tile_height = (Uint32)gran.height;
+                            renderer->foveationCaps.max_layers = (Uint8)maxRrmLayers;
+                            renderer->foveationCaps.supports_layered_map = (maxRrmLayers >= 2);
+                            renderer->foveationCaps.supports_dynamic_update = true;
+                            renderer->foveationCaps.supports_compute_write = false;
+                            renderer->foveationCaps.supports_offset = false;
+                            renderer->foveationCaps.supports_subsampled_attachments = false;
+                        }
+                    }
+                }
+            }
+        }
         SDL_SetNumberProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER,

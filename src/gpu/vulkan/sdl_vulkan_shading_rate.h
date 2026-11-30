@@ -131,6 +131,7 @@ static bool VULKAN_INTERNAL_QueryShadingRate(
     out->caps.tile_width = texel.width;
     out->caps.tile_height = texel.height;
     out->caps.supports_layered_map = limits.layeredShadingRateAttachments && image.maxArrayLayers >= 2;
+    out->caps.max_layers = out->caps.supports_layered_map ? (Uint8)SDL_min(image.maxArrayLayers, 32u) : 1u;
     out->caps.supports_dynamic_update = true;
     out->caps.supports_compute_write = computeWritable;
     SDL_memcpy(out->caps.rate_mask, masks, sizeof(masks));

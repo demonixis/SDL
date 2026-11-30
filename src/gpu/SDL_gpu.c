@@ -802,6 +802,10 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
                     deviceProps,
                     SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_HEIGHT_NUMBER,
                     (Sint64)result->foveation_caps.tile_height);
+                SDL_SetNumberProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_MAX_LAYERS_NUMBER,
+                    (Sint64)result->foveation_caps.max_layers);
                 SDL_SetBooleanProperty(
                     deviceProps,
                     SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN,
@@ -890,6 +894,184 @@ bool SDL_GetGPUFoveationCapabilities(
 
     *capabilities = device->foveation_caps;
     return true;
+}
+
+SDL_GPURasterizationRateMap *SDL_CreateGPURasterizationRateMap(
+    SDL_GPUDevice *device,
+    const SDL_GPURasterizationRateMapCreateInfo *createinfo)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    CHECK_PARAM(createinfo == NULL) {
+        SDL_InvalidParamError("createinfo");
+        return NULL;
+    }
+
+    if (device->foveation_caps.method != SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP ||
+        device->CreateRasterizationRateMap == NULL) {
+        SDL_SetError("Parametric rasterization rate maps are not supported on this GPU device");
+        return NULL;
+    }
+
+    if (createinfo->screen_width == 0 || createinfo->screen_height == 0) {
+        SDL_SetError("Rasterization rate map screen_width and screen_height must be >= 1");
+        return NULL;
+    }
+
+    if (createinfo->layers == NULL || createinfo->num_layers == 0) {
+        SDL_SetError("Rasterization rate map requires at least one layer descriptor");
+        return NULL;
+    }
+
+    if (createinfo->num_layers > device->foveation_caps.max_layers) {
+        SDL_SetError("Rasterization rate map num_layers (%u) exceeds device limit (%u)",
+                     createinfo->num_layers, (Uint32)device->foveation_caps.max_layers);
+        return NULL;
+    }
+
+    for (Uint32 i = 0; i < createinfo->num_layers; i += 1) {
+        const SDL_GPURasterizationRateLayerInfo *layer = &createinfo->layers[i];
+        if (layer->horizontal_rates == NULL || layer->num_horizontal_rates == 0 ||
+            layer->vertical_rates == NULL || layer->num_vertical_rates == 0) {
+            SDL_SetError("Rasterization rate map layer %u requires non-empty horizontal and vertical rate arrays", i);
+            return NULL;
+        }
+        for (Uint32 j = 0; j < layer->num_horizontal_rates; j += 1) {
+            const float r = layer->horizontal_rates[j];
+            if (SDL_isnan(r) || SDL_isinf(r) || r < 0.0f || r > 1.0f) {
+                SDL_SetError("Rasterization rate map layer %u horizontal rate %u is out of range [0.0, 1.0]", i, j);
+                return NULL;
+            }
+        }
+        for (Uint32 j = 0; j < layer->num_vertical_rates; j += 1) {
+            const float r = layer->vertical_rates[j];
+            if (SDL_isnan(r) || SDL_isinf(r) || r < 0.0f || r > 1.0f) {
+                SDL_SetError("Rasterization rate map layer %u vertical rate %u is out of range [0.0, 1.0]", i, j);
+                return NULL;
+            }
+        }
+    }
+
+    return device->CreateRasterizationRateMap(device->driverData, createinfo);
+}
+
+void SDL_ReleaseGPURasterizationRateMap(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map)
+{
+    CHECK_DEVICE_MAGIC(device, );
+
+    if (map == NULL) {
+        return;
+    }
+
+    if (device->ReleaseRasterizationRateMap != NULL) {
+        device->ReleaseRasterizationRateMap(device->driverData, map);
+    }
+}
+
+bool SDL_GetGPURasterizationRateMapPhysicalSize(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    Uint32 *width,
+    Uint32 *height)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(map == NULL) {
+        SDL_InvalidParamError("map");
+        return false;
+    }
+
+    const RasterizationRateMapCommonHeader *header = (const RasterizationRateMapCommonHeader *)map;
+    if (layer >= header->num_layers) {
+        SDL_SetError("Rasterization rate map layer %u out of range (num_layers=%u)", layer, header->num_layers);
+        return false;
+    }
+
+    if (device->GetRasterizationRateMapPhysicalSize == NULL) {
+        SDL_SetError("Parametric rasterization rate maps are not supported on this GPU device");
+        return false;
+    }
+
+    return device->GetRasterizationRateMapPhysicalSize(device->driverData, map, layer, width, height);
+}
+
+bool SDL_GetGPURasterizationRateMapParameterData(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map,
+    void *data,
+    size_t *size,
+    size_t *alignment)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(map == NULL) {
+        SDL_InvalidParamError("map");
+        return false;
+    }
+
+    CHECK_PARAM(size == NULL) {
+        SDL_InvalidParamError("size");
+        return false;
+    }
+
+    if (device->GetRasterizationRateMapParameterData == NULL) {
+        SDL_SetError("Parametric rasterization rate maps are not supported on this GPU device");
+        return false;
+    }
+
+    return device->GetRasterizationRateMapParameterData(device->driverData, map, data, size, alignment);
+}
+
+bool SDL_MapGPURasterizationRateCoordinates(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    bool screen_to_physical,
+    float x,
+    float y,
+    float *out_x,
+    float *out_y)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(map == NULL) {
+        SDL_InvalidParamError("map");
+        return false;
+    }
+
+    CHECK_PARAM(out_x == NULL) {
+        SDL_InvalidParamError("out_x");
+        return false;
+    }
+
+    CHECK_PARAM(out_y == NULL) {
+        SDL_InvalidParamError("out_y");
+        return false;
+    }
+
+    const RasterizationRateMapCommonHeader *header = (const RasterizationRateMapCommonHeader *)map;
+    if (layer >= header->num_layers) {
+        SDL_SetError("Rasterization rate map layer %u out of range (num_layers=%u)", layer, header->num_layers);
+        return false;
+    }
+
+    if (device->MapRasterizationRateCoordinates == NULL) {
+        SDL_SetError("Parametric rasterization rate maps are not supported on this GPU device");
+        return false;
+    }
+
+    return device->MapRasterizationRateCoordinates(
+        device->driverData,
+        map,
+        layer,
+        screen_to_physical,
+        x,
+        y,
+        out_x,
+        out_y);
 }
 
 void *SDL_GetGPUPipelineCacheData(SDL_GPUDevice *device, size_t *size)
@@ -2092,6 +2274,7 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
     SDL_GPUTexture *foveation_map = createinfo ? createinfo->foveation_map : NULL;
     const SDL_GPUFoveationOffset *foveation_offsets = createinfo ? createinfo->foveation_offsets : NULL;
     const Uint32 num_foveation_offsets = createinfo ? createinfo->num_foveation_offsets : 0;
+    SDL_GPURasterizationRateMap *rasterization_rate_map = createinfo ? createinfo->rasterization_rate_map : NULL;
 
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
@@ -2197,9 +2380,93 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
         }
     }
 
+    if (foveation_map != NULL && rasterization_rate_map != NULL) {
+        SDL_SetError("foveation_map and rasterization_rate_map are mutually exclusive");
+        return NULL;
+    }
+
     if (foveation_map == NULL && (foveation_offsets != NULL || num_foveation_offsets > 0)) {
         SDL_SetError("foveation_offsets requires a non-NULL foveation_map");
         return NULL;
+    }
+
+    if (rasterization_rate_map != NULL) {
+        const SDL_GPUFoveationCapabilities *caps = &COMMAND_BUFFER_DEVICE->foveation_caps;
+        const RasterizationRateMapCommonHeader *rrmHeader = (const RasterizationRateMapCommonHeader *)rasterization_rate_map;
+        Uint32 maxPhysWidth = 0;
+        Uint32 maxPhysHeight = 0;
+
+        if (caps->method != SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP ||
+            COMMAND_BUFFER_DEVICE->GetRasterizationRateMapPhysicalSize == NULL) {
+            SDL_SetError("Foveated render passes with a rasterization_rate_map are not supported on this GPU device");
+            return NULL;
+        }
+        if (num_color_targets == 0 && depth_stencil_target_info == NULL) {
+            SDL_SetError("Foveated render pass requires at least one color or depth-stencil target");
+            return NULL;
+        }
+        if (rrmHeader->num_layers < required_layers) {
+            SDL_SetError("rasterization_rate_map layer count (%u) is less than required render pass layers (%u)",
+                         rrmHeader->num_layers, required_layers);
+            return NULL;
+        }
+        for (Uint32 l = 0; l < required_layers; l += 1) {
+            Uint32 pw = 0;
+            Uint32 ph = 0;
+            if (!COMMAND_BUFFER_DEVICE->GetRasterizationRateMapPhysicalSize(
+                    COMMAND_BUFFER_DEVICE->driverData,
+                    rasterization_rate_map,
+                    l,
+                    &pw,
+                    &ph)) {
+                return NULL;
+            }
+            maxPhysWidth = SDL_max(maxPhysWidth, pw);
+            maxPhysHeight = SDL_max(maxPhysHeight, ph);
+        }
+        for (Uint32 i = 0; i < num_color_targets; i += 1) {
+            if (color_target_infos[i].texture == NULL) {
+                SDL_InvalidParamError("color_target_infos[i].texture");
+                return NULL;
+            }
+            const TextureCommonHeader *texHeader = (const TextureCommonHeader *)color_target_infos[i].texture;
+            const Uint32 w = SDL_max(1u, texHeader->info.width >> color_target_infos[i].mip_level);
+            const Uint32 h = SDL_max(1u, texHeader->info.height >> color_target_infos[i].mip_level);
+            if (w < maxPhysWidth || h < maxPhysHeight) {
+                SDL_SetError("Color target %u dimensions (%ux%u) are smaller than rasterization_rate_map physical size (%ux%u)",
+                             i, w, h, maxPhysWidth, maxPhysHeight);
+                return NULL;
+            }
+            if (color_target_infos[i].store_op == SDL_GPU_STOREOP_RESOLVE ||
+                color_target_infos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
+                if (color_target_infos[i].resolve_texture == NULL) {
+                    SDL_InvalidParamError("color_target_infos[i].resolve_texture");
+                    return NULL;
+                }
+                const TextureCommonHeader *resolveHeader = (const TextureCommonHeader *)color_target_infos[i].resolve_texture;
+                const Uint32 rw = SDL_max(1u, resolveHeader->info.width >> color_target_infos[i].resolve_mip_level);
+                const Uint32 rh = SDL_max(1u, resolveHeader->info.height >> color_target_infos[i].resolve_mip_level);
+                if (rw < maxPhysWidth || rh < maxPhysHeight) {
+                    SDL_SetError("Resolve target %u dimensions (%ux%u) are smaller than rasterization_rate_map physical size (%ux%u)",
+                                 i, rw, rh, maxPhysWidth, maxPhysHeight);
+                    return NULL;
+                }
+            }
+        }
+        if (depth_stencil_target_info != NULL) {
+            if (depth_stencil_target_info->texture == NULL) {
+                SDL_InvalidParamError("depth_stencil_target_info->texture");
+                return NULL;
+            }
+            const TextureCommonHeader *depthHeader = (const TextureCommonHeader *)depth_stencil_target_info->texture;
+            const Uint32 w = SDL_max(1u, depthHeader->info.width >> depth_stencil_target_info->mip_level);
+            const Uint32 h = SDL_max(1u, depthHeader->info.height >> depth_stencil_target_info->mip_level);
+            if (w < maxPhysWidth || h < maxPhysHeight) {
+                SDL_SetError("Depth-stencil target dimensions (%ux%u) are smaller than rasterization_rate_map physical size (%ux%u)",
+                             w, h, maxPhysWidth, maxPhysHeight);
+                return NULL;
+            }
+        }
     }
 
     if (foveation_map != NULL) {
@@ -2437,7 +2704,7 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
     if (COMMAND_BUFFER_DEVICE->debug_mode) {
         commandBufferHeader->render_pass.in_progress = true;
         commandBufferHeader->render_pass.view_mask = view_mask;
-        commandBufferHeader->render_pass.foveated = (foveation_map != NULL);
+        commandBufferHeader->render_pass.foveated = (foveation_map != NULL || rasterization_rate_map != NULL);
         commandBufferHeader->render_pass.max_viewport_width = SDL_MAX_UINT32;
         commandBufferHeader->render_pass.max_viewport_height = SDL_MAX_UINT32;
 
@@ -2457,6 +2724,11 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
             commandBufferHeader->render_pass.max_viewport_height = SDL_min(commandBufferHeader->render_pass.max_viewport_height, textureHeader->info.height);
         } else {
             commandBufferHeader->render_pass.depth_stencil_target = NULL;
+        }
+        if (rasterization_rate_map != NULL) {
+            const RasterizationRateMapCommonHeader *rrmHeader = (const RasterizationRateMapCommonHeader *)rasterization_rate_map;
+            commandBufferHeader->render_pass.max_viewport_width = rrmHeader->screen_width;
+            commandBufferHeader->render_pass.max_viewport_height = rrmHeader->screen_height;
         }
     }
 

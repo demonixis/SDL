@@ -655,6 +655,22 @@ typedef struct SDL_GPUFence SDL_GPUFence;
 typedef struct SDL_GPUTimestampQueryPool SDL_GPUTimestampQueryPool;
 
 /**
+ * An opaque handle representing a parametric rasterization rate map used for
+ * foveated rendering on backends reporting
+ * `SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP` (such as Apple Metal).
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPURasterizationRateMap
+ * \sa SDL_ReleaseGPURasterizationRateMap
+ * \sa SDL_GetGPURasterizationRateMapPhysicalSize
+ * \sa SDL_GetGPURasterizationRateMapParameterData
+ * \sa SDL_MapGPURasterizationRateCoordinates
+ * \sa SDL_GPURenderPassCreateInfo
+ */
+typedef struct SDL_GPURasterizationRateMap SDL_GPURasterizationRateMap;
+
+/**
  * Sentinel query index passed to SDL_SetGPUNextPassTimestamps() to omit either
  * the begin or end timestamp sample for a pass.
  *
@@ -2298,10 +2314,53 @@ typedef struct SDL_GPUFoveationCapabilities
     bool supports_compute_write;          /**< true if SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP can be combined with SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE. */
     bool supports_offset;                 /**< true if per-view pixel offsets (foveation_offsets) can shift a static foveation map per frame without re-uploading. */
     bool supports_subsampled_attachments; /**< true if subsampled fragment density map attachments are supported. */
-    Uint8 padding1;
+    Uint8 max_layers;                     /**< Maximum supported layers for a layered foveation map or rasterization rate map (0 if unavailable). */
     Uint8 padding2;
     Uint8 padding3;
 } SDL_GPUFoveationCapabilities;
+
+/**
+ * A structure specifying the horizontal and vertical quality rate profiles for
+ * one layer of a parametric rasterization rate map.
+ *
+ * Each sample is a normalized quality rate in `[0.0, 1.0]` spaced uniformly
+ * across the logical screen axis (first sample at the left/top edge, last
+ * sample at the right/bottom edge). Backends may round requested rates up to
+ * the nearest hardware-supported granularity, never down.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_GPURasterizationRateMapCreateInfo
+ * \sa SDL_CreateGPURasterizationRateMap
+ */
+typedef struct SDL_GPURasterizationRateLayerInfo
+{
+    const float *horizontal_rates; /**< Array of num_horizontal_rates horizontal quality rates in [0.0, 1.0]. */
+    Uint32 num_horizontal_rates;   /**< Number of horizontal zone samples (must be >= 1). */
+    const float *vertical_rates;   /**< Array of num_vertical_rates vertical quality rates in [0.0, 1.0]. */
+    Uint32 num_vertical_rates;     /**< Number of vertical zone samples (must be >= 1). */
+} SDL_GPURasterizationRateLayerInfo;
+
+/**
+ * A structure specifying the parameters of a parametric rasterization rate map
+ * created with SDL_CreateGPURasterizationRateMap().
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPURasterizationRateMap
+ * \sa SDL_GPURasterizationRateLayerInfo
+ * \sa SDL_GPURenderPassCreateInfo
+ */
+typedef struct SDL_GPURasterizationRateMapCreateInfo
+{
+    Uint32 screen_width;                             /**< Logical screen-space width in pixels (must be >= 1). */
+    Uint32 screen_height;                            /**< Logical screen-space height in pixels (must be >= 1). */
+    const SDL_GPURasterizationRateLayerInfo *layers; /**< Array of per-layer rate profiles (1 for single-view, N for multiview). */
+    Uint32 num_layers;                               /**< Number of layers in the layers array (must be >= 1 and <= SDL_GPUFoveationCapabilities::max_layers). */
+    SDL_PropertiesID props;                          /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
+} SDL_GPURasterizationRateMapCreateInfo;
+
+#define SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_NAME_STRING "SDL.gpu.rasterizationratemap.create.name"
 
 /**
  * A structure specifying the parameters of a render pass begun with
@@ -2323,10 +2382,20 @@ typedef struct SDL_GPUFoveationCapabilities
  * (`num_foveation_offsets > 1`) requires a layered `SDL_GPU_TEXTURETYPE_2D_ARRAY`
  * `foveation_map`.
  *
+ * Alternatively, on devices reporting
+ * `SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP`, `rasterization_rate_map`
+ * enables variable rasterization rate rendering (mutually exclusive with
+ * `foveation_map`). Bound graphics pipelines must have `enable_foveation` set
+ * to true, all attachments must be at least as large as the map's physical
+ * size across the active views, the map must have at least as many layers as
+ * the pass requires, and viewports/scissors operate in the map's logical
+ * screen space (`screen_width` x `screen_height`).
+ *
  * \since This struct is available since SDL 3.5.0.
  *
  * \sa SDL_BeginGPURenderPassEx
  * \sa SDL_GetGPUFoveationCapabilities
+ * \sa SDL_CreateGPURasterizationRateMap
  * \sa SDL_GPUColorTargetInfo
  * \sa SDL_GPUDepthStencilTargetInfo
  * \sa SDL_GPUFoveationOffset
@@ -2340,6 +2409,7 @@ typedef struct SDL_GPURenderPassCreateInfo
     SDL_GPUTexture *foveation_map;                                   /**< Optional foveation map texture (created with SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) for foveated rendering, or NULL. */
     const SDL_GPUFoveationOffset *foveation_offsets;                 /**< Optional array of per-view pixel offsets shifting foveation_map for eye-tracked foveated rendering, or NULL. */
     Uint32 num_foveation_offsets;                                    /**< Number of elements in foveation_offsets (0, 1, or matching the view count of the render pass). */
+    SDL_GPURasterizationRateMap *rasterization_rate_map;             /**< Optional parametric rasterization rate map for variable rasterization rate rendering (mutually exclusive with foveation_map), or NULL. */
     SDL_PropertiesID props;                                          /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
 } SDL_GPURenderPassCreateInfo;
 
@@ -2906,10 +2976,16 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  *
  * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_WIDTH_NUMBER` and
  * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_HEIGHT_NUMBER`: Pixel dimensions of
- * one foveation map texel (0 when unavailable).
+ * one foveation map texel or physical rasterization granularity (0 when
+ * unavailable).
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_MAX_LAYERS_NUMBER`: Maximum supported
+ * layer count for a layered foveation map or rasterization rate map (0 when
+ * unavailable).
  *
  * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN`: True if foveation map
- * contents can be updated per frame for eye-tracked foveated rendering.
+ * contents or rasterization rate maps can be updated per frame for eye-tracked
+ * foveated rendering.
  *
  * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_OFFSET_BOOLEAN`: True if per-view pixel
  * offsets (`foveation_offsets`) can shift a static foveation map without
@@ -2946,6 +3022,7 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_METHOD_NUMBER          "SDL.gpu.device.cap.foveation_method"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_WIDTH_NUMBER      "SDL.gpu.device.cap.foveation_tile_width"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_HEIGHT_NUMBER     "SDL.gpu.device.cap.foveation_tile_height"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_MAX_LAYERS_NUMBER      "SDL.gpu.device.cap.foveation_max_layers"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN        "SDL.gpu.device.cap.foveation_dynamic"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_OFFSET_BOOLEAN         "SDL.gpu.device.cap.foveation_offset"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN  "SDL.gpu.device.cap.foveation_compute_write"
@@ -2973,6 +3050,157 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUFoveationCapabilities(
     SDL_GPUDevice *device,
     SDL_GPUFoveationCapabilities *capabilities);
+
+/**
+ * Creates a parametric rasterization rate map for variable rasterization rate
+ * foveated rendering.
+ *
+ * Requires a device reporting `SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP`
+ * from SDL_GetGPUFoveationCapabilities(). The returned map can be attached to
+ * a render pass via `SDL_GPURenderPassCreateInfo::rasterization_rate_map`.
+ *
+ * Optional properties in `createinfo->props`:
+ * - `SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_NAME_STRING`: a debug label for
+ *   the rasterization rate map.
+ *
+ * \param device a GPU context.
+ * \param createinfo a struct describing the logical screen size and per-layer
+ *                   quality rate profiles. Must not be NULL.
+ * \returns a rasterization rate map handle on success, or NULL on failure;
+ *          call SDL_GetError() for more information.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_ReleaseGPURasterizationRateMap
+ * \sa SDL_GetGPURasterizationRateMapPhysicalSize
+ * \sa SDL_GetGPURasterizationRateMapParameterData
+ * \sa SDL_MapGPURasterizationRateCoordinates
+ * \sa SDL_BeginGPURenderPassEx
+ */
+extern SDL_DECLSPEC SDL_GPURasterizationRateMap * SDLCALL SDL_CreateGPURasterizationRateMap(
+    SDL_GPUDevice *device,
+    const SDL_GPURasterizationRateMapCreateInfo *createinfo);
+
+/**
+ * Releases a rasterization rate map created with
+ * SDL_CreateGPURasterizationRateMap().
+ *
+ * It is safe to release a map after submitting command buffers that reference
+ * it; the backend keeps the underlying GPU object alive until those command
+ * buffers complete.
+ *
+ * \param device a GPU context.
+ * \param map a rasterization rate map to release, or NULL (no-op).
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPURasterizationRateMap
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPURasterizationRateMap(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map);
+
+/**
+ * Queries the physical render-target dimensions in pixels produced by a
+ * rasterization rate map for a specific layer.
+ *
+ * Attachments bound to a render pass using `map` must be at least this large
+ * for every active layer in the pass.
+ *
+ * \param device a GPU context.
+ * \param map a rasterization rate map handle. Must not be NULL.
+ * \param layer zero-based layer index (must be < `num_layers`).
+ * \param width filled in with the physical width in pixels, may be NULL.
+ * \param height filled in with the physical height in pixels, may be NULL.
+ * \returns true on success or false on invalid parameters; call
+ *          SDL_GetError() for more information.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPURasterizationRateMap
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGPURasterizationRateMapPhysicalSize(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    Uint32 *width,
+    Uint32 *height);
+
+/**
+ * Queries the size/alignment and copies the shader parameter buffer data for a
+ * rasterization rate map.
+ *
+ * The exported opaque byte blob can be uploaded via SDL_UploadToGPUBuffer()
+ * into a storage buffer and bound to resolve or post-processing shaders (for
+ * example, `metal::rasterization_rate_map_decoder` in Metal Shading Language)
+ * to remap coordinates between screen space and physical render-target space.
+ *
+ * Call with `data == NULL` first to query the required byte size (`*size`) and
+ * buffer alignment (`*alignment`, optional). Then allocate or map a transfer
+ * buffer of at least `*size` bytes and call again with `data != NULL`.
+ *
+ * \param device a GPU context.
+ * \param map a rasterization rate map handle. Must not be NULL.
+ * \param data destination buffer receiving the parameter bytes, or NULL to
+ *             query size and alignment only.
+ * \param size on input (when `data != NULL`), capacity of `data` in bytes; on
+ *             output, required or written size in bytes. Must not be NULL.
+ * \param alignment filled in with the required GPU buffer offset alignment in
+ *                  bytes, may be NULL.
+ * \returns true on success or false on failure (including insufficient buffer
+ *          capacity); call SDL_GetError() for more information.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPURasterizationRateMap
+ * \sa SDL_UploadToGPUBuffer
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGPURasterizationRateMapParameterData(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map,
+    void *data,
+    size_t *size,
+    size_t *alignment);
+
+/**
+ * Maps a 2D pixel coordinate between logical screen space and physical
+ * render-target space for a layer of a rasterization rate map.
+ *
+ * \param device a GPU context.
+ * \param map a rasterization rate map handle. Must not be NULL.
+ * \param layer zero-based layer index (must be < `num_layers`).
+ * \param screen_to_physical true to map from screen space to physical space,
+ *                           false to map from physical space to screen space.
+ * \param x input X coordinate in pixels.
+ * \param y input Y coordinate in pixels.
+ * \param out_x filled in with the mapped X coordinate. Must not be NULL.
+ * \param out_y filled in with the mapped Y coordinate. Must not be NULL.
+ * \returns true on success or false on invalid parameters; call
+ *          SDL_GetError() for more information.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPURasterizationRateMap
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_MapGPURasterizationRateCoordinates(
+    SDL_GPUDevice *device,
+    SDL_GPURasterizationRateMap *map,
+    Uint32 layer,
+    bool screen_to_physical,
+    float x,
+    float y,
+    float *out_x,
+    float *out_y);
 
 /**
  * Retrieves serialized binary pipeline cache data from a GPU device.
