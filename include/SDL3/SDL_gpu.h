@@ -2700,6 +2700,14 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * maintains an exportable binary pipeline cache accessible through
  * SDL_GetGPUPipelineCacheData().
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN`: True if the device
+ * executes multi-draw indirect calls natively in a single GPU command rather
+ * than looping on the CPU.
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN`: True if the device
+ * supports GPU-driven draw counts via SDL_DrawGPUPrimitivesIndirectCount() and
+ * SDL_DrawGPUIndexedPrimitivesIndirectCount().
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -2710,12 +2718,14 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  */
 extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUDevice *device);
 
-#define SDL_PROP_GPU_DEVICE_NAME_STRING                      "SDL.gpu.device.name"
-#define SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING               "SDL.gpu.device.driver_name"
-#define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING            "SDL.gpu.device.driver_version"
-#define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING               "SDL.gpu.device.driver_info"
-#define SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN   "SDL.gpu.device.cap.transient_textures"
-#define SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN       "SDL.gpu.device.cap.pipeline_cache"
+#define SDL_PROP_GPU_DEVICE_NAME_STRING                       "SDL.gpu.device.name"
+#define SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING                "SDL.gpu.device.driver_name"
+#define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING             "SDL.gpu.device.driver_version"
+#define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING                "SDL.gpu.device.driver_info"
+#define SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN    "SDL.gpu.device.cap.transient_textures"
+#define SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN        "SDL.gpu.device.cap.pipeline_cache"
+#define SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN   "SDL.gpu.device.cap.multi_draw_indirect"
+#define SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN   "SDL.gpu.device.cap.draw_indirect_count"
 
 /**
  * Retrieves serialized binary pipeline cache data from a GPU device.
@@ -4202,6 +4212,71 @@ extern SDL_DECLSPEC void SDLCALL SDL_DrawGPUIndexedPrimitivesIndirect(
     SDL_GPUBuffer *buffer,
     Uint32 offset,
     Uint32 draw_count);
+
+/**
+ * Draws data using bound graphics state with draw parameters and draw count
+ * read from GPU buffers.
+ *
+ * Check `SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN` on
+ * SDL_GetGPUDeviceProperties() before calling this function.
+ *
+ * `buffer` must contain tightly-packed SDL_GPUIndirectDrawCommand structs and
+ * `count_buffer` must contain a Uint32 draw count at `count_offset`. Both
+ * buffers must have been created with `SDL_GPU_BUFFERUSAGE_INDIRECT`, and both
+ * `offset` and `count_offset` must be multiples of 4.
+ *
+ * \param render_pass a render pass handle.
+ * \param buffer a buffer containing draw parameters.
+ * \param offset byte offset into `buffer` (multiple of 4).
+ * \param count_buffer a buffer containing a Uint32 draw count.
+ * \param count_offset byte offset into `count_buffer` (multiple of 4).
+ * \param max_draw_count maximum number of draw commands to execute.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_DrawGPUPrimitivesIndirect
+ * \sa SDL_GetGPUDeviceProperties
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_DrawGPUPrimitivesIndirectCount(
+    SDL_GPURenderPass *render_pass,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *count_buffer,
+    Uint32 count_offset,
+    Uint32 max_draw_count);
+
+/**
+ * Draws indexed data using bound graphics state with draw parameters and draw
+ * count read from GPU buffers.
+ *
+ * Check `SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN` on
+ * SDL_GetGPUDeviceProperties() before calling this function.
+ *
+ * `buffer` must contain tightly-packed SDL_GPUIndexedIndirectDrawCommand
+ * structs and `count_buffer` must contain a Uint32 draw count at
+ * `count_offset`. Both buffers must have been created with
+ * `SDL_GPU_BUFFERUSAGE_INDIRECT`, and both `offset` and `count_offset` must be
+ * multiples of 4.
+ *
+ * \param render_pass a render pass handle.
+ * \param buffer a buffer containing indexed draw parameters.
+ * \param offset byte offset into `buffer` (multiple of 4).
+ * \param count_buffer a buffer containing a Uint32 draw count.
+ * \param count_offset byte offset into `count_buffer` (multiple of 4).
+ * \param max_draw_count maximum number of draw commands to execute.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_DrawGPUIndexedPrimitivesIndirect
+ * \sa SDL_GetGPUDeviceProperties
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_DrawGPUIndexedPrimitivesIndirectCount(
+    SDL_GPURenderPass *render_pass,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *count_buffer,
+    Uint32 count_offset,
+    Uint32 max_draw_count);
 
 /**
  * Ends the given render pass.

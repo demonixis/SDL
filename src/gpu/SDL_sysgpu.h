@@ -905,6 +905,22 @@ struct SDL_GPUDevice
         Uint32 offset,
         Uint32 drawCount);
 
+    void (*DrawPrimitivesIndirectCount)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUBuffer *buffer,
+        Uint32 offset,
+        SDL_GPUBuffer *countBuffer,
+        Uint32 countOffset,
+        Uint32 maxDrawCount);
+
+    void (*DrawIndexedPrimitivesIndirectCount)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUBuffer *buffer,
+        Uint32 offset,
+        SDL_GPUBuffer *countBuffer,
+        Uint32 countOffset,
+        Uint32 maxDrawCount);
+
     void (*EndRenderPass)(
         SDL_GPUCommandBuffer *commandBuffer);
 
@@ -1132,6 +1148,7 @@ struct SDL_GPUDevice
     bool default_enable_depth_clip;
     bool validate_feature_depth_clamp_disabled;
     bool validate_feature_anisotropy_disabled;
+    bool supports_draw_indirect_count;
 };
 
 #define ASSIGN_DRIVER_FUNC(func, name) \
@@ -1181,8 +1198,10 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(PushFragmentUniformData, name)       \
     ASSIGN_DRIVER_FUNC(DrawIndexedPrimitives, name)         \
     ASSIGN_DRIVER_FUNC(DrawPrimitives, name)                \
-    ASSIGN_DRIVER_FUNC(DrawPrimitivesIndirect, name)        \
-    ASSIGN_DRIVER_FUNC(DrawIndexedPrimitivesIndirect, name) \
+    ASSIGN_DRIVER_FUNC(DrawPrimitivesIndirect, name)              \
+    ASSIGN_DRIVER_FUNC(DrawIndexedPrimitivesIndirect, name)       \
+    ASSIGN_DRIVER_FUNC(DrawPrimitivesIndirectCount, name)         \
+    ASSIGN_DRIVER_FUNC(DrawIndexedPrimitivesIndirectCount, name)  \
     ASSIGN_DRIVER_FUNC(EndRenderPass, name)                 \
     ASSIGN_DRIVER_FUNC(BeginComputePass, name)              \
     ASSIGN_DRIVER_FUNC(BindComputePipeline, name)           \

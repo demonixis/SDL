@@ -2980,6 +2980,40 @@ static void METAL_DrawIndexedPrimitivesIndirect(
     }
 }
 
+static void METAL_DrawPrimitivesIndirectCount(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *countBuffer,
+    Uint32 countOffset,
+    Uint32 maxDrawCount)
+{
+    (void)commandBuffer;
+    (void)buffer;
+    (void)offset;
+    (void)countBuffer;
+    (void)countOffset;
+    (void)maxDrawCount;
+    SDL_LogError(SDL_LOG_CATEGORY_GPU, "DrawPrimitivesIndirectCount is not supported by the Metal backend");
+}
+
+static void METAL_DrawIndexedPrimitivesIndirectCount(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *countBuffer,
+    Uint32 countOffset,
+    Uint32 maxDrawCount)
+{
+    (void)commandBuffer;
+    (void)buffer;
+    (void)offset;
+    (void)countBuffer;
+    (void)countOffset;
+    (void)maxDrawCount;
+    SDL_LogError(SDL_LOG_CATEGORY_GPU, "DrawIndexedPrimitivesIndirectCount is not supported by the Metal backend");
+}
+
 static void METAL_EndRenderPass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
@@ -4725,6 +4759,14 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         SDL_SetBooleanProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN,
+            false);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN,
+            false);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN,
             false);
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {

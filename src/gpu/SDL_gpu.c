@@ -756,6 +756,10 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
             if (!SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true)) {
                 result->validate_feature_anisotropy_disabled = true;
             }
+            result->supports_draw_indirect_count = SDL_GetBooleanProperty(
+                result->GetDeviceProperties(result),
+                SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN,
+                false);
         }
     }
     return result;
@@ -2563,6 +2567,110 @@ void SDL_DrawGPUIndexedPrimitivesIndirect(
         buffer,
         offset,
         draw_count);
+}
+
+void SDL_DrawGPUPrimitivesIndirectCount(
+    SDL_GPURenderPass *render_pass,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *count_buffer,
+    Uint32 count_offset,
+    Uint32 max_draw_count)
+{
+    CHECK_PARAM(render_pass == NULL) {
+        SDL_InvalidParamError("render_pass");
+        return;
+    }
+    CHECK_PARAM(buffer == NULL) {
+        SDL_InvalidParamError("buffer");
+        return;
+    }
+    CHECK_PARAM(count_buffer == NULL) {
+        SDL_InvalidParamError("count_buffer");
+        return;
+    }
+
+    if (RENDERPASS_DEVICE->debug_mode) {
+        CHECK_RENDERPASS
+        CHECK_GRAPHICS_PIPELINE_BOUND
+        SDL_GPU_CheckGraphicsBindings(render_pass);
+        if (!RENDERPASS_DEVICE->supports_draw_indirect_count) {
+            SDL_assert_release(!"Indirect draw count is not supported by this GPU device!");
+            return;
+        }
+        if ((offset % 4) != 0) {
+            SDL_assert_release(!"Indirect draw buffer offset must be a multiple of 4!");
+            return;
+        }
+        if ((count_offset % 4) != 0) {
+            SDL_assert_release(!"Indirect draw count buffer offset must be a multiple of 4!");
+            return;
+        }
+    }
+
+    if (!RENDERPASS_DEVICE->supports_draw_indirect_count || max_draw_count == 0) {
+        return;
+    }
+
+    RENDERPASS_DEVICE->DrawPrimitivesIndirectCount(
+        RENDERPASS_COMMAND_BUFFER,
+        buffer,
+        offset,
+        count_buffer,
+        count_offset,
+        max_draw_count);
+}
+
+void SDL_DrawGPUIndexedPrimitivesIndirectCount(
+    SDL_GPURenderPass *render_pass,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *count_buffer,
+    Uint32 count_offset,
+    Uint32 max_draw_count)
+{
+    CHECK_PARAM(render_pass == NULL) {
+        SDL_InvalidParamError("render_pass");
+        return;
+    }
+    CHECK_PARAM(buffer == NULL) {
+        SDL_InvalidParamError("buffer");
+        return;
+    }
+    CHECK_PARAM(count_buffer == NULL) {
+        SDL_InvalidParamError("count_buffer");
+        return;
+    }
+
+    if (RENDERPASS_DEVICE->debug_mode) {
+        CHECK_RENDERPASS
+        CHECK_GRAPHICS_PIPELINE_BOUND
+        SDL_GPU_CheckGraphicsBindings(render_pass);
+        if (!RENDERPASS_DEVICE->supports_draw_indirect_count) {
+            SDL_assert_release(!"Indirect draw count is not supported by this GPU device!");
+            return;
+        }
+        if ((offset % 4) != 0) {
+            SDL_assert_release(!"Indirect draw buffer offset must be a multiple of 4!");
+            return;
+        }
+        if ((count_offset % 4) != 0) {
+            SDL_assert_release(!"Indirect draw count buffer offset must be a multiple of 4!");
+            return;
+        }
+    }
+
+    if (!RENDERPASS_DEVICE->supports_draw_indirect_count || max_draw_count == 0) {
+        return;
+    }
+
+    RENDERPASS_DEVICE->DrawIndexedPrimitivesIndirectCount(
+        RENDERPASS_COMMAND_BUFFER,
+        buffer,
+        offset,
+        count_buffer,
+        count_offset,
+        max_draw_count);
 }
 
 void SDL_EndGPURenderPass(

@@ -1365,3 +1365,5 @@ SDL_DYNAPI_PROC(bool,SDL_SetWindowMousePassthrough,(SDL_Window *a,bool b),(a,b),
 SDL_DYNAPI_PROC(bool,SDL_WGPU_CreateSurface,(SDL_Window *a,WGPUInstance b,WGPUSurface *c),(a,b,c),return)
 SDL_DYNAPI_PROC(void,SDL_WGPU_DestroySurface,(WGPUSurface a),(a),)
 SDL_DYNAPI_PROC(void*,SDL_GetGPUPipelineCacheData,(SDL_GPUDevice *a,size_t *b),(a,b),return)
+SDL_DYNAPI_PROC(void,SDL_DrawGPUPrimitivesIndirectCount,(SDL_GPURenderPass *a,SDL_GPUBuffer *b,Uint32 c,SDL_GPUBuffer *d,Uint32 e,Uint32 f),(a,b,c,d,e,f),)
+SDL_DYNAPI_PROC(void,SDL_DrawGPUIndexedPrimitivesIndirectCount,(SDL_GPURenderPass *a,SDL_GPUBuffer *b,Uint32 c,SDL_GPUBuffer *d,Uint32 e,Uint32 f),(a,b,c,d,e,f),)

@@ -1439,6 +1439,14 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN,
         false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN,
+        false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN,
+        false);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -5186,6 +5194,40 @@ static void WEBGPU_DrawIndexedPrimitivesIndirect(SDL_GPUCommandBuffer *renderPas
                                                  ((WebGPUBufferContainer *)buffer)->activeBuffer->buffer,
                                                  (size_t)offset + (i * 20));
     }
+}
+
+static void WEBGPU_DrawPrimitivesIndirectCount(
+    SDL_GPUCommandBuffer *renderPass,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *countBuffer,
+    Uint32 countOffset,
+    Uint32 maxDrawCount)
+{
+    (void)renderPass;
+    (void)buffer;
+    (void)offset;
+    (void)countBuffer;
+    (void)countOffset;
+    (void)maxDrawCount;
+    SDL_LogError(SDL_LOG_CATEGORY_GPU, "DrawPrimitivesIndirectCount is not supported by the WebGPU backend");
+}
+
+static void WEBGPU_DrawIndexedPrimitivesIndirectCount(
+    SDL_GPUCommandBuffer *renderPass,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *countBuffer,
+    Uint32 countOffset,
+    Uint32 maxDrawCount)
+{
+    (void)renderPass;
+    (void)buffer;
+    (void)offset;
+    (void)countBuffer;
+    (void)countOffset;
+    (void)maxDrawCount;
+    SDL_LogError(SDL_LOG_CATEGORY_GPU, "DrawIndexedPrimitivesIndirectCount is not supported by the WebGPU backend");
 }
 
 static void WEBGPU_SetStencilReference(SDL_GPUCommandBuffer *commandBuffer, Uint8 reference)

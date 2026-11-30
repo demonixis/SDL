@@ -75,6 +75,8 @@ typedef struct VulkanExtensions
     Uint8 MSFT_layered_driver;
     // Only required for decoding HDR ASTC textures
     Uint8 EXT_texture_compression_astc_hdr;
+    // Enables GPU-driven draw counts (promoted to Vulkan 1.2)
+    Uint8 KHR_draw_indirect_count;
 } VulkanExtensions;
 
 // Defines
@@ -1174,6 +1176,9 @@ struct VulkanRenderer
     bool supportsPortabilityEnumeration;
     bool supportsFillModeNonSolid;
     bool supportsMultiDrawIndirect;
+    bool supportsDrawIndirectCount;
+    PFN_vkCmdDrawIndirectCount drawIndirectCount;
+    PFN_vkCmdDrawIndexedIndirectCount drawIndexedIndirectCount;
     bool supportsMultiview;
     bool supportsMultiviewMSAA;
     AF_GpuFoveation foveation;
@@ -5772,6 +5777,70 @@ static void VULKAN_DrawIndexedPrimitivesIndirect(
     }
 
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vulkanBuffer);
+}
+
+static void VULKAN_DrawPrimitivesIndirectCount(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *countBuffer,
+    Uint32 countOffset,
+    Uint32 maxDrawCount)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanBuffer *vulkanBuffer = ((VulkanBufferContainer *)buffer)->activeBuffer;
+    VulkanBuffer *vulkanCountBuffer = ((VulkanBufferContainer *)countBuffer)->activeBuffer;
+
+    if (!renderer->supportsDrawIndirectCount || maxDrawCount == 0) {
+        return;
+    }
+
+    VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
+
+    renderer->drawIndirectCount(
+        vulkanCommandBuffer->commandBuffer,
+        vulkanBuffer->buffer,
+        offset,
+        vulkanCountBuffer->buffer,
+        countOffset,
+        maxDrawCount,
+        sizeof(SDL_GPUIndirectDrawCommand));
+
+    VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vulkanBuffer);
+    VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vulkanCountBuffer);
+}
+
+static void VULKAN_DrawIndexedPrimitivesIndirectCount(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    SDL_GPUBuffer *countBuffer,
+    Uint32 countOffset,
+    Uint32 maxDrawCount)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanBuffer *vulkanBuffer = ((VulkanBufferContainer *)buffer)->activeBuffer;
+    VulkanBuffer *vulkanCountBuffer = ((VulkanBufferContainer *)countBuffer)->activeBuffer;
+
+    if (!renderer->supportsDrawIndirectCount || maxDrawCount == 0) {
+        return;
+    }
+
+    VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
+
+    renderer->drawIndexedIndirectCount(
+        vulkanCommandBuffer->commandBuffer,
+        vulkanBuffer->buffer,
+        offset,
+        vulkanCountBuffer->buffer,
+        countOffset,
+        maxDrawCount,
+        sizeof(SDL_GPUIndexedIndirectDrawCommand));
+
+    VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vulkanBuffer);
+    VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vulkanCountBuffer);
 }
 
 // Debug Naming
@@ -11536,7 +11605,7 @@ static inline Uint8 CheckDeviceExtensions(
     }
         CHECK(KHR_swapchain)
         else CHECK(KHR_create_renderpass2) else CHECK(KHR_fragment_shading_rate) else CHECK(EXT_fragment_density_map) else CHECK(KHR_maintenance2)
-        else CHECK(KHR_maintenance1) else CHECK(KHR_multiview) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
+        else CHECK(KHR_maintenance1) else CHECK(KHR_multiview) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr) else CHECK(KHR_draw_indirect_count)
 #undef CHECK
     }
 
@@ -11571,6 +11640,19 @@ static inline void CreateDeviceExtensionArray(
     CHECK(MSFT_layered_driver)
     CHECK(EXT_texture_compression_astc_hdr)
 #undef CHECK
+}
+
+static void VULKAN_INTERNAL_AppendDeviceExtension(
+    const char **extensions,
+    Uint32 *count,
+    const char *name)
+{
+    for (Uint32 i = 0; i < *count; i += 1) {
+        if (SDL_strcmp(extensions[i], name) == 0) {
+            return;
+        }
+    }
+    extensions[(*count)++] = name;
 }
 
 static inline Uint8 SupportsInstanceExtension(
@@ -12915,11 +12997,19 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
 
     deviceExtensions = SDL_stack_alloc(
         const char *,
-        extensionCount + features->additionalDeviceExtensionCount + 4);
+        extensionCount + features->additionalDeviceExtensionCount + 5);
 
     CreateDeviceExtensionArray(&renderer->supports, deviceExtensions);
     for (i = 0; i < features->additionalDeviceExtensionCount; ++i) {
         deviceExtensions[extensionCount++] = features->additionalDeviceExtensionNames[i];
+    }
+
+    const bool coreDrawIndirectCount =
+        features->usesCustomVulkanOptions &&
+        VK_VERSION_MINOR(features->desiredApiVersion) >= 2 &&
+        features->desiredVulkan12DeviceFeatures.drawIndirectCount;
+    if (!coreDrawIndirectCount && renderer->supports.KHR_draw_indirect_count) {
+        VULKAN_INTERNAL_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
     }
 
     if (renderer->supportsMultiview && !coreMultiview) {
@@ -13097,6 +13187,26 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
                              renderer->logicalDevice,   \
                              #func);
 #include "SDL_gpu_vulkan_vkfuncs.h"
+
+    renderer->drawIndirectCount = NULL;
+    renderer->drawIndexedIndirectCount = NULL;
+    if (coreDrawIndirectCount) {
+        renderer->drawIndirectCount = (PFN_vkCmdDrawIndirectCount)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice,
+            "vkCmdDrawIndirectCount");
+        renderer->drawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice,
+            "vkCmdDrawIndexedIndirectCount");
+    } else if (renderer->supports.KHR_draw_indirect_count) {
+        renderer->drawIndirectCount = (PFN_vkCmdDrawIndirectCount)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice,
+            "vkCmdDrawIndirectCountKHR");
+        renderer->drawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice,
+            "vkCmdDrawIndexedIndirectCountKHR");
+    }
+    renderer->supportsDrawIndirectCount =
+        (renderer->drawIndirectCount != NULL && renderer->drawIndexedIndirectCount != NULL);
 
     renderer->vkGetDeviceQueue(
         renderer->logicalDevice,
@@ -13878,6 +13988,14 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         return NULL;
     }
 
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN,
+        renderer->supportsMultiDrawIndirect);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN,
+        renderer->supportsDrawIndirectCount);
     VULKAN_INTERNAL_CreatePipelineCache(renderer, props);
 
     // FIXME: just move this into this function

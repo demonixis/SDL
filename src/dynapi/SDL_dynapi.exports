@@ -1330,3 +1330,5 @@ _SDL_SetWindowMousePassthrough
 _SDL_WGPU_CreateSurface
 _SDL_WGPU_DestroySurface
 _SDL_GetGPUPipelineCacheData
+_SDL_DrawGPUPrimitivesIndirectCount
+_SDL_DrawGPUIndexedPrimitivesIndirectCount
