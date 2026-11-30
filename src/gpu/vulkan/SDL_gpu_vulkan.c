@@ -40,6 +40,7 @@
 
 #include "../SDL_sysgpu.h"
 #include "../af_sdl_multiview.h"
+#include "../af_sdl_foveation.h"
 #include "../../events/SDL_windowevents_c.h"
 
 // Global Vulkan Loader Entry Points
@@ -59,6 +60,10 @@ typedef struct VulkanExtensions
     // Core since 1.1, needed for negative VkViewport::height
     Uint8 KHR_maintenance1;
     Uint8 KHR_multiview;
+    Uint8 KHR_maintenance2;
+    Uint8 KHR_create_renderpass2;
+    Uint8 KHR_fragment_shading_rate;
+    Uint8 EXT_fragment_density_map;
 
     // These extensions are optional!
 
@@ -609,6 +614,7 @@ struct VulkanTexture
 
     VkImage image;
     VkImageView fullView; // used for samplers and storage reads
+    bool foveationMap;
     VkImageView stereoAttachmentView; // identity swizzle, covers layers 0 and 1
     VkComponentMapping swizzle;
     VkImageAspectFlags aspectFlags;
@@ -662,6 +668,7 @@ typedef enum VulkanTextureUsageMode
     VULKAN_TEXTURE_USAGE_MODE_COPY_SOURCE,
     VULKAN_TEXTURE_USAGE_MODE_COPY_DESTINATION,
     VULKAN_TEXTURE_USAGE_MODE_SAMPLER,
+    VULKAN_TEXTURE_USAGE_MODE_FOVEATION_MAP,
     VULKAN_TEXTURE_USAGE_MODE_GRAPHICS_STORAGE_READ,
     VULKAN_TEXTURE_USAGE_MODE_COMPUTE_STORAGE_READ,
     VULKAN_TEXTURE_USAGE_MODE_COMPUTE_STORAGE_READ_WRITE,
@@ -922,6 +929,7 @@ typedef struct RenderPassHashTableKey
     RenderPassDepthStencilTargetDescription depthStencilTargetDescription;
     VkSampleCountFlagBits sampleCount;
     bool multiview;
+    bool foveated;
 } RenderPassHashTableKey;
 
 typedef struct VulkanRenderPassHashTableValue
@@ -936,6 +944,7 @@ typedef struct FramebufferHashTableKey
     VkImageView resolveAttachmentViews[MAX_COLOR_TARGET_BINDINGS];
     Uint32 numResolveAttachments;
     VkImageView depthStencilAttachmentView;
+    VkImageView foveationView;
     Uint32 width;
     Uint32 height;
 } FramebufferHashTableKey;
@@ -975,6 +984,7 @@ typedef struct VulkanCommandBuffer
     VulkanGraphicsPipeline *currentGraphicsPipeline;
     bool multiview;
     bool multiviewStarted;
+    VulkanTexture *foveationMap;
 
     // Keep track of resources transitioned away from their default state to barrier them on pass end
 
@@ -1116,6 +1126,7 @@ typedef struct VulkanFeatures
 {
     Uint32 desiredApiVersion;
     bool requestMultiview;
+    bool requestFoveation;
     VkPhysicalDeviceFeatures desiredVulkan10DeviceFeatures;
     VkPhysicalDeviceVulkan11Features desiredVulkan11DeviceFeatures;
     VkPhysicalDeviceVulkan12Features desiredVulkan12DeviceFeatures;
@@ -1166,6 +1177,8 @@ struct VulkanRenderer
     bool supportsMultiDrawIndirect;
     bool supportsMultiview;
     bool supportsMultiviewMSAA;
+    AF_GpuFoveation foveation;
+    PFN_vkCreateRenderPass2 createFoveatedRenderPass2;
 
     VulkanMemoryAllocator *memoryAllocator;
     VkPhysicalDeviceMemoryProperties memoryProperties;
@@ -2193,6 +2206,7 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
 static Uint8 VULKAN_INTERNAL_BindMemoryForImage(
     VulkanRenderer *renderer,
     VkImage image,
+    bool dedicated,
     VulkanMemoryUsedRegion **usedRegion)
 {
     Uint8 bindResult = 0;
@@ -2226,7 +2240,7 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForImage(
             memoryTypesToTry[i],
             &memoryRequirements,
             memoryRequirements.size,
-            false,
+            dedicated,
             VK_NULL_HANDLE,
             image,
             usedRegion);
@@ -2748,6 +2762,11 @@ static void VULKAN_INTERNAL_TextureMemoryBarrier(
         srcStages = VK_PIPELINE_STAGE_TRANSFER_BIT;
         memoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         memoryBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_FOVEATION_MAP) {
+        const bool density = renderer->foveation.method == AF_FOVEATION_DENSITY;
+        srcStages = density ? VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT : VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+        memoryBarrier.srcAccessMask = density ? VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT : VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
+        memoryBarrier.oldLayout = density ? VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
     } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_SAMPLER) {
         srcStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2785,6 +2804,11 @@ static void VULKAN_INTERNAL_TextureMemoryBarrier(
         dstStages = VK_PIPELINE_STAGE_TRANSFER_BIT;
         memoryBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         memoryBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_FOVEATION_MAP) {
+        const bool density = renderer->foveation.method == AF_FOVEATION_DENSITY;
+        dstStages = density ? VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT : VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+        memoryBarrier.dstAccessMask = density ? VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT : VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
+        memoryBarrier.newLayout = density ? VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
     } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_SAMPLER) {
         dstStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2921,6 +2945,10 @@ static VulkanTextureUsageMode VULKAN_INTERNAL_DefaultTextureUsageMode(
 {
     // NOTE: order matters here!
     // NOTE: graphics storage bits and sampler bit are mutually exclusive!
+
+    if (texture->foveationMap) {
+        return VULKAN_TEXTURE_USAGE_MODE_FOVEATION_MAP;
+    }
 
     if (texture->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) {
         return VULKAN_TEXTURE_USAGE_MODE_SAMPLER;
@@ -3084,7 +3112,7 @@ static bool SDLCALL CheckOneFramebufferForRemoval(void *userdata, const SDL_Hash
             remove = true;
         }
     }
-    if (key->depthStencilAttachmentView == view) {
+    if (key->depthStencilAttachmentView == view || key->foveationView == view) {
         remove = true;
     }
 
@@ -3176,6 +3204,9 @@ static void VULKAN_INTERNAL_DestroyTexture(
         renderer->vkDestroyImageView(renderer->logicalDevice, texture->stereoAttachmentView, NULL);
     }
     if (texture->fullView) {
+        if (texture->foveationMap) {
+            VULKAN_INTERNAL_RemoveFramebuffersContainingView(renderer, texture->fullView);
+        }
         renderer->vkDestroyImageView(
             renderer->logicalDevice,
             texture->fullView,
@@ -3590,6 +3621,7 @@ static Uint32 SDLCALL VULKAN_INTERNAL_RenderPassHashFunction(void *userdata, con
 
     result = result * hashFactor + hashTableKey->sampleCount;
     result = result * hashFactor + hashTableKey->multiview;
+    result = result * hashFactor + hashTableKey->foveated;
 
     return result;
 }
@@ -3607,7 +3639,7 @@ static bool SDLCALL VULKAN_INTERNAL_RenderPassHashKeyMatch(void *userdata, const
         return 0;
     }
 
-    if (a->sampleCount != b->sampleCount || a->multiview != b->multiview) {
+    if (a->sampleCount != b->sampleCount || a->multiview != b->multiview || a->foveated != b->foveated) {
         return 0;
     }
 
@@ -3685,6 +3717,7 @@ static Uint32 SDLCALL VULKAN_INTERNAL_FramebufferHashFunction(void *userdata, co
     }
 
     result = result * hashFactor + (Uint32)(uintptr_t)hashTableKey->depthStencilAttachmentView;
+    result = result * hashFactor + (Uint32)(uintptr_t)hashTableKey->foveationView;
     result = result * hashFactor + hashTableKey->width;
     result = result * hashFactor + hashTableKey->height;
 
@@ -3716,7 +3749,7 @@ static bool SDLCALL VULKAN_INTERNAL_FramebufferHashKeyMatch(void *userdata, cons
         }
     }
 
-    if (a->depthStencilAttachmentView != b->depthStencilAttachmentView) {
+    if (a->depthStencilAttachmentView != b->depthStencilAttachmentView || a->foveationView != b->foveationView) {
         return 0;
     }
 
@@ -5827,6 +5860,22 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
         vkUsageFlags |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
+    if (SDL_GetBooleanProperty(createinfo->props, AF_GPU_FOVEATION_MAP_PROPERTY, false)) {
+        const bool density = renderer->foveation.method == AF_FOVEATION_DENSITY;
+        if (renderer->foveation.method == AF_FOVEATION_NONE || createinfo->num_levels != 1 ||
+            createinfo->sample_count != SDL_GPU_SAMPLECOUNT_1 || createinfo->usage != SDL_GPU_TEXTUREUSAGE_SAMPLER ||
+            createinfo->format != (density ? SDL_GPU_TEXTUREFORMAT_R8G8_UNORM : SDL_GPU_TEXTUREFORMAT_R8_UINT) ||
+            !((createinfo->type == SDL_GPU_TEXTURETYPE_2D && layerCount == 1) ||
+              (renderer->foveation.layered && createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY && layerCount == 2))) {
+            SDL_free(texture);
+            SDL_SetError("Invalid fixed foveation map format, usage or layers");
+            return NULL;
+        }
+        texture->foveationMap = true;
+        SDL_zero(texture->swizzle); // Vulkan framebuffer views use identity swizzle.
+        vkUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (density ? VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT :
+                                                                    VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR);
+    }
     imageCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     imageCreateInfo.pNext = NULL;
     imageCreateInfo.flags = imageCreateFlags;
@@ -5844,6 +5893,19 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     imageCreateInfo.queueFamilyIndexCount = 0;
     imageCreateInfo.pQueueFamilyIndices = NULL;
     imageCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if (texture->foveationMap) {
+        VkImageFormatProperties supported;
+        const VkResult query = renderer->vkGetPhysicalDeviceImageFormatProperties(renderer->physicalDevice,
+            imageCreateInfo.format, imageCreateInfo.imageType, imageCreateInfo.tiling, imageCreateInfo.usage,
+            imageCreateInfo.flags, &supported);
+        if (query != VK_SUCCESS || imageCreateInfo.arrayLayers > supported.maxArrayLayers ||
+            imageCreateInfo.extent.width > supported.maxExtent.width || imageCreateInfo.extent.height > supported.maxExtent.height) {
+            SDL_free(texture);
+            SDL_SetError("Vulkan foveation map exceeds the supported format extent or layers");
+            return NULL;
+        }
+    }
 
     if (renderer->supportsMultiview && createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
         layerCount == 2 && (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))) {
@@ -5869,9 +5931,11 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateImage, NULL);
     }
 
+    // An immutable density/rate map has no transfer-source usage and cannot be relocated.
     bindResult = VULKAN_INTERNAL_BindMemoryForImage(
         renderer,
         texture->image,
+        texture->foveationMap,
         &texture->usedRegion);
 
     if (bindResult != 1) {
@@ -6194,9 +6258,12 @@ static const VkRenderPassMultiviewCreateInfo stereoPass = {
     VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO, NULL, 1, &stereoViewMask, 0, NULL, 1, &stereoViewMask
 };
 
+#include "sdl_vulkan_foveation_pass.h"
+
 static VkRenderPass VULKAN_INTERNAL_CreateRenderPass(
     VulkanRenderer *renderer,
     bool multiview,
+    bool foveated,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
     const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
@@ -6306,11 +6373,7 @@ static VkRenderPass VULKAN_INTERNAL_CreateRenderPass(
     renderPassCreateInfo.dependencyCount = 0;
     renderPassCreateInfo.pDependencies = NULL;
 
-    vulkanResult = renderer->vkCreateRenderPass(
-        renderer->logicalDevice,
-        &renderPassCreateInfo,
-        NULL,
-        &renderPass);
+    vulkanResult = AF_CreateScenePass(renderer, &renderPassCreateInfo, foveated, multiview, &renderPass);
 
     CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateRenderPass, VK_NULL_HANDLE);
 
@@ -6320,6 +6383,7 @@ static VkRenderPass VULKAN_INTERNAL_CreateRenderPass(
 static VkRenderPass VULKAN_INTERNAL_CreateTransientRenderPass(
     VulkanRenderer *renderer,
     bool multiview,
+    bool foveated,
     SDL_GPUGraphicsPipelineTargetInfo targetInfo,
     VkSampleCountFlagBits sampleCount)
 {
@@ -6399,11 +6463,7 @@ static VkRenderPass VULKAN_INTERNAL_CreateTransientRenderPass(
     renderPassCreateInfo.dependencyCount = 0;
     renderPassCreateInfo.pDependencies = NULL;
 
-    result = renderer->vkCreateRenderPass(
-        renderer->logicalDevice,
-        &renderPassCreateInfo,
-        NULL,
-        &renderPass);
+    result = AF_CreateScenePass(renderer, &renderPassCreateInfo, foveated, multiview, &renderPass);
 
     CHECK_VULKAN_ERROR_AND_RETURN(result, vkCreateRenderPass, VK_NULL_HANDLE);
 
@@ -6417,6 +6477,11 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
     VkResult vulkanResult;
     Uint32 i;
 
+    const bool foveated = SDL_GetBooleanProperty(createinfo->props, AF_GPU_FOVEATION_PIPELINE_PROPERTY, false);
+    if (foveated && ((VulkanRenderer *)driverData)->foveation.method == AF_FOVEATION_NONE) {
+        SDL_SetError("Foveation was not enabled on the Vulkan device");
+        return NULL;
+    }
     if (SDL_GetBooleanProperty(createinfo->props, AF_GPU_MULTIVIEW_PIPELINE_PROPERTY, false) &&
         !((VulkanRenderer *)driverData)->supportsMultiview) {
         SDL_SetError("Multiview was not enabled on the Vulkan device");
@@ -6463,7 +6528,7 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
 
     VkRenderPass transientRenderPass = VULKAN_INTERNAL_CreateTransientRenderPass(
         renderer,
-        SDL_GetBooleanProperty(createinfo->props, AF_GPU_MULTIVIEW_PIPELINE_PROPERTY, false),
+        SDL_GetBooleanProperty(createinfo->props, AF_GPU_MULTIVIEW_PIPELINE_PROPERTY, false), foveated,
         createinfo->target_info,
         SDLToVK_SampleCount[createinfo->multisample_state.sample_count]);
 
@@ -6690,7 +6755,12 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
     // Pipeline
 
     vkPipelineCreateInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    vkPipelineCreateInfo.pNext = NULL;
+    VkPipelineFragmentShadingRateStateCreateInfoKHR rateState = { 0 };
+    rateState.sType = VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR;
+    rateState.fragmentSize.width = rateState.fragmentSize.height = 1;
+    rateState.combinerOps[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+    rateState.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
+    vkPipelineCreateInfo.pNext = foveated && renderer->foveation.method == AF_FOVEATION_RATE ? &rateState : NULL;
     vkPipelineCreateInfo.flags = 0;
     vkPipelineCreateInfo.stageCount = 2;
     vkPipelineCreateInfo.pStages = shaderStageCreateInfos;
@@ -7342,6 +7412,7 @@ static void VULKAN_ReleaseGraphicsPipeline(
 static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
     VulkanRenderer *renderer,
     bool multiview,
+    bool foveated,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
     const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
@@ -7353,6 +7424,7 @@ static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
 
     SDL_zero(key);
     key.multiview = multiview;
+    key.foveated = foveated;
 
     for (i = 0; i < numColorTargets; i += 1) {
         key.colorTargetDescriptions[i].format = SDLToVK_TextureFormat[((VulkanTextureContainer *)colorTargetInfos[i].texture)->header.info.format];
@@ -7402,7 +7474,7 @@ static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
 
     renderPassHandle = VULKAN_INTERNAL_CreateRenderPass(
         renderer,
-        multiview,
+        multiview, foveated,
         colorTargetInfos,
         numColorTargets,
         depthStencilTargetInfo);
@@ -7432,6 +7504,7 @@ static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
 static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
     VulkanRenderer *renderer,
     bool multiview,
+    VulkanTexture *map,
     VkRenderPass renderPass,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
@@ -7442,13 +7515,14 @@ static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
     VulkanFramebuffer *vulkanFramebuffer = NULL;
     VkFramebufferCreateInfo framebufferInfo;
     VkResult result;
-    VkImageView imageViewAttachments[2 * MAX_COLOR_TARGET_BINDINGS + 1 /* depth */];
+    VkImageView imageViewAttachments[2 * MAX_COLOR_TARGET_BINDINGS + 2 /* depth and foveation */];
     FramebufferHashTableKey key;
     Uint32 attachmentCount = 0;
     Uint32 i;
 
     SDL_zero(imageViewAttachments);
     SDL_zero(key);
+    key.foveationView = map ? map->fullView : VK_NULL_HANDLE;
 
     key.numColorTargets = numColorTargets;
 
@@ -7517,6 +7591,9 @@ static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
         imageViewAttachments[attachmentCount++] = key.depthStencilAttachmentView;
     }
 
+    if (key.foveationView) {
+        imageViewAttachments[attachmentCount++] = key.foveationView;
+    }
     framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     framebufferInfo.pNext = NULL;
     framebufferInfo.flags = 0;
@@ -8061,7 +8138,7 @@ static void VULKAN_BeginRenderPass(
 
     renderPass = VULKAN_INTERNAL_FetchRenderPass(
         renderer,
-        vulkanCommandBuffer->multiview,
+        vulkanCommandBuffer->multiview, vulkanCommandBuffer->foveationMap != NULL,
         colorTargetInfos,
         numColorTargets,
         depthStencilTargetInfo);
@@ -8072,7 +8149,7 @@ static void VULKAN_BeginRenderPass(
 
     framebuffer = VULKAN_INTERNAL_FetchFramebuffer(
         renderer,
-        vulkanCommandBuffer->multiview,
+        vulkanCommandBuffer->multiview, vulkanCommandBuffer->foveationMap,
         renderPass,
         colorTargetInfos,
         numColorTargets,
@@ -8084,6 +8161,9 @@ static void VULKAN_BeginRenderPass(
         return;
     }
 
+    if (vulkanCommandBuffer->foveationMap) {
+        VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, vulkanCommandBuffer->foveationMap);
+    }
     VULKAN_INTERNAL_TrackFramebuffer(vulkanCommandBuffer, framebuffer);
 
     // Set clear values
@@ -8128,7 +8208,7 @@ static void VULKAN_BeginRenderPass(
         &renderPassBeginInfo,
         VK_SUBPASS_CONTENTS_INLINE);
 
-    vulkanCommandBuffer->multiviewStarted = vulkanCommandBuffer->multiview;
+    vulkanCommandBuffer->multiviewStarted = true;
     SDL_stack_free(clearValues);
 
     // Set sensible default states
@@ -8288,7 +8368,7 @@ static void VULKAN_EndRenderPass(
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
     Uint32 i;
 
-    if (!vulkanCommandBuffer->multiview || vulkanCommandBuffer->multiviewStarted) {
+    if ((!vulkanCommandBuffer->multiview && !vulkanCommandBuffer->foveationMap) || vulkanCommandBuffer->multiviewStarted) {
         renderer->vkCmdEndRenderPass(vulkanCommandBuffer->commandBuffer);
     }
 
@@ -8319,6 +8399,7 @@ static void VULKAN_EndRenderPass(
         vulkanCommandBuffer->depthStencilAttachmentSubresource = NULL;
     }
 
+    vulkanCommandBuffer->foveationMap = NULL;
     vulkanCommandBuffer->multiview = false;
     vulkanCommandBuffer->multiviewStarted = false;
     vulkanCommandBuffer->currentGraphicsPipeline = NULL;
@@ -9743,6 +9824,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
 
     commandBuffer->currentComputePipeline = NULL;
     commandBuffer->currentGraphicsPipeline = NULL;
+    commandBuffer->foveationMap = NULL;
     commandBuffer->multiview = false;
     commandBuffer->multiviewStarted = false;
 
@@ -11332,6 +11414,7 @@ static inline Uint8 CheckDeviceExtensions(
         supports->ext = 1;                   \
     }
         CHECK(KHR_swapchain)
+        else CHECK(KHR_create_renderpass2) else CHECK(KHR_fragment_shading_rate) else CHECK(EXT_fragment_density_map) else CHECK(KHR_maintenance2)
         else CHECK(KHR_maintenance1) else CHECK(KHR_multiview) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
 #undef CHECK
     }
@@ -12621,6 +12704,7 @@ static Uint8 VULKAN_INTERNAL_DeterminePhysicalDevice(VulkanRenderer *renderer, V
 }
 
 #include "af_vulkan_multiview.h"
+#include "sdl_vulkan_foveation.h"
 
 static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     VulkanRenderer *renderer,
@@ -12668,6 +12752,11 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         AF_QueryMultiview(renderer, coreMultiview);
     }
 
+    const Uint32 version = SDL_min(SDL_max(features->desiredApiVersion, renderer->minimumVkVersion),
+                                   renderer->physicalDeviceProperties.properties.apiVersion);
+    if (features->requestFoveation) {
+        AF_QueryFoveation(renderer, version);
+    }
     // creating the logical device
 
     deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -12705,7 +12794,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
 
     deviceExtensions = SDL_stack_alloc(
         const char *,
-        extensionCount + features->additionalDeviceExtensionCount + 1);
+        extensionCount + features->additionalDeviceExtensionCount + 4);
 
     CreateDeviceExtensionArray(&renderer->supports, deviceExtensions);
     for (i = 0; i < features->additionalDeviceExtensionCount; ++i) {
@@ -12713,7 +12802,19 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     }
 
     if (renderer->supportsMultiview && !coreMultiview) {
-        deviceExtensions[extensionCount++] = VK_KHR_MULTIVIEW_EXTENSION_NAME;
+        AF_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_MULTIVIEW_EXTENSION_NAME);
+    }
+    if (renderer->foveation.method == AF_FOVEATION_DENSITY) {
+        AF_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+    } else if (renderer->foveation.method == AF_FOVEATION_RATE) {
+        AF_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        if (version < VK_API_VERSION_1_2) {
+            AF_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+        }
+        if (version < VK_API_VERSION_1_1) {
+            AF_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_MAINTENANCE_2_EXTENSION_NAME);
+            AF_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_MULTIVIEW_EXTENSION_NAME);
+        }
     }
     deviceCreateInfo.enabledExtensionCount = extensionCount;
     deviceCreateInfo.ppEnabledExtensionNames = deviceExtensions;
@@ -12793,6 +12894,21 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         }
     }
 
+    VkPhysicalDeviceFragmentDensityMapFeaturesEXT densityFeatures = { 0 };
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR rateFeatures = { 0 };
+    if (renderer->foveation.method == AF_FOVEATION_DENSITY) {
+        densityFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT;
+        densityFeatures.fragmentDensityMap = VK_TRUE;
+        densityFeatures.fragmentDensityMapNonSubsampledImages = VK_TRUE;
+        densityFeatures.pNext = (void *)deviceCreateInfo.pNext;
+        deviceCreateInfo.pNext = &densityFeatures;
+    } else if (renderer->foveation.method == AF_FOVEATION_RATE) {
+        rateFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+        rateFeatures.attachmentFragmentShadingRate = VK_TRUE;
+        rateFeatures.pNext = (void *)deviceCreateInfo.pNext;
+        deviceCreateInfo.pNext = &rateFeatures;
+    }
+
 #ifdef HAVE_GPU_OPENXR
     if (renderer->xrInstance) {
         XrResult xrResult;
@@ -12812,6 +12928,10 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         xrDeviceCreateInfo.pfnGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
         SDL_assert(xrDeviceCreateInfo.pfnGetInstanceProcAddr);
         if ((xrResult = xrCreateVulkanDeviceKHR(renderer->xrInstance, &xrDeviceCreateInfo, &renderer->logicalDevice, &vulkanResult)) != XR_SUCCESS) {
+            if (renderer->foveation.method != AF_FOVEATION_NONE) {
+                SDL_stack_free((void *)deviceExtensions);
+                goto retry_without_foveation;
+            }
             SDL_LogError(SDL_LOG_CATEGORY_GPU, "Failed to create OpenXR Vulkan logical device, result %d, %d", xrResult, vulkanResult);
             SDL_stack_free((void *)deviceExtensions);
             return 0;
@@ -12826,11 +12946,26 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
             &renderer->logicalDevice);
     }
     SDL_stack_free((void *)deviceExtensions);
+    if (vulkanResult != VK_SUCCESS && renderer->foveation.method != AF_FOVEATION_NONE) {
+        goto retry_without_foveation;
+    }
     CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateDevice, 0);
 
     if (renderer->supportsMultiview) {
         SDL_SetPointerProperty(renderer->props, AF_GPU_MULTIVIEW_PROPERTY, (void *)&AF_multiview);
         SDL_SetBooleanProperty(renderer->props, AF_GPU_MULTIVIEW_MSAA_PROPERTY, renderer->supportsMultiviewMSAA);
+    }
+
+    if (renderer->foveation.method == AF_FOVEATION_RATE) {
+        renderer->createFoveatedRenderPass2 = (PFN_vkCreateRenderPass2)renderer->vkGetDeviceProcAddr(renderer->logicalDevice,
+            version >= VK_API_VERSION_1_2 ? "vkCreateRenderPass2" : "vkCreateRenderPass2KHR");
+        if (!renderer->createFoveatedRenderPass2) {
+            renderer->foveation.method = AF_FOVEATION_NONE;
+        }
+    }
+    if (renderer->foveation.method != AF_FOVEATION_NONE) {
+        renderer->foveation.begin = AF_VulkanBeginFoveated;
+        SDL_SetPointerProperty(renderer->props, AF_GPU_FOVEATION_PROPERTY, &renderer->foveation);
     }
 
     // Load vkDevice entry points
@@ -12849,6 +12984,14 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         &renderer->unifiedQueue);
 
     return 1;
+
+retry_without_foveation:
+    // The driver or OpenXR runtime can reject an optional feature at logical-device creation.
+    // Rebuild the feature and extension chains, retaining the runtime-selected physical device.
+    SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan foveation device request failed, retrying with full-rate shading");
+    SDL_zero(renderer->foveation);
+    features->requestFoveation = false;
+    return VULKAN_INTERNAL_CreateLogicalDevice(renderer, features);
 }
 
 static void VULKAN_INTERNAL_LoadEntryPoints(void)
@@ -12892,6 +13035,7 @@ static bool VULKAN_INTERNAL_PrepareVulkan(
     SDL_zerop(features);
 
     features->requestMultiview = SDL_GetBooleanProperty(props, AF_GPU_MULTIVIEW_REQUEST_PROPERTY, false);
+    features->requestFoveation = SDL_GetBooleanProperty(props, AF_GPU_FOVEATION_REQUEST_PROPERTY, false);
 
     // Opt out device features (higher compatibility in exchange for reduced functionality)
     features->desiredVulkan10DeviceFeatures.samplerAnisotropy = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true) ? VK_TRUE : VK_FALSE;
