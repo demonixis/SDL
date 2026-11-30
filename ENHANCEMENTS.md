@@ -15,3 +15,4 @@ Only major additions and behavioral changes are listed here; minor fixes and mai
 ## OpenXR and Stereo Rendering
 
 - **OpenXR Vulkan device and swapchain lifecycle** (`src/gpu/vulkan/SDL_gpu_vulkan.c`, `src/gpu/xr/SDL_gpu_openxr.c`, `src/gpu/xr/SDL_openxrdyn.c`): Single OpenXR instance creation during device init, runtime minimum Vulkan API version negotiation, non-transitioning swapchain image wrapping, and safe teardown after session loss without re-enumerating swapchain images.
+- **Vulkan stereo multiview** (`src/gpu/SDL_gpu.c`, `src/gpu/vulkan/SDL_gpu_vulkan.c`, `src/gpu/af_sdl_multiview.h`, `src/gpu/vulkan/af_vulkan_multiview.h`, `src/gpu/vulkan/sdl_vulkan_multiview_query.h`): Single-pass two-view (`0b11`) rendering via Vulkan 1.1 / `VK_KHR_multiview` with 2-layer array color, depth and MSAA resolve attachment views and MoltenVK portability multisample array negotiation.

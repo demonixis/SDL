@@ -39,6 +39,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include "../SDL_sysgpu.h"
+#include "../af_sdl_multiview.h"
 #include "../../events/SDL_windowevents_c.h"
 
 // Global Vulkan Loader Entry Points
@@ -57,6 +58,7 @@ typedef struct VulkanExtensions
     Uint8 KHR_swapchain;
     // Core since 1.1, needed for negative VkViewport::height
     Uint8 KHR_maintenance1;
+    Uint8 KHR_multiview;
 
     // These extensions are optional!
 
@@ -607,6 +609,7 @@ struct VulkanTexture
 
     VkImage image;
     VkImageView fullView; // used for samplers and storage reads
+    VkImageView stereoAttachmentView; // identity swizzle, covers layers 0 and 1
     VkComponentMapping swizzle;
     VkImageAspectFlags aspectFlags;
     Uint32 depth; // used for cleanup only
@@ -918,6 +921,7 @@ typedef struct RenderPassHashTableKey
     Uint32 numResolveTargets;
     RenderPassDepthStencilTargetDescription depthStencilTargetDescription;
     VkSampleCountFlagBits sampleCount;
+    bool multiview;
 } RenderPassHashTableKey;
 
 typedef struct VulkanRenderPassHashTableValue
@@ -969,6 +973,8 @@ typedef struct VulkanCommandBuffer
 
     VulkanComputePipeline *currentComputePipeline;
     VulkanGraphicsPipeline *currentGraphicsPipeline;
+    bool multiview;
+    bool multiviewStarted;
 
     // Keep track of resources transitioned away from their default state to barrier them on pass end
 
@@ -1109,6 +1115,7 @@ struct VulkanCommandPool
 typedef struct VulkanFeatures
 {
     Uint32 desiredApiVersion;
+    bool requestMultiview;
     VkPhysicalDeviceFeatures desiredVulkan10DeviceFeatures;
     VkPhysicalDeviceVulkan11Features desiredVulkan11DeviceFeatures;
     VkPhysicalDeviceVulkan12Features desiredVulkan12DeviceFeatures;
@@ -1157,6 +1164,8 @@ struct VulkanRenderer
     bool supportsPortabilityEnumeration;
     bool supportsFillModeNonSolid;
     bool supportsMultiDrawIndirect;
+    bool supportsMultiview;
+    bool supportsMultiviewMSAA;
 
     VulkanMemoryAllocator *memoryAllocator;
     VkPhysicalDeviceMemoryProperties memoryProperties;
@@ -2849,7 +2858,8 @@ static void VULKAN_INTERNAL_TextureSubresourceMemoryBarrier(
     VulkanTextureUsageMode destinationUsageMode,
     VulkanTextureSubresource *textureSubresource)
 {
-    Uint32 layerCount = 1;
+    // Both attachment layers transition together around a stereo render pass.
+    Uint32 layerCount = commandBuffer->multiview ? 2 : 1;
 
     // VK_KHR_maintenance9 adds the ability to independently transition arbitrary subsets of slices in a 3D texture
     // but otherwise it is not necessarily supported by the driver.
@@ -3161,6 +3171,10 @@ static void VULKAN_INTERNAL_DestroyTexture(
 
     SDL_free(texture->subresources);
 
+    if (texture->stereoAttachmentView) {
+        VULKAN_INTERNAL_RemoveFramebuffersContainingView(renderer, texture->stereoAttachmentView);
+        renderer->vkDestroyImageView(renderer->logicalDevice, texture->stereoAttachmentView, NULL);
+    }
     if (texture->fullView) {
         renderer->vkDestroyImageView(
             renderer->logicalDevice,
@@ -3575,6 +3589,7 @@ static Uint32 SDLCALL VULKAN_INTERNAL_RenderPassHashFunction(void *userdata, con
     result = result * hashFactor + hashTableKey->depthStencilTargetDescription.format;
 
     result = result * hashFactor + hashTableKey->sampleCount;
+    result = result * hashFactor + hashTableKey->multiview;
 
     return result;
 }
@@ -3592,7 +3607,7 @@ static bool SDLCALL VULKAN_INTERNAL_RenderPassHashKeyMatch(void *userdata, const
         return 0;
     }
 
-    if (a->sampleCount != b->sampleCount) {
+    if (a->sampleCount != b->sampleCount || a->multiview != b->multiview) {
         return 0;
     }
 
@@ -5830,6 +5845,19 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     imageCreateInfo.pQueueFamilyIndices = NULL;
     imageCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
+    if (renderer->supportsMultiview && createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
+        layerCount == 2 && (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))) {
+        VkImageFormatProperties supported;
+        VkResult query = renderer->vkGetPhysicalDeviceImageFormatProperties(renderer->physicalDevice, imageCreateInfo.format,
+            imageCreateInfo.imageType, imageCreateInfo.tiling, imageCreateInfo.usage, imageCreateInfo.flags, &supported);
+        if (query != VK_SUCCESS || supported.maxArrayLayers < 2 || !(supported.sampleCounts & imageCreateInfo.samples) ||
+            imageCreateInfo.extent.width > supported.maxExtent.width || imageCreateInfo.extent.height > supported.maxExtent.height) {
+            SDL_free(texture);
+            SDL_SetError("Vulkan does not support the requested stereo attachment format, size or sample count");
+            return NULL;
+        }
+    }
+
     vulkanResult = renderer->vkCreateImage(
         renderer->logicalDevice,
         &imageCreateInfo,
@@ -5888,6 +5916,24 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
         if (vulkanResult != VK_SUCCESS) {
             VULKAN_INTERNAL_DestroyTexture(renderer, texture);
             CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, "vkCreateImageView", NULL);
+        }
+    }
+
+    if (renderer->supportsMultiview && createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
+        layerCount == 2 && createinfo->num_levels == 1 &&
+        (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))) {
+        VkImageViewCreateInfo stereoView = { 0 };
+        stereoView.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        stereoView.image = texture->image;
+        stereoView.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        stereoView.format = imageCreateInfo.format;
+        stereoView.subresourceRange.aspectMask = texture->aspectFlags;
+        stereoView.subresourceRange.levelCount = 1;
+        stereoView.subresourceRange.layerCount = 2;
+        vulkanResult = renderer->vkCreateImageView(renderer->logicalDevice, &stereoView, NULL, &texture->stereoAttachmentView);
+        if (vulkanResult != VK_SUCCESS) {
+            VULKAN_INTERNAL_DestroyTexture(renderer, texture);
+            CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateImageView, NULL);
         }
     }
 
@@ -6142,8 +6188,15 @@ static VulkanTextureSubresource *VULKAN_INTERNAL_PrepareTextureSubresourceForWri
     return textureSubresource;
 }
 
+// Vulkan broadcasts each draw and clear to the two layers of the framebuffer.
+static const Uint32 stereoViewMask = 3;
+static const VkRenderPassMultiviewCreateInfo stereoPass = {
+    VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO, NULL, 1, &stereoViewMask, 0, NULL, 1, &stereoViewMask
+};
+
 static VkRenderPass VULKAN_INTERNAL_CreateRenderPass(
     VulkanRenderer *renderer,
+    bool multiview,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
     const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
@@ -6244,7 +6297,7 @@ static VkRenderPass VULKAN_INTERNAL_CreateRenderPass(
     }
 
     renderPassCreateInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    renderPassCreateInfo.pNext = NULL;
+    renderPassCreateInfo.pNext = multiview ? &stereoPass : NULL;
     renderPassCreateInfo.flags = 0;
     renderPassCreateInfo.pAttachments = attachmentDescriptions;
     renderPassCreateInfo.attachmentCount = attachmentDescriptionCount;
@@ -6266,6 +6319,7 @@ static VkRenderPass VULKAN_INTERNAL_CreateRenderPass(
 
 static VkRenderPass VULKAN_INTERNAL_CreateTransientRenderPass(
     VulkanRenderer *renderer,
+    bool multiview,
     SDL_GPUGraphicsPipelineTargetInfo targetInfo,
     VkSampleCountFlagBits sampleCount)
 {
@@ -6336,7 +6390,7 @@ static VkRenderPass VULKAN_INTERNAL_CreateTransientRenderPass(
     subpass.pResolveAttachments = NULL;
 
     renderPassCreateInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    renderPassCreateInfo.pNext = NULL;
+    renderPassCreateInfo.pNext = multiview ? &stereoPass : NULL;
     renderPassCreateInfo.flags = 0;
     renderPassCreateInfo.pAttachments = attachmentDescriptions;
     renderPassCreateInfo.attachmentCount = attachmentDescriptionCount;
@@ -6362,6 +6416,12 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
 {
     VkResult vulkanResult;
     Uint32 i;
+
+    if (SDL_GetBooleanProperty(createinfo->props, AF_GPU_MULTIVIEW_PIPELINE_PROPERTY, false) &&
+        !((VulkanRenderer *)driverData)->supportsMultiview) {
+        SDL_SetError("Multiview was not enabled on the Vulkan device");
+        return NULL;
+    }
 
     VulkanGraphicsPipeline *graphicsPipeline = (VulkanGraphicsPipeline *)SDL_malloc(sizeof(VulkanGraphicsPipeline));
     VkGraphicsPipelineCreateInfo vkPipelineCreateInfo;
@@ -6403,8 +6463,17 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
 
     VkRenderPass transientRenderPass = VULKAN_INTERNAL_CreateTransientRenderPass(
         renderer,
+        SDL_GetBooleanProperty(createinfo->props, AF_GPU_MULTIVIEW_PIPELINE_PROPERTY, false),
         createinfo->target_info,
         SDLToVK_SampleCount[createinfo->multisample_state.sample_count]);
+
+    if (!transientRenderPass) {
+        SDL_stack_free(vertexInputBindingDescriptions);
+        SDL_stack_free(vertexInputAttributeDescriptions);
+        SDL_stack_free(colorBlendAttachmentStates);
+        SDL_free(graphicsPipeline);
+        return NULL;
+    }
 
     // Dynamic state
 
@@ -7272,6 +7341,7 @@ static void VULKAN_ReleaseGraphicsPipeline(
 
 static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
     VulkanRenderer *renderer,
+    bool multiview,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
     const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
@@ -7282,6 +7352,7 @@ static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
     Uint32 i;
 
     SDL_zero(key);
+    key.multiview = multiview;
 
     for (i = 0; i < numColorTargets; i += 1) {
         key.colorTargetDescriptions[i].format = SDLToVK_TextureFormat[((VulkanTextureContainer *)colorTargetInfos[i].texture)->header.info.format];
@@ -7331,6 +7402,7 @@ static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
 
     renderPassHandle = VULKAN_INTERNAL_CreateRenderPass(
         renderer,
+        multiview,
         colorTargetInfos,
         numColorTargets,
         depthStencilTargetInfo);
@@ -7359,6 +7431,7 @@ static VkRenderPass VULKAN_INTERNAL_FetchRenderPass(
 
 static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
     VulkanRenderer *renderer,
+    bool multiview,
     VkRenderPass renderPass,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
@@ -7388,16 +7461,16 @@ static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
 
         Uint32 rtvIndex =
             container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? colorTargetInfos[i].layer_or_depth_plane : 0;
-        key.colorAttachmentViews[i] = subresource->renderTargetViews[rtvIndex];
+        key.colorAttachmentViews[i] = multiview ? subresource->parent->stereoAttachmentView : subresource->renderTargetViews[rtvIndex];
 
-        if (colorTargetInfos[i].resolve_texture != NULL) {
+        if (colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE || colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
             VulkanTextureContainer *resolveTextureContainer = (VulkanTextureContainer *)colorTargetInfos[i].resolve_texture;
             VulkanTextureSubresource *resolveSubresource = VULKAN_INTERNAL_FetchTextureSubresource(
                 resolveTextureContainer,
-                colorTargetInfos[i].layer_or_depth_plane,
-                colorTargetInfos[i].mip_level);
+                colorTargetInfos[i].resolve_layer,
+                colorTargetInfos[i].resolve_mip_level);
 
-            key.resolveAttachmentViews[key.numResolveAttachments] = resolveSubresource->renderTargetViews[0];
+            key.resolveAttachmentViews[key.numResolveAttachments] = multiview ? resolveSubresource->parent->stereoAttachmentView : resolveSubresource->renderTargetViews[0];
             key.numResolveAttachments += 1;
         }
     }
@@ -7409,7 +7482,7 @@ static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
             (VulkanTextureContainer *)depthStencilTargetInfo->texture,
             depthStencilTargetInfo->layer,
             depthStencilTargetInfo->mip_level);
-        key.depthStencilAttachmentView = subresource->depthStencilView;
+        key.depthStencilAttachmentView = multiview ? subresource->parent->stereoAttachmentView : subresource->depthStencilView;
     }
 
     key.width = width;
@@ -7433,41 +7506,15 @@ static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
 
     // Create a new framebuffer
 
+    Uint32 resolveIndex = 0;
     for (i = 0; i < numColorTargets; i += 1) {
-        VulkanTextureContainer *container = (VulkanTextureContainer *)colorTargetInfos[i].texture;
-        VulkanTextureSubresource *subresource = VULKAN_INTERNAL_FetchTextureSubresource(
-            container,
-            container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? 0 : colorTargetInfos[i].layer_or_depth_plane,
-            colorTargetInfos[i].mip_level);
-
-        Uint32 rtvIndex =
-            container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? colorTargetInfos[i].layer_or_depth_plane : 0;
-
-        imageViewAttachments[attachmentCount] = subresource->renderTargetViews[rtvIndex];
-
-        attachmentCount += 1;
-
+        imageViewAttachments[attachmentCount++] = key.colorAttachmentViews[i];
         if (colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE || colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
-            VulkanTextureContainer *resolveContainer = (VulkanTextureContainer *)colorTargetInfos[i].resolve_texture;
-            VulkanTextureSubresource *resolveSubresource = VULKAN_INTERNAL_FetchTextureSubresource(
-                resolveContainer,
-                colorTargetInfos[i].resolve_layer,
-                colorTargetInfos[i].resolve_mip_level);
-
-            imageViewAttachments[attachmentCount] = resolveSubresource->renderTargetViews[0];
-
-            attachmentCount += 1;
+            imageViewAttachments[attachmentCount++] = key.resolveAttachmentViews[resolveIndex++];
         }
     }
-
-    if (depthStencilTargetInfo != NULL) {
-        VulkanTextureSubresource *subresource = VULKAN_INTERNAL_FetchTextureSubresource(
-            (VulkanTextureContainer *)depthStencilTargetInfo->texture,
-            depthStencilTargetInfo->layer,
-            depthStencilTargetInfo->mip_level);
-        imageViewAttachments[attachmentCount] = subresource->depthStencilView;
-
-        attachmentCount += 1;
+    if (depthStencilTargetInfo) {
+        imageViewAttachments[attachmentCount++] = key.depthStencilAttachmentView;
     }
 
     framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -8014,6 +8061,7 @@ static void VULKAN_BeginRenderPass(
 
     renderPass = VULKAN_INTERNAL_FetchRenderPass(
         renderer,
+        vulkanCommandBuffer->multiview,
         colorTargetInfos,
         numColorTargets,
         depthStencilTargetInfo);
@@ -8024,6 +8072,7 @@ static void VULKAN_BeginRenderPass(
 
     framebuffer = VULKAN_INTERNAL_FetchFramebuffer(
         renderer,
+        vulkanCommandBuffer->multiview,
         renderPass,
         colorTargetInfos,
         numColorTargets,
@@ -8079,6 +8128,7 @@ static void VULKAN_BeginRenderPass(
         &renderPassBeginInfo,
         VK_SUBPASS_CONTENTS_INLINE);
 
+    vulkanCommandBuffer->multiviewStarted = vulkanCommandBuffer->multiview;
     SDL_stack_free(clearValues);
 
     // Set sensible default states
@@ -8238,8 +8288,9 @@ static void VULKAN_EndRenderPass(
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
     Uint32 i;
 
-    renderer->vkCmdEndRenderPass(
-        vulkanCommandBuffer->commandBuffer);
+    if (!vulkanCommandBuffer->multiview || vulkanCommandBuffer->multiviewStarted) {
+        renderer->vkCmdEndRenderPass(vulkanCommandBuffer->commandBuffer);
+    }
 
     for (i = 0; i < vulkanCommandBuffer->colorAttachmentSubresourceCount; i += 1) {
         VULKAN_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
@@ -8268,6 +8319,8 @@ static void VULKAN_EndRenderPass(
         vulkanCommandBuffer->depthStencilAttachmentSubresource = NULL;
     }
 
+    vulkanCommandBuffer->multiview = false;
+    vulkanCommandBuffer->multiviewStarted = false;
     vulkanCommandBuffer->currentGraphicsPipeline = NULL;
 
     vulkanCommandBuffer->vertexResourceDescriptorSet = VK_NULL_HANDLE;
@@ -9690,6 +9743,8 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
 
     commandBuffer->currentComputePipeline = NULL;
     commandBuffer->currentGraphicsPipeline = NULL;
+    commandBuffer->multiview = false;
+    commandBuffer->multiviewStarted = false;
 
     SDL_zeroa(commandBuffer->colorAttachmentSubresources);
     SDL_zeroa(commandBuffer->resolveAttachmentSubresources);
@@ -11277,7 +11332,7 @@ static inline Uint8 CheckDeviceExtensions(
         supports->ext = 1;                   \
     }
         CHECK(KHR_swapchain)
-        else CHECK(KHR_maintenance1) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
+        else CHECK(KHR_maintenance1) else CHECK(KHR_multiview) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
 #undef CHECK
     }
 
@@ -12565,6 +12620,8 @@ static Uint8 VULKAN_INTERNAL_DeterminePhysicalDevice(VulkanRenderer *renderer, V
     return 1;
 }
 
+#include "af_vulkan_multiview.h"
+
 static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     VulkanRenderer *renderer,
     VulkanFeatures *features)
@@ -12605,6 +12662,12 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         renderer->supportsMultiDrawIndirect = true;
     }
 
+    const bool coreMultiview = SDL_min(SDL_max(features->desiredApiVersion, renderer->minimumVkVersion),
+                                          renderer->physicalDeviceProperties.properties.apiVersion) >= VK_API_VERSION_1_1;
+    if (features->requestMultiview) {
+        AF_QueryMultiview(renderer, coreMultiview);
+    }
+
     // creating the logical device
 
     deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -12616,7 +12679,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         portabilityFeatures.imageViewFormatReinterpretation = VK_FALSE;
         portabilityFeatures.imageViewFormatSwizzle = VK_TRUE;
         portabilityFeatures.imageView2DOn3DImage = VK_FALSE;
-        portabilityFeatures.multisampleArrayImage = VK_FALSE;
+        portabilityFeatures.multisampleArrayImage = renderer->supportsMultiviewMSAA;
         portabilityFeatures.mutableComparisonSamplers = VK_FALSE;
         portabilityFeatures.pointPolygons = VK_FALSE;
         portabilityFeatures.samplerMipLodBias = VK_FALSE; // Technically should be true, but eh
@@ -12642,13 +12705,16 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
 
     deviceExtensions = SDL_stack_alloc(
         const char *,
-        extensionCount + features->additionalDeviceExtensionCount);
+        extensionCount + features->additionalDeviceExtensionCount + 1);
 
     CreateDeviceExtensionArray(&renderer->supports, deviceExtensions);
     for (i = 0; i < features->additionalDeviceExtensionCount; ++i) {
         deviceExtensions[extensionCount++] = features->additionalDeviceExtensionNames[i];
     }
 
+    if (renderer->supportsMultiview && !coreMultiview) {
+        deviceExtensions[extensionCount++] = VK_KHR_MULTIVIEW_EXTENSION_NAME;
+    }
     deviceCreateInfo.enabledExtensionCount = extensionCount;
     deviceCreateInfo.ppEnabledExtensionNames = deviceExtensions;
 
@@ -12664,14 +12730,21 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         VkPhysicalDeviceVariablePointersFeatures varPointers;
     } legacyFeatures;
 
+    VkPhysicalDeviceMultiviewFeatures stereoFeatures = { 0 };
     if (features->usesCustomVulkanOptions && minor > 0) {
+        void *deviceChain = (void *)deviceCreateInfo.pNext;
+        features->desiredVulkan11DeviceFeatures.multiview |= renderer->supportsMultiview;
         featureList.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         featureList.features = features->desiredVulkan10DeviceFeatures;
         if (minor > 1) {
             featureList.pNext = &features->desiredVulkan11DeviceFeatures;
             features->desiredVulkan11DeviceFeatures.pNext = &features->desiredVulkan12DeviceFeatures;
             features->desiredVulkan12DeviceFeatures.pNext = minor > 2 ? &features->desiredVulkan13DeviceFeatures : NULL;
-            features->desiredVulkan13DeviceFeatures.pNext = NULL;
+            if (minor > 2) {
+                features->desiredVulkan13DeviceFeatures.pNext = deviceChain;
+            } else {
+                features->desiredVulkan12DeviceFeatures.pNext = deviceChain;
+            }
         } else {
             // Break VkPhysicalDeviceVulkan11Features into pre 1.2 structures for Vulkan 1.1 Support
             SDL_zero(legacyFeatures);
@@ -12706,11 +12779,18 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
             legacyFeatures.protectedMem.pNext = &legacyFeatures.ycbcr;
             legacyFeatures.ycbcr.pNext = &legacyFeatures.drawParams;
             legacyFeatures.drawParams.pNext = &legacyFeatures.varPointers;
+            legacyFeatures.varPointers.pNext = deviceChain;
         }
         deviceCreateInfo.pEnabledFeatures = NULL;
         deviceCreateInfo.pNext = &featureList;
     } else {
         deviceCreateInfo.pEnabledFeatures = &features->desiredVulkan10DeviceFeatures;
+        if (renderer->supportsMultiview) {
+            stereoFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+            stereoFeatures.multiview = VK_TRUE;
+            stereoFeatures.pNext = (void *)deviceCreateInfo.pNext;
+            deviceCreateInfo.pNext = &stereoFeatures;
+        }
     }
 
 #ifdef HAVE_GPU_OPENXR
@@ -12747,6 +12827,11 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     }
     SDL_stack_free((void *)deviceExtensions);
     CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateDevice, 0);
+
+    if (renderer->supportsMultiview) {
+        SDL_SetPointerProperty(renderer->props, AF_GPU_MULTIVIEW_PROPERTY, (void *)&AF_multiview);
+        SDL_SetBooleanProperty(renderer->props, AF_GPU_MULTIVIEW_MSAA_PROPERTY, renderer->supportsMultiviewMSAA);
+    }
 
     // Load vkDevice entry points
 
@@ -12805,6 +12890,8 @@ static bool VULKAN_INTERNAL_PrepareVulkan(
     VULKAN_INTERNAL_LoadEntryPoints();
 
     SDL_zerop(features);
+
+    features->requestMultiview = SDL_GetBooleanProperty(props, AF_GPU_MULTIVIEW_REQUEST_PROPERTY, false);
 
     // Opt out device features (higher compatibility in exchange for reduced functionality)
     features->desiredVulkan10DeviceFeatures.samplerAnisotropy = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true) ? VK_TRUE : VK_FALSE;

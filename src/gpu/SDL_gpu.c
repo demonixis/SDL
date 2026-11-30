@@ -20,6 +20,7 @@
 */
 #include "SDL_internal.h"
 #include "SDL_sysgpu.h"
+#include "af_sdl_multiview.h"
 
 /* Normally this macro would use something like SDL_IsObjectValid, but in GPU's
  * case we can prioritize performance and be more trusting of application
@@ -1371,8 +1372,8 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
         } else {
             if (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY) {
                 // Array Texture Validation
-                if (createinfo->sample_count > SDL_GPU_SAMPLECOUNT_1) {
-                    SDL_assert_release(!"For array textures: sample_count must be SDL_GPU_SAMPLECOUNT_1");
+                if (createinfo->sample_count > SDL_GPU_SAMPLECOUNT_1 && !AF_SupportsMultiviewMSAA(device)) {
+                    SDL_assert_release(!"Multisampled arrays require Vulkan multiview array support");
                     failed = true;
                 }
             }
