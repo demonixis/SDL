@@ -463,6 +463,13 @@ typedef struct VulkanCommandBufferTimingSlot
     VkQueryPool pool;
 } VulkanCommandBufferTimingSlot;
 
+typedef struct VulkanTimestampQueryPool
+{
+    TimestampQueryPoolCommonHeader header;
+    VkQueryPool pool;
+    SDL_AtomicInt referenceCount;
+} VulkanTimestampQueryPool;
+
 typedef struct VulkanFenceHandle
 {
     VkFence fence;
@@ -982,6 +989,11 @@ typedef struct VulkanCommandBuffer
     VulkanCommandPool *commandPool;
     VulkanCommandBufferTimingSlot *timingSlot;
     bool timingEnabled;
+    VulkanTimestampQueryPool *pendingTimestampPool;
+    Uint32 pendingTimestampBegin;
+    Uint32 pendingTimestampEnd;
+    VulkanTimestampQueryPool *activePassTimestampPool;
+    Uint32 activePassTimestampEnd;
 
     VulkanPresentData *presentDatas;
     Uint32 presentDataCount;
@@ -1101,6 +1113,10 @@ typedef struct VulkanCommandBuffer
     VulkanSampler **usedSamplers;
     Sint32 usedSamplerCount;
     Sint32 usedSamplerCapacity;
+
+    VulkanTimestampQueryPool **usedTimestampQueryPools;
+    Sint32 usedTimestampQueryPoolCount;
+    Sint32 usedTimestampQueryPoolCapacity;
 
     VulkanGraphicsPipeline **usedGraphicsPipelines;
     Sint32 usedGraphicsPipelineCount;
@@ -1251,6 +1267,10 @@ struct VulkanRenderer
     VulkanSampler **samplersToDestroy;
     Uint32 samplersToDestroyCount;
     Uint32 samplersToDestroyCapacity;
+
+    VulkanTimestampQueryPool **timestampQueryPoolsToDestroy;
+    Uint32 timestampQueryPoolsToDestroyCount;
+    Uint32 timestampQueryPoolsToDestroyCapacity;
 
     VulkanGraphicsPipeline **graphicsPipelinesToDestroy;
     Uint32 graphicsPipelinesToDestroyCount;
@@ -2580,6 +2600,64 @@ static void VULKAN_INTERNAL_TrackSampler(
         sampler->referenceCount);
 }
 
+static void VULKAN_INTERNAL_TrackTimestampQueryPool(
+    VulkanCommandBuffer *commandBuffer,
+    VulkanTimestampQueryPool *pool)
+{
+    TRACK_RESOURCE(
+        pool,
+        VulkanTimestampQueryPool *,
+        usedTimestampQueryPools,
+        usedTimestampQueryPoolCount,
+        usedTimestampQueryPoolCapacity,
+        pool->referenceCount);
+}
+
+static void VULKAN_INTERNAL_BeginPassTimestamps(
+    VulkanRenderer *renderer,
+    VulkanCommandBuffer *commandBuffer)
+{
+    VulkanTimestampQueryPool *pool = commandBuffer->pendingTimestampPool;
+    const Uint32 beginIndex = commandBuffer->pendingTimestampBegin;
+    const Uint32 endIndex = commandBuffer->pendingTimestampEnd;
+
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activePassTimestampPool = pool;
+    commandBuffer->activePassTimestampEnd = endIndex;
+
+    if (pool != NULL) {
+        VULKAN_INTERNAL_TrackTimestampQueryPool(commandBuffer, pool);
+        if (beginIndex != SDL_GPU_TIMESTAMP_DONT_SAMPLE) {
+            renderer->vkCmdWriteTimestamp(
+                commandBuffer->commandBuffer,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                pool->pool,
+                beginIndex);
+        }
+    }
+}
+
+static void VULKAN_INTERNAL_EndPassTimestamps(
+    VulkanRenderer *renderer,
+    VulkanCommandBuffer *commandBuffer)
+{
+    VulkanTimestampQueryPool *pool = commandBuffer->activePassTimestampPool;
+    const Uint32 endIndex = commandBuffer->activePassTimestampEnd;
+
+    commandBuffer->activePassTimestampPool = NULL;
+    commandBuffer->activePassTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
+    if (pool != NULL && endIndex != SDL_GPU_TIMESTAMP_DONT_SAMPLE) {
+        renderer->vkCmdWriteTimestamp(
+            commandBuffer->commandBuffer,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            pool->pool,
+            endIndex);
+    }
+}
+
 static void VULKAN_INTERNAL_TrackGraphicsPipeline(
     VulkanCommandBuffer *commandBuffer,
     VulkanGraphicsPipeline *graphicsPipeline)
@@ -3329,6 +3407,7 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
         SDL_free(commandBuffer->usedTextures);
         SDL_free(commandBuffer->texturesUsedInPendingTransfers);
         SDL_free(commandBuffer->usedSamplers);
+        SDL_free(commandBuffer->usedTimestampQueryPools);
         SDL_free(commandBuffer->usedGraphicsPipelines);
         SDL_free(commandBuffer->usedComputePipelines);
         SDL_free(commandBuffer->usedFramebuffers);
@@ -5211,6 +5290,7 @@ static void VULKAN_DestroyDevice(
     SDL_free(renderer->computePipelinesToDestroy);
     SDL_free(renderer->shadersToDestroy);
     SDL_free(renderer->samplersToDestroy);
+    SDL_free(renderer->timestampQueryPoolsToDestroy);
     SDL_free(renderer->framebuffersToDestroy);
     SDL_free(renderer->allocationsToDefrag);
 
@@ -8259,6 +8339,8 @@ static void VULKAN_BeginRenderPass(
     Uint32 framebufferWidth = SDL_MAX_UINT32;
     Uint32 framebufferHeight = SDL_MAX_UINT32;
 
+    VULKAN_INTERNAL_BeginPassTimestamps(renderer, vulkanCommandBuffer);
+
     for (i = 0; i < numColorTargets; i += 1) {
         VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)colorTargetInfos[i].texture;
 
@@ -8583,6 +8665,8 @@ static void VULKAN_EndRenderPass(
         renderer->vkCmdEndRenderPass(vulkanCommandBuffer->commandBuffer);
     }
 
+    VULKAN_INTERNAL_EndPassTimestamps(renderer, vulkanCommandBuffer);
+
     for (i = 0; i < vulkanCommandBuffer->colorAttachmentSubresourceCount; i += 1) {
         VULKAN_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
             renderer,
@@ -8654,6 +8738,8 @@ static void VULKAN_BeginComputePass(
     Uint32 i;
 
     vulkanCommandBuffer->readWriteComputeStorageTextureSubresourceCount = numStorageTextureBindings;
+
+    VULKAN_INTERNAL_BeginPassTimestamps(renderer, vulkanCommandBuffer);
 
     for (i = 0; i < numStorageTextureBindings; i += 1) {
         VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)storageTextureBindings[i].texture;
@@ -9163,6 +9249,8 @@ static void VULKAN_EndComputePass(
         }
     }
 
+    VULKAN_INTERNAL_EndPassTimestamps(vulkanCommandBuffer->renderer, vulkanCommandBuffer);
+
     for (i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
         if (vulkanCommandBuffer->readOnlyComputeStorageBuffers[i] != NULL) {
             VULKAN_INTERNAL_BufferTransitionToDefaultUsage(
@@ -9224,8 +9312,8 @@ static void VULKAN_UnmapTransferBuffer(
 static void VULKAN_BeginCopyPass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    // no-op
-    (void)commandBuffer;
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VULKAN_INTERNAL_BeginPassTimestamps(vulkanCommandBuffer->renderer, vulkanCommandBuffer);
 }
 
 static void VULKAN_UploadToTexture(
@@ -9663,8 +9751,8 @@ static void VULKAN_GenerateMipmaps(
 static void VULKAN_EndCopyPass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    // no-op
-    (void)commandBuffer;
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VULKAN_INTERNAL_EndPassTimestamps(vulkanCommandBuffer->renderer, vulkanCommandBuffer);
 }
 
 static void VULKAN_Blit(
@@ -9887,6 +9975,10 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
     commandBuffer->usedSamplers = SDL_malloc(
         commandBuffer->usedSamplerCapacity * sizeof(VulkanSampler *));
 
+    commandBuffer->usedTimestampQueryPoolCapacity = 0;
+    commandBuffer->usedTimestampQueryPoolCount = 0;
+    commandBuffer->usedTimestampQueryPools = NULL;
+
     commandBuffer->usedGraphicsPipelineCapacity = 4;
     commandBuffer->usedGraphicsPipelineCount = 0;
     commandBuffer->usedGraphicsPipelines = SDL_malloc(
@@ -10040,6 +10132,11 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
     commandBuffer->multiviewStarted = false;
     commandBuffer->timingSlot = NULL;
     commandBuffer->timingEnabled = false;
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activePassTimestampPool = NULL;
+    commandBuffer->activePassTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
 
     SDL_zeroa(commandBuffer->colorAttachmentSubresources);
     SDL_zeroa(commandBuffer->resolveAttachmentSubresources);
@@ -10288,6 +10385,191 @@ static bool VULKAN_GetFenceCommandBufferTimeNS(
     }
     if (endNS != NULL) {
         *endNS = s + dur;
+    }
+    return true;
+}
+
+static void VULKAN_INTERNAL_DestroyTimestampQueryPool(
+    VulkanRenderer *renderer,
+    VulkanTimestampQueryPool *pool)
+{
+    if (pool == NULL) {
+        return;
+    }
+    if (pool->pool != VK_NULL_HANDLE) {
+        renderer->vkDestroyQueryPool(renderer->logicalDevice, pool->pool, NULL);
+    }
+    SDL_free(pool);
+}
+
+static SDL_GPUTimestampQueryPool *VULKAN_CreateTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    Uint32 capacity)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VkQueryPoolCreateInfo poolCreateInfo;
+    VkQueryPool vkPool = VK_NULL_HANDLE;
+    VkResult result;
+
+    if (!renderer->supportsCommandBufferTiming) {
+        SDL_SetError("GPU timestamp query pools are not supported by this Vulkan device");
+        return NULL;
+    }
+
+    SDL_zero(poolCreateInfo);
+    poolCreateInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    poolCreateInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    poolCreateInfo.queryCount = capacity;
+
+    result = renderer->vkCreateQueryPool(
+        renderer->logicalDevice,
+        &poolCreateInfo,
+        NULL,
+        &vkPool);
+    if (result != VK_SUCCESS) {
+        CHECK_VULKAN_ERROR_AND_RETURN(result, vkCreateQueryPool, NULL);
+    }
+
+    VulkanTimestampQueryPool *pool = (VulkanTimestampQueryPool *)SDL_calloc(1, sizeof(VulkanTimestampQueryPool));
+    if (pool == NULL) {
+        renderer->vkDestroyQueryPool(renderer->logicalDevice, vkPool, NULL);
+        return NULL;
+    }
+    pool->header.capacity = capacity;
+    pool->pool = vkPool;
+    SDL_SetAtomicInt(&pool->referenceCount, 0);
+    return (SDL_GPUTimestampQueryPool *)pool;
+}
+
+static void VULKAN_ReleaseTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanTimestampQueryPool *vulkanPool = (VulkanTimestampQueryPool *)pool;
+
+    SDL_LockMutex(renderer->disposeLock);
+
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->timestampQueryPoolsToDestroy,
+        VulkanTimestampQueryPool *,
+        renderer->timestampQueryPoolsToDestroyCount + 1,
+        renderer->timestampQueryPoolsToDestroyCapacity,
+        renderer->timestampQueryPoolsToDestroyCapacity ? renderer->timestampQueryPoolsToDestroyCapacity * 2 : 4);
+
+    renderer->timestampQueryPoolsToDestroy[renderer->timestampQueryPoolsToDestroyCount] = vulkanPool;
+    renderer->timestampQueryPoolsToDestroyCount += 1;
+
+    SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static void VULKAN_ResetTimestampQueryPool(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanTimestampQueryPool *vulkanPool = (VulkanTimestampQueryPool *)pool;
+
+    renderer->vkCmdResetQueryPool(
+        vulkanCommandBuffer->commandBuffer,
+        vulkanPool->pool,
+        firstQuery,
+        queryCount);
+    VULKAN_INTERNAL_TrackTimestampQueryPool(vulkanCommandBuffer, vulkanPool);
+}
+
+static void VULKAN_SetNextPassTimestamps(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 beginQueryIndex,
+    Uint32 endQueryIndex)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    vulkanCommandBuffer->pendingTimestampPool = (VulkanTimestampQueryPool *)pool;
+    vulkanCommandBuffer->pendingTimestampBegin = (pool != NULL) ? beginQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    vulkanCommandBuffer->pendingTimestampEnd = (pool != NULL) ? endQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+}
+
+static void VULKAN_WriteTimestamp(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 queryIndex)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanTimestampQueryPool *vulkanPool = (VulkanTimestampQueryPool *)pool;
+
+    renderer->vkCmdWriteTimestamp(
+        vulkanCommandBuffer->commandBuffer,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        vulkanPool->pool,
+        queryIndex);
+    VULKAN_INTERNAL_TrackTimestampQueryPool(vulkanCommandBuffer, vulkanPool);
+}
+
+static bool VULKAN_GetTimestampQueryResultsNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount,
+    Uint64 *outTimestampsNS)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanTimestampQueryPool *vulkanPool = (VulkanTimestampQueryPool *)pool;
+    Uint64 stackTicks[64];
+    Uint64 *rawTicks = stackTicks;
+    VkResult result;
+
+    if (!renderer->supportsCommandBufferTiming) {
+        return false;
+    }
+
+    if (queryCount > SDL_arraysize(stackTicks)) {
+        rawTicks = (Uint64 *)SDL_malloc(queryCount * sizeof(Uint64));
+        if (rawTicks == NULL) {
+            return false;
+        }
+    }
+
+    result = renderer->vkGetQueryPoolResults(
+        renderer->logicalDevice,
+        vulkanPool->pool,
+        firstQuery,
+        queryCount,
+        queryCount * sizeof(Uint64),
+        rawTicks,
+        sizeof(Uint64),
+        VK_QUERY_RESULT_64_BIT);
+
+    if (result != VK_SUCCESS) {
+        if (rawTicks != stackTicks) {
+            SDL_free(rawTicks);
+        }
+        return false;
+    }
+
+    const Uint64 halfRange = (renderer->timestampValidBits == 64)
+        ? (1ULL << 63)
+        : (1ULL << (renderer->timestampValidBits - 1));
+    const Uint64 baseTicks = rawTicks[0] & renderer->timestampMask;
+    const Uint64 baseNs = (Uint64)((double)baseTicks * (double)renderer->timestampPeriodNs);
+
+    for (Uint32 i = 0; i < queryCount; i += 1) {
+        const Uint64 delta = (rawTicks[i] - baseTicks) & renderer->timestampMask;
+        if (delta <= halfRange) {
+            outTimestampsNS[i] = baseNs + (Uint64)((double)delta * (double)renderer->timestampPeriodNs);
+        } else {
+            const Uint64 back = (baseTicks - rawTicks[i]) & renderer->timestampMask;
+            const Uint64 backNs = (Uint64)((double)back * (double)renderer->timestampPeriodNs);
+            outTimestampsNS[i] = (baseNs >= backNs) ? (baseNs - backNs) : 0;
+        }
+    }
+
+    if (rawTicks != stackTicks) {
+        SDL_free(rawTicks);
     }
     return true;
 }
@@ -11080,6 +11362,18 @@ static void VULKAN_INTERNAL_PerformPendingDestroys(
         }
     }
 
+    for (Sint32 i = renderer->timestampQueryPoolsToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->timestampQueryPoolsToDestroy[i]->referenceCount) == 0) {
+            VULKAN_INTERNAL_DestroyTimestampQueryPool(
+                renderer,
+                renderer->timestampQueryPoolsToDestroy[i]);
+
+            renderer->timestampQueryPoolsToDestroy[i] =
+                renderer->timestampQueryPoolsToDestroy[renderer->timestampQueryPoolsToDestroyCount - 1];
+            renderer->timestampQueryPoolsToDestroyCount -= 1;
+        }
+    }
+
     for (Sint32 i = renderer->framebuffersToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->framebuffersToDestroy[i]->referenceCount) == 0) {
             VULKAN_INTERNAL_DestroyFramebuffer(
@@ -11152,6 +11446,16 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
         (void)SDL_AtomicDecRef(&commandBuffer->usedSamplers[i]->referenceCount);
     }
     commandBuffer->usedSamplerCount = 0;
+
+    for (Sint32 i = 0; i < commandBuffer->usedTimestampQueryPoolCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedTimestampQueryPools[i]->referenceCount);
+    }
+    commandBuffer->usedTimestampQueryPoolCount = 0;
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activePassTimestampPool = NULL;
+    commandBuffer->activePassTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
 
     for (Sint32 i = 0; i < commandBuffer->usedGraphicsPipelineCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedGraphicsPipelines[i]->referenceCount);
@@ -14111,6 +14415,14 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         SDL_SetBooleanProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
+            renderer->supportsCommandBufferTiming);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN,
+            renderer->supportsCommandBufferTiming);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
             renderer->supportsCommandBufferTiming);
     }
     AF_VulkanRegisterFrameTiming(renderer);

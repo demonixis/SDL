@@ -756,6 +756,21 @@ typedef struct D3D12CommandBufferTimingSlot
     ID3D12Resource *readbackBuffer;
 } D3D12CommandBufferTimingSlot;
 
+typedef struct D3D12TimestampQueryPool
+{
+    TimestampQueryPoolCommonHeader header;
+    ID3D12QueryHeap *queryHeap;
+    ID3D12Resource *readbackBuffer;
+    SDL_AtomicInt referenceCount;
+} D3D12TimestampQueryPool;
+
+typedef struct D3D12TimestampResolveRange
+{
+    D3D12TimestampQueryPool *pool;
+    Uint32 minQuery;
+    Uint32 maxQuery;
+} D3D12TimestampResolveRange;
+
 typedef struct D3D12Fence
 {
     ID3D12Fence *handle;
@@ -1007,6 +1022,10 @@ struct D3D12Renderer
     Uint32 samplersToDestroyCount;
     Uint32 samplersToDestroyCapacity;
 
+    D3D12TimestampQueryPool **timestampQueryPoolsToDestroy;
+    Uint32 timestampQueryPoolsToDestroyCount;
+    Uint32 timestampQueryPoolsToDestroyCapacity;
+
     D3D12GraphicsPipeline **graphicsPipelinesToDestroy;
     Uint32 graphicsPipelinesToDestroyCount;
     Uint32 graphicsPipelinesToDestroyCapacity;
@@ -1045,6 +1064,14 @@ struct D3D12CommandBuffer
     bool autoReleaseFence;
     D3D12CommandBufferTimingSlot *timingSlot;
     bool timingEnabled;
+    D3D12TimestampQueryPool *pendingTimestampPool;
+    Uint32 pendingTimestampBegin;
+    Uint32 pendingTimestampEnd;
+    D3D12TimestampQueryPool *activePassTimestampPool;
+    Uint32 activePassTimestampEnd;
+    D3D12TimestampResolveRange *timestampResolveRanges;
+    Uint32 timestampResolveRangeCount;
+    Uint32 timestampResolveRangeCapacity;
 
     // Presentation data
     D3D12PresentData *presentDatas;
@@ -1134,6 +1161,10 @@ struct D3D12CommandBuffer
     D3D12Sampler **usedSamplers;
     Uint32 usedSamplerCount;
     Uint32 usedSamplerCapacity;
+
+    D3D12TimestampQueryPool **usedTimestampQueryPools;
+    Uint32 usedTimestampQueryPoolCount;
+    Uint32 usedTimestampQueryPoolCapacity;
 
     D3D12GraphicsPipeline **usedGraphicsPipelines;
     Uint32 usedGraphicsPipelineCount;
@@ -1865,6 +1896,8 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     SDL_free(commandBuffer->usedTextures);
     SDL_free(commandBuffer->usedBuffers);
     SDL_free(commandBuffer->usedSamplers);
+    SDL_free(commandBuffer->usedTimestampQueryPools);
+    SDL_free(commandBuffer->timestampResolveRanges);
     SDL_free(commandBuffer->usedGraphicsPipelines);
     SDL_free(commandBuffer->usedComputePipelines);
     SDL_free(commandBuffer->usedDescriptorHeaps);
@@ -1955,6 +1988,7 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
     SDL_free(renderer->buffersToDestroy);
     SDL_free(renderer->texturesToDestroy);
     SDL_free(renderer->samplersToDestroy);
+    SDL_free(renderer->timestampQueryPoolsToDestroy);
     SDL_free(renderer->graphicsPipelinesToDestroy);
     SDL_free(renderer->computePipelinesToDestroy);
 
@@ -2378,6 +2412,278 @@ static void D3D12_INTERNAL_TrackSampler(
         usedSamplers,
         usedSamplerCount,
         usedSamplerCapacity)
+}
+
+static void D3D12_INTERNAL_TrackTimestampQueryPool(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12TimestampQueryPool *pool)
+{
+    TRACK_RESOURCE(
+        pool,
+        D3D12TimestampQueryPool *,
+        usedTimestampQueryPools,
+        usedTimestampQueryPoolCount,
+        usedTimestampQueryPoolCapacity)
+}
+
+static void D3D12_INTERNAL_RecordTimestampQuery(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12TimestampQueryPool *pool,
+    Uint32 queryIndex)
+{
+    ID3D12GraphicsCommandList_EndQuery(
+        commandBuffer->graphicsCommandList,
+        pool->queryHeap,
+        D3D12_QUERY_TYPE_TIMESTAMP,
+        queryIndex);
+
+    D3D12_INTERNAL_TrackTimestampQueryPool(commandBuffer, pool);
+
+    for (Uint32 i = 0; i < commandBuffer->timestampResolveRangeCount; i += 1) {
+        if (commandBuffer->timestampResolveRanges[i].pool == pool) {
+            if (queryIndex < commandBuffer->timestampResolveRanges[i].minQuery) {
+                commandBuffer->timestampResolveRanges[i].minQuery = queryIndex;
+            }
+            if (queryIndex > commandBuffer->timestampResolveRanges[i].maxQuery) {
+                commandBuffer->timestampResolveRanges[i].maxQuery = queryIndex;
+            }
+            return;
+        }
+    }
+
+    EXPAND_ARRAY_IF_NEEDED(
+        commandBuffer->timestampResolveRanges,
+        D3D12TimestampResolveRange,
+        commandBuffer->timestampResolveRangeCount + 1,
+        commandBuffer->timestampResolveRangeCapacity,
+        commandBuffer->timestampResolveRangeCapacity ? commandBuffer->timestampResolveRangeCapacity * 2 : 4);
+    commandBuffer->timestampResolveRanges[commandBuffer->timestampResolveRangeCount].pool = pool;
+    commandBuffer->timestampResolveRanges[commandBuffer->timestampResolveRangeCount].minQuery = queryIndex;
+    commandBuffer->timestampResolveRanges[commandBuffer->timestampResolveRangeCount].maxQuery = queryIndex;
+    commandBuffer->timestampResolveRangeCount += 1;
+}
+
+static void D3D12_INTERNAL_BeginPassTimestamps(
+    D3D12CommandBuffer *commandBuffer)
+{
+    D3D12TimestampQueryPool *pool = commandBuffer->pendingTimestampPool;
+    const Uint32 beginIndex = commandBuffer->pendingTimestampBegin;
+    const Uint32 endIndex = commandBuffer->pendingTimestampEnd;
+
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activePassTimestampPool = pool;
+    commandBuffer->activePassTimestampEnd = endIndex;
+
+    if (pool != NULL && beginIndex != SDL_GPU_TIMESTAMP_DONT_SAMPLE) {
+        D3D12_INTERNAL_RecordTimestampQuery(commandBuffer, pool, beginIndex);
+    }
+}
+
+static void D3D12_INTERNAL_EndPassTimestamps(
+    D3D12CommandBuffer *commandBuffer)
+{
+    D3D12TimestampQueryPool *pool = commandBuffer->activePassTimestampPool;
+    const Uint32 endIndex = commandBuffer->activePassTimestampEnd;
+
+    commandBuffer->activePassTimestampPool = NULL;
+    commandBuffer->activePassTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
+    if (pool != NULL && endIndex != SDL_GPU_TIMESTAMP_DONT_SAMPLE) {
+        D3D12_INTERNAL_RecordTimestampQuery(commandBuffer, pool, endIndex);
+    }
+}
+
+static void D3D12_INTERNAL_DestroyTimestampQueryPool(D3D12TimestampQueryPool *pool)
+{
+    if (!pool) {
+        return;
+    }
+    if (pool->queryHeap) {
+        ID3D12QueryHeap_Release(pool->queryHeap);
+    }
+    if (pool->readbackBuffer) {
+        ID3D12Resource_Release(pool->readbackBuffer);
+    }
+    SDL_free(pool);
+}
+
+static SDL_GPUTimestampQueryPool *D3D12_CreateTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    Uint32 capacity)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12TimestampQueryPool *pool;
+    HRESULT res;
+
+    if (renderer->timestampFrequency == 0) {
+        SDL_SetError("GPU timestamp query pools are not supported by this D3D12 device");
+        return NULL;
+    }
+
+    pool = (D3D12TimestampQueryPool *)SDL_calloc(1, sizeof(D3D12TimestampQueryPool));
+    if (!pool) {
+        return NULL;
+    }
+    pool->header.capacity = capacity;
+    SDL_SetAtomicInt(&pool->referenceCount, 0);
+
+    D3D12_QUERY_HEAP_DESC heapDesc;
+    SDL_zero(heapDesc);
+    heapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    heapDesc.Count = capacity;
+    heapDesc.NodeMask = 0;
+
+    res = ID3D12Device_CreateQueryHeap(
+        renderer->device,
+        &heapDesc,
+        D3D_GUID(D3D_IID_ID3D12QueryHeap),
+        (void **)&pool->queryHeap);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Could not create timestamp query heap!", res);
+        D3D12_INTERNAL_DestroyTimestampQueryPool(pool);
+        return NULL;
+    }
+
+    D3D12_HEAP_PROPERTIES heapProperties;
+    SDL_zero(heapProperties);
+    heapProperties.Type = D3D12_HEAP_TYPE_READBACK;
+    heapProperties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    heapProperties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+
+    D3D12_RESOURCE_DESC bufferDesc;
+    SDL_zero(bufferDesc);
+    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufferDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    bufferDesc.Width = (UINT64)capacity * sizeof(Uint64);
+    bufferDesc.Height = 1;
+    bufferDesc.DepthOrArraySize = 1;
+    bufferDesc.MipLevels = 1;
+    bufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+    bufferDesc.SampleDesc.Count = 1;
+    bufferDesc.SampleDesc.Quality = 0;
+    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    res = ID3D12Device_CreateCommittedResource(
+        renderer->device,
+        &heapProperties,
+        D3D12_HEAP_FLAG_NONE,
+        &bufferDesc,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        NULL,
+        D3D_GUID(D3D_IID_ID3D12Resource),
+        (void **)&pool->readbackBuffer);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Could not create timestamp query readback buffer!", res);
+        D3D12_INTERNAL_DestroyTimestampQueryPool(pool);
+        return NULL;
+    }
+
+    return (SDL_GPUTimestampQueryPool *)pool;
+}
+
+static void D3D12_ReleaseTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12TimestampQueryPool *d3d12Pool = (D3D12TimestampQueryPool *)pool;
+
+    SDL_LockMutex(renderer->disposeLock);
+
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->timestampQueryPoolsToDestroy,
+        D3D12TimestampQueryPool *,
+        renderer->timestampQueryPoolsToDestroyCount + 1,
+        renderer->timestampQueryPoolsToDestroyCapacity,
+        renderer->timestampQueryPoolsToDestroyCapacity ? renderer->timestampQueryPoolsToDestroyCapacity * 2 : 4);
+
+    renderer->timestampQueryPoolsToDestroy[renderer->timestampQueryPoolsToDestroyCount] = d3d12Pool;
+    renderer->timestampQueryPoolsToDestroyCount += 1;
+
+    SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static void D3D12_ResetTimestampQueryPool(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount)
+{
+    // D3D12 timestamp query heaps do not require explicit resets.
+    (void)commandBuffer;
+    (void)pool;
+    (void)firstQuery;
+    (void)queryCount;
+}
+
+static void D3D12_SetNextPassTimestamps(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 beginQueryIndex,
+    Uint32 endQueryIndex)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->pendingTimestampPool = (D3D12TimestampQueryPool *)pool;
+    d3d12CommandBuffer->pendingTimestampBegin = (pool != NULL) ? beginQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    d3d12CommandBuffer->pendingTimestampEnd = (pool != NULL) ? endQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+}
+
+static void D3D12_WriteTimestamp(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 queryIndex)
+{
+    D3D12_INTERNAL_RecordTimestampQuery(
+        (D3D12CommandBuffer *)commandBuffer,
+        (D3D12TimestampQueryPool *)pool,
+        queryIndex);
+}
+
+static bool D3D12_GetTimestampQueryResultsNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount,
+    Uint64 *outTimestampsNS)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12TimestampQueryPool *d3d12Pool = (D3D12TimestampQueryPool *)pool;
+    D3D12_RANGE readRange;
+    D3D12_RANGE writtenRange;
+    void *mapped = NULL;
+    HRESULT res;
+
+    if (renderer->timestampFrequency == 0 || d3d12Pool->readbackBuffer == NULL) {
+        return false;
+    }
+
+    readRange.Begin = (SIZE_T)firstQuery * sizeof(Uint64);
+    readRange.End = (SIZE_T)(firstQuery + queryCount) * sizeof(Uint64);
+
+    res = ID3D12Resource_Map(
+        d3d12Pool->readbackBuffer,
+        0,
+        &readRange,
+        &mapped);
+    if (FAILED(res) || mapped == NULL) {
+        return false;
+    }
+
+    const Uint64 *ticks = ((const Uint64 *)mapped) + firstQuery;
+    for (Uint32 i = 0; i < queryCount; i += 1) {
+        outTimestampsNS[i] = D3D12_INTERNAL_TicksToNS(ticks[i], renderer->timestampFrequency);
+    }
+
+    writtenRange.Begin = 0;
+    writtenRange.End = 0;
+    ID3D12Resource_Unmap(
+        d3d12Pool->readbackBuffer,
+        0,
+        &writtenRange);
+    return true;
 }
 
 static void D3D12_INTERNAL_TrackGraphicsPipeline(
@@ -4624,6 +4930,8 @@ static void D3D12_BeginRenderPass(
     Uint32 framebufferWidth = SDL_MAX_UINT32;
     Uint32 framebufferHeight = SDL_MAX_UINT32;
 
+    D3D12_INTERNAL_BeginPassTimestamps(d3d12CommandBuffer);
+
     for (Uint32 i = 0; i < numColorTargets; i += 1) {
         D3D12TextureContainer *container = (D3D12TextureContainer *)colorTargetInfos[i].texture;
         Uint32 h = container->header.info.height >> colorTargetInfos[i].mip_level;
@@ -5727,6 +6035,8 @@ static void D3D12_EndRenderPass(
     SDL_zeroa(d3d12CommandBuffer->fragmentSamplerDescriptorHandles);
     SDL_zeroa(d3d12CommandBuffer->fragmentStorageTextureDescriptorHandles);
     SDL_zeroa(d3d12CommandBuffer->fragmentStorageBufferDescriptorHandles);
+
+    D3D12_INTERNAL_EndPassTimestamps(d3d12CommandBuffer);
 }
 
 // Compute Pass
@@ -5739,6 +6049,8 @@ static void D3D12_BeginComputePass(
     Uint32 numStorageBufferBindings)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+
+    D3D12_INTERNAL_BeginPassTimestamps(d3d12CommandBuffer);
 
     d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount = numStorageTextureBindings;
     d3d12CommandBuffer->computeReadWriteStorageBufferCount = numStorageBufferBindings;
@@ -6191,6 +6503,8 @@ static void D3D12_EndComputePass(
     SDL_zeroa(d3d12CommandBuffer->computeReadWriteStorageBufferDescriptorHandles);
 
     d3d12CommandBuffer->currentComputePipeline = NULL;
+
+    D3D12_INTERNAL_EndPassTimestamps(d3d12CommandBuffer);
 }
 
 // TransferBuffer Data
@@ -6247,8 +6561,7 @@ static void D3D12_UnmapTransferBuffer(
 static void D3D12_BeginCopyPass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    // no-op
-    (void)commandBuffer;
+    D3D12_INTERNAL_BeginPassTimestamps((D3D12CommandBuffer *)commandBuffer);
 }
 
 static void D3D12_UploadToTexture(
@@ -6786,8 +7099,7 @@ static void D3D12_DownloadFromBuffer(
 static void D3D12_EndCopyPass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    // no-op
-    (void)commandBuffer;
+    D3D12_INTERNAL_EndPassTimestamps((D3D12CommandBuffer *)commandBuffer);
 }
 
 static void D3D12_GenerateMipmaps(
@@ -7871,6 +8183,12 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
     commandBuffer->autoReleaseFence = true;
     commandBuffer->timingSlot = NULL;
     commandBuffer->timingEnabled = false;
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activePassTimestampPool = NULL;
+    commandBuffer->activePassTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->timestampResolveRangeCount = 0;
 
     return (SDL_GPUCommandBuffer *)commandBuffer;
 }
@@ -8078,6 +8396,17 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
         }
     }
 
+    for (Sint32 i = renderer->timestampQueryPoolsToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->timestampQueryPoolsToDestroy[i]->referenceCount) == 0) {
+            D3D12_INTERNAL_DestroyTimestampQueryPool(
+                renderer->timestampQueryPoolsToDestroy[i]);
+
+            renderer->timestampQueryPoolsToDestroy[i] =
+                renderer->timestampQueryPoolsToDestroy[renderer->timestampQueryPoolsToDestroyCount - 1];
+            renderer->timestampQueryPoolsToDestroyCount -= 1;
+        }
+    }
+
     for (Sint32 i = renderer->graphicsPipelinesToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->graphicsPipelinesToDestroy[i]->referenceCount) == 0) {
             D3D12_INTERNAL_DestroyGraphicsPipeline(
@@ -8221,6 +8550,17 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     }
     commandBuffer->usedSamplerCount = 0;
 
+    for (i = 0; i < commandBuffer->usedTimestampQueryPoolCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedTimestampQueryPools[i]->referenceCount);
+    }
+    commandBuffer->usedTimestampQueryPoolCount = 0;
+    commandBuffer->timestampResolveRangeCount = 0;
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activePassTimestampPool = NULL;
+    commandBuffer->activePassTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
     for (i = 0; i < commandBuffer->usedGraphicsPipelineCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedGraphicsPipelines[i]->referenceCount);
     }
@@ -8327,6 +8667,18 @@ static bool D3D12_INTERNAL_Submit(
             d3d12CommandBuffer->graphicsCommandList,
             1,
             &barrierDesc);
+    }
+
+    for (Uint32 i = 0; i < d3d12CommandBuffer->timestampResolveRangeCount; i += 1) {
+        D3D12TimestampResolveRange *range = &d3d12CommandBuffer->timestampResolveRanges[i];
+        ID3D12GraphicsCommandList_ResolveQueryData(
+            d3d12CommandBuffer->graphicsCommandList,
+            range->pool->queryHeap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            range->minQuery,
+            (range->maxQuery - range->minQuery) + 1,
+            range->pool->readbackBuffer,
+            (UINT64)range->minQuery * sizeof(Uint64));
     }
 
     if (d3d12CommandBuffer->timingSlot != NULL) {
@@ -10227,6 +10579,14 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         SDL_SetBooleanProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
+            renderer->timestampFrequency > 0);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN,
+            renderer->timestampFrequency > 0);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
             renderer->timestampFrequency > 0);
     }
 

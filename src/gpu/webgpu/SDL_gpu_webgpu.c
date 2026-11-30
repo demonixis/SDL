@@ -1451,6 +1451,14 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
         false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN,
+        false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
+        false);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -1973,6 +1981,73 @@ static bool WEBGPU_GetFenceCommandBufferTimeNS(
     (void)fence;
     (void)startNS;
     (void)endNS;
+    return false;
+}
+
+static SDL_GPUTimestampQueryPool *WEBGPU_CreateTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    Uint32 capacity)
+{
+    (void)driverData;
+    (void)capacity;
+    SDL_SetError("GPU timestamp query pools are not supported by the WebGPU backend");
+    return NULL;
+}
+
+static void WEBGPU_ReleaseTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool)
+{
+    (void)driverData;
+    (void)pool;
+}
+
+static void WEBGPU_ResetTimestampQueryPool(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount)
+{
+    (void)commandBuffer;
+    (void)pool;
+    (void)firstQuery;
+    (void)queryCount;
+}
+
+static void WEBGPU_SetNextPassTimestamps(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 beginQueryIndex,
+    Uint32 endQueryIndex)
+{
+    (void)commandBuffer;
+    (void)pool;
+    (void)beginQueryIndex;
+    (void)endQueryIndex;
+}
+
+static void WEBGPU_WriteTimestamp(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 queryIndex)
+{
+    (void)commandBuffer;
+    (void)pool;
+    (void)queryIndex;
+}
+
+static bool WEBGPU_GetTimestampQueryResultsNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount,
+    Uint64 *outTimestampsNS)
+{
+    (void)driverData;
+    (void)pool;
+    (void)firstQuery;
+    (void)queryCount;
+    (void)outTimestampsNS;
     return false;
 }
 

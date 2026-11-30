@@ -756,9 +756,18 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
             if (!SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true)) {
                 result->validate_feature_anisotropy_disabled = true;
             }
+            SDL_PropertiesID deviceProps = result->GetDeviceProperties(result);
             result->supports_draw_indirect_count = SDL_GetBooleanProperty(
-                result->GetDeviceProperties(result),
+                deviceProps,
                 SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN,
+                false);
+            result->supports_timestamp_queries = SDL_GetBooleanProperty(
+                deviceProps,
+                SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN,
+                false);
+            result->supports_standalone_timestamps = SDL_GetBooleanProperty(
+                deviceProps,
+                SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
                 false);
         }
     }
@@ -3869,6 +3878,190 @@ void SDL_ReleaseGPUFence(
     device->ReleaseFence(
         device->driverData,
         fence);
+}
+
+SDL_GPUTimestampQueryPool *SDL_CreateGPUTimestampQueryPool(
+    SDL_GPUDevice *device,
+    Uint32 capacity)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    CHECK_PARAM(capacity == 0) {
+        SDL_InvalidParamError("capacity");
+        return NULL;
+    }
+
+    if (!device->supports_timestamp_queries) {
+        SDL_SetError("GPU timestamp query pools are not supported by this device");
+        return NULL;
+    }
+
+    return device->CreateTimestampQueryPool(
+        device->driverData,
+        capacity);
+}
+
+void SDL_ReleaseGPUTimestampQueryPool(
+    SDL_GPUDevice *device,
+    SDL_GPUTimestampQueryPool *pool)
+{
+    if (pool == NULL) {
+        return;
+    }
+
+    CHECK_DEVICE_MAGIC(device, );
+
+    device->ReleaseTimestampQueryPool(
+        device->driverData,
+        pool);
+}
+
+void SDL_ResetGPUTimestampQueryPool(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 first_query,
+    Uint32 query_count)
+{
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return;
+    }
+    CHECK_PARAM(pool == NULL) {
+        SDL_InvalidParamError("pool");
+        return;
+    }
+    if (query_count == 0) {
+        return;
+    }
+
+    const Uint32 capacity = ((TimestampQueryPoolCommonHeader *)pool)->capacity;
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        CHECK_COMMAND_BUFFER
+        CHECK_ANY_PASS_IN_PROGRESS("Cannot reset timestamp query pool during a pass!", );
+        if (first_query >= capacity || query_count > capacity - first_query) {
+            SDL_assert_release(!"Timestamp query reset range exceeds pool capacity!");
+            return;
+        }
+    }
+    if (first_query >= capacity || query_count > capacity - first_query) {
+        return;
+    }
+
+    COMMAND_BUFFER_DEVICE->ResetTimestampQueryPool(
+        command_buffer,
+        pool,
+        first_query,
+        query_count);
+}
+
+void SDL_SetGPUNextPassTimestamps(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 begin_query_index,
+    Uint32 end_query_index)
+{
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return;
+    }
+
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        CHECK_COMMAND_BUFFER
+        CHECK_ANY_PASS_IN_PROGRESS("Cannot set pass timestamps while a pass is in progress!", );
+    }
+
+    if (pool != NULL) {
+        const Uint32 capacity = ((TimestampQueryPoolCommonHeader *)pool)->capacity;
+        const bool beginInvalid = (begin_query_index != SDL_GPU_TIMESTAMP_DONT_SAMPLE && begin_query_index >= capacity);
+        const bool endInvalid = (end_query_index != SDL_GPU_TIMESTAMP_DONT_SAMPLE && end_query_index >= capacity);
+        if (COMMAND_BUFFER_DEVICE->debug_mode) {
+            if (beginInvalid || endInvalid) {
+                SDL_assert_release(!"Pass timestamp query index exceeds pool capacity!");
+                return;
+            }
+        }
+        if (beginInvalid || endInvalid) {
+            return;
+        }
+    }
+
+    COMMAND_BUFFER_DEVICE->SetNextPassTimestamps(
+        command_buffer,
+        pool,
+        begin_query_index,
+        end_query_index);
+}
+
+void SDL_WriteGPUTimestamp(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 query_index)
+{
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return;
+    }
+    CHECK_PARAM(pool == NULL) {
+        SDL_InvalidParamError("pool");
+        return;
+    }
+
+    const Uint32 capacity = ((TimestampQueryPoolCommonHeader *)pool)->capacity;
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        CHECK_COMMAND_BUFFER
+        CHECK_ANY_PASS_IN_PROGRESS("Cannot write standalone GPU timestamp during a pass!", );
+        if (!COMMAND_BUFFER_DEVICE->supports_standalone_timestamps) {
+            SDL_assert_release(!"Standalone GPU timestamps are not supported on this device; use SDL_SetGPUNextPassTimestamps()!");
+            return;
+        }
+        if (query_index >= capacity) {
+            SDL_assert_release(!"Timestamp query index exceeds pool capacity!");
+            return;
+        }
+    }
+
+    if (!COMMAND_BUFFER_DEVICE->supports_standalone_timestamps || query_index >= capacity) {
+        return;
+    }
+
+    COMMAND_BUFFER_DEVICE->WriteTimestamp(
+        command_buffer,
+        pool,
+        query_index);
+}
+
+bool SDL_GetGPUTimestampQueryResultsNS(
+    SDL_GPUDevice *device,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 first_query,
+    Uint32 query_count,
+    Uint64 *out_timestamps_ns)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+    CHECK_PARAM(pool == NULL) {
+        SDL_InvalidParamError("pool");
+        return false;
+    }
+    if (query_count == 0) {
+        return true;
+    }
+    CHECK_PARAM(out_timestamps_ns == NULL) {
+        SDL_InvalidParamError("out_timestamps_ns");
+        return false;
+    }
+
+    const Uint32 capacity = ((TimestampQueryPoolCommonHeader *)pool)->capacity;
+    if (first_query >= capacity || query_count > capacity - first_query) {
+        SDL_SetError("Timestamp query result range exceeds pool capacity");
+        return false;
+    }
+
+    return device->GetTimestampQueryResultsNS(
+        device->driverData,
+        pool,
+        first_query,
+        query_count,
+        out_timestamps_ns);
 }
 
 Uint32 SDL_CalculateGPUTextureFormatSize(

@@ -642,6 +642,27 @@ typedef struct SDL_GPUCopyPass SDL_GPUCopyPass;
 typedef struct SDL_GPUFence SDL_GPUFence;
 
 /**
+ * An opaque handle representing a pool of GPU timestamp queries.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUTimestampQueryPool
+ * \sa SDL_ReleaseGPUTimestampQueryPool
+ * \sa SDL_SetGPUNextPassTimestamps
+ * \sa SDL_WriteGPUTimestamp
+ * \sa SDL_GetGPUTimestampQueryResultsNS
+ */
+typedef struct SDL_GPUTimestampQueryPool SDL_GPUTimestampQueryPool;
+
+/**
+ * Sentinel query index passed to SDL_SetGPUNextPassTimestamps() to omit either
+ * the begin or end timestamp sample for a pass.
+ *
+ * \since This macro is available since SDL 3.5.0.
+ */
+#define SDL_GPU_TIMESTAMP_DONT_SAMPLE 0xFFFFFFFFu
+
+/**
  * Specifies the primitive topology of a graphics pipeline.
  *
  * If you are using POINTLIST you must include a point size output in the
@@ -2713,6 +2734,16 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * SDL_SetGPUCommandBufferTimingEnabled() and
  * SDL_GetGPUFenceCommandBufferTimeNS().
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN`: True if the device
+ * supports GPU timestamp query pools via SDL_CreateGPUTimestampQueryPool(),
+ * SDL_SetGPUNextPassTimestamps(), and SDL_GetGPUTimestampQueryResultsNS().
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN`: True if the device
+ * additionally supports recording standalone timestamps outside of passes via
+ * SDL_WriteGPUTimestamp() (true on Vulkan, Direct3D 12, and non-TBDR Metal
+ * GPUs; false on tile-based Metal GPUs where only pass-boundary timestamps
+ * via SDL_SetGPUNextPassTimestamps() are available).
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -2732,6 +2763,8 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN   "SDL.gpu.device.cap.multi_draw_indirect"
 #define SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN   "SDL.gpu.device.cap.draw_indirect_count"
 #define SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN "SDL.gpu.device.cap.command_buffer_timing"
+#define SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN     "SDL.gpu.device.cap.timestamp_queries"
+#define SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN "SDL.gpu.device.cap.standalone_timestamps"
 
 /**
  * Retrieves serialized binary pipeline cache data from a GPU device.
@@ -5235,6 +5268,154 @@ extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUFenceCommandBufferTimeNS(
 extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUFence(
     SDL_GPUDevice *device,
     SDL_GPUFence *fence);
+
+/* Timestamp Query Pools */
+
+/**
+ * Creates a GPU timestamp query pool with the requested number of query slots.
+ *
+ * Check `SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN` on
+ * SDL_GetGPUDeviceProperties() before calling this function.
+ *
+ * \param device a GPU context.
+ * \param capacity number of timestamp slots in the pool (must be >= 1).
+ * \returns a timestamp query pool handle on success, or NULL on failure; call
+ *          SDL_GetError() for more information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_ReleaseGPUTimestampQueryPool
+ * \sa SDL_ResetGPUTimestampQueryPool
+ * \sa SDL_SetGPUNextPassTimestamps
+ * \sa SDL_WriteGPUTimestamp
+ * \sa SDL_GetGPUTimestampQueryResultsNS
+ */
+extern SDL_DECLSPEC SDL_GPUTimestampQueryPool * SDLCALL SDL_CreateGPUTimestampQueryPool(
+    SDL_GPUDevice *device,
+    Uint32 capacity);
+
+/**
+ * Releases a GPU timestamp query pool.
+ *
+ * You must not reference the pool after calling this function. Any in-flight
+ * GPU work referencing the pool is kept alive safely until completion.
+ *
+ * It is safe to pass NULL for `pool`, in which case this function is a no-op.
+ *
+ * \param device a GPU context.
+ * \param pool a timestamp query pool handle.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUTimestampQueryPool
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUTimestampQueryPool(
+    SDL_GPUDevice *device,
+    SDL_GPUTimestampQueryPool *pool);
+
+/**
+ * Resets a range of slots in a timestamp query pool before recording new
+ * timestamps into them.
+ *
+ * Must be called outside of any render, compute, or copy pass. Required on
+ * Vulkan before writing queries; safely ignored as a no-op on Metal and
+ * Direct3D 12.
+ *
+ * \param command_buffer a command buffer.
+ * \param pool a timestamp query pool handle.
+ * \param first_query index of the first slot to reset.
+ * \param query_count number of slots to reset.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_SetGPUNextPassTimestamps
+ * \sa SDL_WriteGPUTimestamp
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_ResetGPUTimestampQueryPool(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 first_query,
+    Uint32 query_count);
+
+/**
+ * Attaches begin and end GPU timestamp samples to the next render, compute, or
+ * copy pass started on `command_buffer`.
+ *
+ * This is the portable way to profile individual passes across Vulkan, Metal
+ * (including tile-based Apple Silicon, iOS, and visionOS GPUs), and Direct3D 12.
+ * The attachment is consumed automatically when the next pass begins. Pass NULL
+ * for `pool` to clear any pending attachment. Pass `SDL_GPU_TIMESTAMP_DONT_SAMPLE`
+ * for `begin_query_index` or `end_query_index` to omit that boundary sample.
+ *
+ * Must be called outside of any active pass.
+ *
+ * \param command_buffer a command buffer.
+ * \param pool a timestamp query pool handle, or NULL to clear pending samples.
+ * \param begin_query_index query slot written when the pass begins, or
+ *                          `SDL_GPU_TIMESTAMP_DONT_SAMPLE`.
+ * \param end_query_index query slot written when the pass ends, or
+ *                        `SDL_GPU_TIMESTAMP_DONT_SAMPLE`.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_GetGPUTimestampQueryResultsNS
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_SetGPUNextPassTimestamps(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 begin_query_index,
+    Uint32 end_query_index);
+
+/**
+ * Records a standalone GPU timestamp into a query pool slot outside of a pass.
+ *
+ * Check `SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN` on
+ * SDL_GetGPUDeviceProperties() before calling this function. On tile-based
+ * Metal GPUs that only support stage-boundary sampling, prefer
+ * SDL_SetGPUNextPassTimestamps().
+ *
+ * Must be called outside of any active render, compute, or copy pass.
+ *
+ * \param command_buffer a command buffer.
+ * \param pool a timestamp query pool handle.
+ * \param query_index index of the query slot to write.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_SetGPUNextPassTimestamps
+ * \sa SDL_GetGPUTimestampQueryResultsNS
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_WriteGPUTimestamp(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 query_index);
+
+/**
+ * Reads completed GPU timestamp query results in nanoseconds without blocking.
+ *
+ * Call this after the fence for the command buffer that wrote the range has
+ * signaled. Returns false without stalling if any requested timestamp in the
+ * range is not yet available or invalid.
+ *
+ * \param device a GPU context.
+ * \param pool a timestamp query pool handle.
+ * \param first_query index of the first slot to read.
+ * \param query_count number of slots to read.
+ * \param out_timestamps_ns caller-allocated array receiving `query_count`
+ *                          timestamps in nanoseconds.
+ * \returns true if all requested timestamps were retrieved, false otherwise.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_SetGPUNextPassTimestamps
+ * \sa SDL_WriteGPUTimestamp
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUTimestampQueryResultsNS(
+    SDL_GPUDevice *device,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 first_query,
+    Uint32 query_count,
+    Uint64 *out_timestamps_ns);
 
 /* Format Info */
 

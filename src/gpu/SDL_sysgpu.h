@@ -105,6 +105,11 @@ typedef struct TextureCommonHeader
     SDL_GPUTextureCreateInfo info;
 } TextureCommonHeader;
 
+typedef struct TimestampQueryPoolCommonHeader
+{
+    Uint32 capacity;
+} TimestampQueryPoolCommonHeader;
+
 typedef struct GraphicsPipelineCommonHeader
 {
     Uint32 num_vertex_samplers;
@@ -1131,6 +1136,40 @@ struct SDL_GPUDevice
         SDL_GPURenderer *driverData,
         SDL_GPUFence *fence);
 
+    // Timestamp Query Pools
+
+    SDL_GPUTimestampQueryPool *(*CreateTimestampQueryPool)(
+        SDL_GPURenderer *driverData,
+        Uint32 capacity);
+
+    void (*ReleaseTimestampQueryPool)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUTimestampQueryPool *pool);
+
+    void (*ResetTimestampQueryPool)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUTimestampQueryPool *pool,
+        Uint32 firstQuery,
+        Uint32 queryCount);
+
+    void (*SetNextPassTimestamps)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUTimestampQueryPool *pool,
+        Uint32 beginQueryIndex,
+        Uint32 endQueryIndex);
+
+    void (*WriteTimestamp)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUTimestampQueryPool *pool,
+        Uint32 queryIndex);
+
+    bool (*GetTimestampQueryResultsNS)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUTimestampQueryPool *pool,
+        Uint32 firstQuery,
+        Uint32 queryCount,
+        Uint64 *outTimestampsNS);
+
     // Feature Queries
 
     bool (*SupportsTextureFormat)(
@@ -1159,6 +1198,8 @@ struct SDL_GPUDevice
     bool validate_feature_depth_clamp_disabled;
     bool validate_feature_anisotropy_disabled;
     bool supports_draw_indirect_count;
+    bool supports_timestamp_queries;
+    bool supports_standalone_timestamps;
 };
 
 #define ASSIGN_DRIVER_FUNC(func, name) \
@@ -1254,6 +1295,12 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(SetCommandBufferTimingEnabled, name)       \
     ASSIGN_DRIVER_FUNC(GetFenceCommandBufferTimeNS, name)         \
     ASSIGN_DRIVER_FUNC(ReleaseFence, name)                        \
+    ASSIGN_DRIVER_FUNC(CreateTimestampQueryPool, name)            \
+    ASSIGN_DRIVER_FUNC(ReleaseTimestampQueryPool, name)           \
+    ASSIGN_DRIVER_FUNC(ResetTimestampQueryPool, name)             \
+    ASSIGN_DRIVER_FUNC(SetNextPassTimestamps, name)               \
+    ASSIGN_DRIVER_FUNC(WriteTimestamp, name)                      \
+    ASSIGN_DRIVER_FUNC(GetTimestampQueryResultsNS, name)          \
     ASSIGN_DRIVER_FUNC(SupportsTextureFormat, name)         \
     ASSIGN_DRIVER_FUNC(SupportsSampleCount, name)
 

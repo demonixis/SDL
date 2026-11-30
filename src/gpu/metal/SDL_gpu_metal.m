@@ -538,6 +538,12 @@ typedef struct MetalUniformBuffer
     Uint32 drawOffset;
 } MetalUniformBuffer;
 
+typedef struct MetalTimestampQueryPool
+{
+    TimestampQueryPoolCommonHeader header;
+    id sampleBuffer; /* id<MTLCounterSampleBuffer> */
+} MetalTimestampQueryPool;
+
 typedef struct MetalCommandBuffer
 {
     CommandBufferCommonHeader common;
@@ -546,6 +552,9 @@ typedef struct MetalCommandBuffer
     // Native Handle
     id<MTLCommandBuffer> handle;
     bool timingEnabled;
+    MetalTimestampQueryPool *pendingTimestampPool;
+    Uint32 pendingTimestampBegin;
+    Uint32 pendingTimestampEnd;
 
     // Presentation
     MetalWindowData **windowDatas;
@@ -642,6 +651,12 @@ struct MetalRenderer
 
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    id timestampCounterSet; /* id<MTLCounterSet> */
+    bool supportsTimestampQueries;
+    bool supportsBlitBoundaryTimestamps;
+    bool timestampIsNanoseconds;
+    Uint64 timestampCalibCpu0;
+    Uint64 timestampCalibGpu0;
 
     bool debugMode;
     SDL_PropertiesID props;
@@ -765,6 +780,7 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     SDL_DestroyMutex(renderer->windowLock);
 
     // Release the command queue
+    renderer->timestampCounterSet = nil;
     renderer->queue = nil;
 
     // Release properties
@@ -1837,6 +1853,26 @@ static void METAL_BeginCopyPass(
 {
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
+        const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
+        const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+
+        metalCommandBuffer->pendingTimestampPool = NULL;
+        metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
+        if (tsPool != NULL) {
+            if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+                MTLBlitPassDescriptor *blitDescriptor = [MTLBlitPassDescriptor blitPassDescriptor];
+                blitDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
+                blitDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex =
+                    (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
+                blitDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex =
+                    (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
+                metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoderWithDescriptor:blitDescriptor];
+                return;
+            }
+        }
         metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoder];
     }
 }
@@ -2196,6 +2232,9 @@ static SDL_GPUCommandBuffer *METAL_AcquireCommandBuffer(
         commandBuffer = METAL_INTERNAL_GetInactiveCommandBufferFromPool(renderer);
         commandBuffer->handle = [renderer->queue commandBuffer];
         commandBuffer->timingEnabled = false;
+        commandBuffer->pendingTimestampPool = NULL;
+        commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
 
         commandBuffer->graphics_pipeline = NULL;
         commandBuffer->compute_pipeline = NULL;
@@ -2390,6 +2429,26 @@ static void METAL_BeginRenderPass(
             }
 
             METAL_INTERNAL_TrackTexture(metalCommandBuffer, texture);
+        }
+
+        if (metalCommandBuffer->pendingTimestampPool != NULL) {
+            MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
+            const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
+            const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+
+            metalCommandBuffer->pendingTimestampPool = NULL;
+            metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+            metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
+            if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+                passDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
+                passDescriptor.sampleBufferAttachments[0].startOfVertexSampleIndex =
+                    (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
+                passDescriptor.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+                passDescriptor.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+                passDescriptor.sampleBufferAttachments[0].endOfFragmentSampleIndex =
+                    (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
+            }
         }
 
         metalCommandBuffer->renderEncoder = [metalCommandBuffer->handle renderCommandEncoderWithDescriptor:passDescriptor];
@@ -3199,7 +3258,29 @@ static void METAL_BeginComputePass(
         MetalBufferContainer *bufferContainer;
         MetalBuffer *buffer;
 
-        metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoder];
+        if (metalCommandBuffer->pendingTimestampPool != NULL) {
+            MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
+            const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
+            const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+
+            metalCommandBuffer->pendingTimestampPool = NULL;
+            metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+            metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
+            if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+                MTLComputePassDescriptor *computeDescriptor = [MTLComputePassDescriptor computePassDescriptor];
+                computeDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
+                computeDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex =
+                    (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
+                computeDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex =
+                    (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
+                metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoderWithDescriptor:computeDescriptor];
+            } else {
+                metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoder];
+            }
+        } else {
+            metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoder];
+        }
 
         for (Uint32 i = 0; i < numStorageTextureBindings; i += 1) {
             textureContainer = (MetalTextureContainer *)storageTextureBindings[i].texture;
@@ -3759,6 +3840,161 @@ static bool METAL_GetFenceCommandBufferTimeNS(
             }
             if (endNS != NULL) {
                 *endNS = s + dur;
+            }
+            return true;
+        }
+        return false;
+    }
+}
+
+static SDL_GPUTimestampQueryPool *METAL_CreateTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    Uint32 capacity)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        if (!renderer->supportsTimestampQueries || renderer->timestampCounterSet == nil) {
+            SDL_SetError("GPU timestamp query pools are not supported by this Metal device");
+            return NULL;
+        }
+        if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+            MTLCounterSampleBufferDescriptor *desc = [MTLCounterSampleBufferDescriptor new];
+            desc.counterSet = (id<MTLCounterSet>)renderer->timestampCounterSet;
+            desc.storageMode = MTLStorageModeShared;
+            desc.sampleCount = capacity;
+
+            NSError *error = nil;
+            id<MTLCounterSampleBuffer> sampleBuffer =
+                [renderer->device newCounterSampleBufferWithDescriptor:desc error:&error];
+            if (sampleBuffer == nil) {
+                SDL_SetError("Failed to create Metal counter sample buffer: %s",
+                    error ? error.localizedDescription.UTF8String : "unknown error");
+                return NULL;
+            }
+
+            MetalTimestampQueryPool *pool = (MetalTimestampQueryPool *)SDL_calloc(1, sizeof(MetalTimestampQueryPool));
+            if (pool == NULL) {
+                return NULL;
+            }
+            pool->header.capacity = capacity;
+            pool->sampleBuffer = sampleBuffer;
+            return (SDL_GPUTimestampQueryPool *)pool;
+        }
+        SDL_SetError("GPU timestamp query pools require macOS 11.0+, iOS 14.0+, tvOS 14.0+, or visionOS");
+        return NULL;
+    }
+}
+
+static void METAL_ReleaseTimestampQueryPool(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool)
+{
+    (void)driverData;
+    @autoreleasepool {
+        MetalTimestampQueryPool *metalPool = (MetalTimestampQueryPool *)pool;
+        metalPool->sampleBuffer = nil;
+        SDL_free(metalPool);
+    }
+}
+
+static void METAL_ResetTimestampQueryPool(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount)
+{
+    // Metal counter sample buffers overwrite slots directly without explicit resets.
+    (void)commandBuffer;
+    (void)pool;
+    (void)firstQuery;
+    (void)queryCount;
+}
+
+static void METAL_SetNextPassTimestamps(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 beginQueryIndex,
+    Uint32 endQueryIndex)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    metalCommandBuffer->pendingTimestampPool = (MetalTimestampQueryPool *)pool;
+    metalCommandBuffer->pendingTimestampBegin = (pool != NULL) ? beginQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    metalCommandBuffer->pendingTimestampEnd = (pool != NULL) ? endQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+}
+
+static void METAL_WriteTimestamp(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 queryIndex)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalRenderer *renderer = metalCommandBuffer->renderer;
+        MetalTimestampQueryPool *metalPool = (MetalTimestampQueryPool *)pool;
+
+        if (!renderer->supportsBlitBoundaryTimestamps) {
+            SDL_LogError(SDL_LOG_CATEGORY_GPU,
+                "Standalone GPU timestamps are not supported on this Metal GPU; use SDL_SetGPUNextPassTimestamps()");
+            return;
+        }
+        if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+            id<MTLBlitCommandEncoder> blit = [metalCommandBuffer->handle blitCommandEncoder];
+            [blit sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)metalPool->sampleBuffer
+                           atSampleIndex:queryIndex
+                             withBarrier:YES];
+            [blit endEncoding];
+        }
+    }
+}
+
+static bool METAL_GetTimestampQueryResultsNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTimestampQueryPool *pool,
+    Uint32 firstQuery,
+    Uint32 queryCount,
+    Uint64 *outTimestampsNS)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        MetalTimestampQueryPool *metalPool = (MetalTimestampQueryPool *)pool;
+
+        if (!renderer->supportsTimestampQueries || metalPool->sampleBuffer == nil) {
+            return false;
+        }
+
+        if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+            id<MTLCounterSampleBuffer> sampleBuffer = (id<MTLCounterSampleBuffer>)metalPool->sampleBuffer;
+            NSData *data = [sampleBuffer resolveCounterRange:NSMakeRange(firstQuery, queryCount)];
+            if (data == nil || data.length < (NSUInteger)queryCount * sizeof(MTLCounterResultTimestamp)) {
+                return false;
+            }
+
+            const MTLCounterResultTimestamp *samples = (const MTLCounterResultTimestamp *)data.bytes;
+            for (Uint32 i = 0; i < queryCount; i += 1) {
+                if (samples[i].timestamp == MTLCounterErrorValue || samples[i].timestamp == 0) {
+                    return false;
+                }
+            }
+
+            double scale = 1.0;
+            if (!renderer->timestampIsNanoseconds) {
+                MTLTimestamp cpu1 = 0;
+                MTLTimestamp gpu1 = 0;
+                [renderer->device sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+                if (cpu1 > renderer->timestampCalibCpu0 && gpu1 > renderer->timestampCalibGpu0) {
+                    scale = (double)(cpu1 - renderer->timestampCalibCpu0) /
+                            (double)(gpu1 - renderer->timestampCalibGpu0);
+                }
+            }
+
+            if (scale == 1.0) {
+                for (Uint32 i = 0; i < queryCount; i += 1) {
+                    outTimestampsNS[i] = samples[i].timestamp;
+                }
+            } else {
+                for (Uint32 i = 0; i < queryCount; i += 1) {
+                    outTimestampsNS[i] = (Uint64)((double)samples[i].timestamp * scale);
+                }
             }
             return true;
         }
@@ -4834,6 +5070,38 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
                 renderer->props,
                 SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
                 supportsTiming);
+        }
+        {
+            if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+                id<MTLCounterSet> timestampSet = nil;
+                for (id<MTLCounterSet> counterSet in renderer->device.counterSets) {
+                    if ([counterSet.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                        timestampSet = counterSet;
+                        break;
+                    }
+                }
+                if (timestampSet != nil &&
+                    [renderer->device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+                    renderer->timestampCounterSet = timestampSet;
+                    renderer->supportsTimestampQueries = true;
+                    renderer->supportsBlitBoundaryTimestamps =
+                        [renderer->device supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary];
+                    renderer->timestampIsNanoseconds = [renderer->device supportsFamily:MTLGPUFamilyApple1];
+                    MTLTimestamp cpu0 = 0;
+                    MTLTimestamp gpu0 = 0;
+                    [renderer->device sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+                    renderer->timestampCalibCpu0 = cpu0;
+                    renderer->timestampCalibGpu0 = gpu0;
+                }
+            }
+            SDL_SetBooleanProperty(
+                renderer->props,
+                SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN,
+                renderer->supportsTimestampQueries);
+            SDL_SetBooleanProperty(
+                renderer->props,
+                SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
+                renderer->supportsTimestampQueries && renderer->supportsBlitBoundaryTimestamps);
         }
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
