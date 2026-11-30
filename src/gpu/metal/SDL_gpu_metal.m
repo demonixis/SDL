@@ -263,6 +263,14 @@ static MTLPrimitiveType SDLToMetal_PrimitiveType[] = {
     MTLPrimitiveTypePoint          // POINTLIST
 };
 
+static MTLPrimitiveTopologyClass SDLToMetal_PrimitiveTopologyClass[] = {
+    MTLPrimitiveTopologyClassTriangle, // TRIANGLELIST
+    MTLPrimitiveTopologyClassTriangle, // TRIANGLESTRIP
+    MTLPrimitiveTopologyClassLine,     // LINELIST
+    MTLPrimitiveTopologyClassLine,     // LINESTRIP
+    MTLPrimitiveTopologyClassPoint     // POINTLIST
+};
+
 static MTLTriangleFillMode SDLToMetal_PolygonMode[] = {
     MTLTriangleFillModeFill,  // FILL
     MTLTriangleFillModeLines, // LINE
@@ -389,6 +397,11 @@ static MTLTextureType SDLToMetal_TextureType(SDL_GPUTextureType textureType, boo
     case SDL_GPU_TEXTURETYPE_2D:
         return isMSAA ? MTLTextureType2DMultisample : MTLTextureType2D;
     case SDL_GPU_TEXTURETYPE_2D_ARRAY:
+        if (isMSAA) {
+            if (@available(macOS 10.14, iOS 14.0, tvOS 16.0, *)) {
+                return MTLTextureType2DMultisampleArray;
+            }
+        }
         return MTLTextureType2DArray;
     case SDL_GPU_TEXTURETYPE_3D:
         return MTLTextureType3D;
@@ -435,9 +448,19 @@ static MTLDepthClipMode SDLToMetal_DepthClipMode(
 typedef struct MetalRenderer MetalRenderer;
 typedef struct MetalCommandBuffer MetalCommandBuffer;
 
+typedef struct MetalLayeredTextureView
+{
+    Uint32 baseLayer;
+    Uint32 layerCount;
+    id<MTLTexture> view;
+} MetalLayeredTextureView;
+
 typedef struct MetalTexture
 {
     id<MTLTexture> handle;
+    MetalLayeredTextureView **layeredViews;
+    Uint32 layeredViewCount;
+    Uint32 layeredViewCapacity;
     SDL_AtomicInt referenceCount;
 } MetalTexture;
 
@@ -567,6 +590,7 @@ typedef struct MetalCommandBuffer
     MetalBuffer *indexBuffer;
     Uint32 indexBufferOffset;
     SDL_GPUIndexElementSize index_element_size;
+    Uint32 activeViewportCount;
 
     // Copy Pass
     id<MTLBlitCommandEncoder> blitEncoder;
@@ -657,6 +681,9 @@ struct MetalRenderer
     bool timestampIsNanoseconds;
     Uint64 timestampCalibCpu0;
     Uint64 timestampCalibGpu0;
+    Uint32 maxMultiviewViews;
+    bool supportsMultiviewMSAA;
+    Uint32 maxViewports;
 
     bool debugMode;
     SDL_PropertiesID props;
@@ -712,6 +739,7 @@ struct MetalRenderer
     SDL_Mutex *disposeLock;
     SDL_Mutex *fenceLock;
     SDL_Mutex *windowLock;
+    SDL_Mutex *layeredViewLock;
 };
 
 // Helper Functions
@@ -778,6 +806,7 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     SDL_DestroyMutex(renderer->disposeLock);
     SDL_DestroyMutex(renderer->fenceLock);
     SDL_DestroyMutex(renderer->windowLock);
+    SDL_DestroyMutex(renderer->layeredViewLock);
 
     // Release the command queue
     renderer->timestampCounterSet = nil;
@@ -950,8 +979,14 @@ static void METAL_INTERNAL_DestroyTextureContainer(
     MetalTextureContainer *container)
 {
     for (Uint32 i = 0; i < container->textureCount; i += 1) {
-        container->textures[i]->handle = nil;
-        SDL_free(container->textures[i]);
+        MetalTexture *texture = container->textures[i];
+        for (Uint32 j = 0; j < texture->layeredViewCount; j += 1) {
+            texture->layeredViews[j]->view = nil;
+            SDL_free(texture->layeredViews[j]);
+        }
+        SDL_free(texture->layeredViews);
+        texture->handle = nil;
+        SDL_free(texture);
     }
     SDL_DestroyProperties(container->header.info.props);
     if (container->debugName != NULL) {
@@ -1146,9 +1181,19 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
         id<MTLRenderPipelineState> pipelineState = nil;
         NSError *error = NULL;
         MetalGraphicsPipeline *result = NULL;
+        const Uint32 viewMask = createinfo->target_info.view_mask;
 
-        if (createinfo->target_info.view_mask != 0) {
-            SET_STRING_ERROR_AND_RETURN("Single-pass multiview is not yet supported on the Metal backend", NULL);
+        if (viewMask != 0) {
+            const Uint32 requiredLayers = SDL_GPU_ViewMaskRequiredLayers(viewMask);
+            if (renderer->maxMultiviewViews == 0 || requiredLayers > renderer->maxMultiviewViews) {
+                SDL_SetError("Graphics pipeline view_mask requires %u views, but Metal device supports at most %u",
+                             requiredLayers, renderer->maxMultiviewViews);
+                return NULL;
+            }
+            if (createinfo->multisample_state.sample_count > SDL_GPU_SAMPLECOUNT_1 &&
+                !renderer->supportsMultiviewMSAA) {
+                SET_STRING_ERROR_AND_RETURN("Multisampled single-pass multiview is not supported on this Metal device", NULL);
+            }
         }
 
         if (renderer->debugMode) {
@@ -1256,6 +1301,19 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
             pipelineDescriptor.vertexDescriptor = vertexDescriptor;
         }
 
+        if (viewMask != 0) {
+            const Uint32 requiredLayers = SDL_GPU_ViewMaskRequiredLayers(viewMask);
+            const Uint32 viewCount = SDL_GPU_ViewMaskViewCount(viewMask);
+            if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+                if (requiredLayers > 1) {
+                    pipelineDescriptor.maxVertexAmplificationCount = SDL_max(viewCount, 2u);
+                }
+            }
+            if (@available(macOS 10.11, iOS 12.0, tvOS 14.5, *)) {
+                pipelineDescriptor.inputPrimitiveTopology = SDLToMetal_PrimitiveTopologyClass[createinfo->primitive_type];
+            }
+        }
+
         if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING)) {
             const char *name = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING, NULL);
             pipelineDescriptor.label = @(name);
@@ -1281,7 +1339,7 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
         result->header.num_fragment_uniform_buffers = fragmentShader->numUniformBuffers;
         result->header.num_fragment_storage_buffers = fragmentShader->numStorageBuffers;
         result->header.num_fragment_storage_textures = fragmentShader->numStorageTextures;
-        result->header.view_mask = 0;
+        result->header.view_mask = viewMask;
         return (SDL_GPUGraphicsPipeline *)result;
     }
 }
@@ -1642,6 +1700,77 @@ static MetalTexture *METAL_INTERNAL_PrepareTextureForWrite(
     }
 
     return container->activeTexture;
+}
+
+// This function assumes that it's called from within an autorelease pool
+static id<MTLTexture> METAL_INTERNAL_FetchLayeredAttachmentTexture(
+    MetalRenderer *renderer,
+    MetalTexture *texture,
+    Uint32 baseLayer,
+    Uint32 layerCount)
+{
+    if (baseLayer == 0) {
+        return texture->handle;
+    }
+
+    SDL_LockMutex(renderer->layeredViewLock);
+
+    for (Uint32 i = 0; i < texture->layeredViewCount; i += 1) {
+        if (texture->layeredViews[i]->baseLayer == baseLayer &&
+            texture->layeredViews[i]->layerCount == layerCount) {
+            id<MTLTexture> cachedView = texture->layeredViews[i]->view;
+            SDL_UnlockMutex(renderer->layeredViewLock);
+            return cachedView;
+        }
+    }
+
+    MTLTextureType viewType = texture->handle.textureType;
+    if (viewType == MTLTextureTypeCube || viewType == MTLTextureTypeCubeArray) {
+        viewType = MTLTextureType2DArray;
+    }
+
+    id<MTLTexture> view = [texture->handle
+        newTextureViewWithPixelFormat:texture->handle.pixelFormat
+                          textureType:viewType
+                               levels:NSMakeRange(0, texture->handle.mipmapLevelCount)
+                               slices:NSMakeRange(baseLayer, layerCount)];
+    if (view == nil) {
+        SDL_UnlockMutex(renderer->layeredViewLock);
+        SDL_SetError("Failed to create layered Metal texture view (base_layer=%u, layers=%u)", baseLayer, layerCount);
+        return nil;
+    }
+
+    MetalLayeredTextureView *entry = (MetalLayeredTextureView *)SDL_calloc(1, sizeof(MetalLayeredTextureView));
+    if (entry == NULL) {
+        view = nil;
+        SDL_UnlockMutex(renderer->layeredViewLock);
+        return nil;
+    }
+    entry->baseLayer = baseLayer;
+    entry->layerCount = layerCount;
+    entry->view = view;
+
+    if (texture->layeredViewCount >= texture->layeredViewCapacity) {
+        const Uint32 newCapacity = (texture->layeredViewCapacity == 0) ? 2 : (texture->layeredViewCapacity * 2);
+        MetalLayeredTextureView **newViews = (MetalLayeredTextureView **)SDL_realloc(
+            texture->layeredViews,
+            newCapacity * sizeof(MetalLayeredTextureView *));
+        if (newViews == NULL) {
+            entry->view = nil;
+            SDL_free(entry);
+            view = nil;
+            SDL_UnlockMutex(renderer->layeredViewLock);
+            return nil;
+        }
+        texture->layeredViews = newViews;
+        texture->layeredViewCapacity = newCapacity;
+    }
+
+    texture->layeredViews[texture->layeredViewCount] = entry;
+    texture->layeredViewCount += 1;
+
+    SDL_UnlockMutex(renderer->layeredViewLock);
+    return view;
 }
 
 // This function assumes that it's called from within an autorelease pool
@@ -2243,6 +2372,7 @@ static SDL_GPUCommandBuffer *METAL_AcquireCommandBuffer(
 
         commandBuffer->graphics_pipeline = NULL;
         commandBuffer->compute_pipeline = NULL;
+        commandBuffer->activeViewportCount = 1;
         for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
             commandBuffer->vertexUniformBuffers[i] = NULL;
             commandBuffer->fragmentUniformBuffers[i] = NULL;
@@ -2318,22 +2448,80 @@ static Uint32 METAL_INTERNAL_MaxViewports(id<MTLDevice> device)
 #endif
 }
 
+static Uint32 METAL_INTERNAL_MaxMultiviewViews(id<MTLDevice> device)
+{
+    Uint32 maxViews = 0;
+    if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+        for (Uint32 count = 2; count <= MAX_VIEWPORT_COUNT; count += 1) {
+            if ([device supportsVertexAmplificationCount:count]) {
+                maxViews = count;
+            } else {
+                break;
+            }
+        }
+    }
+    return maxViews;
+}
+
+static bool METAL_INTERNAL_SupportsMultisampleArray(id<MTLDevice> device)
+{
+#ifdef SDL_PLATFORM_VISIONOS
+    (void)device;
+    return true;
+#elif defined(SDL_PLATFORM_MACOS)
+    if (@available(macOS 10.15, *)) {
+        return [device supportsFamily:MTLGPUFamilyApple4] || [device supportsFamily:MTLGPUFamilyMac2];
+    }
+    if (@available(macOS 10.14, *)) {
+        return [device supportsFeatureSet:MTLFeatureSet_macOS_GPUFamily2_v1];
+    }
+    return false;
+#else
+    if (@available(iOS 14.0, tvOS 16.0, *)) {
+        return [device supportsFamily:MTLGPUFamilyApple4];
+    }
+    return false;
+#endif
+}
+
+static void METAL_INTERNAL_SetViewports(
+    MetalCommandBuffer *metalCommandBuffer,
+    const SDL_GPUViewport *viewports,
+    Uint32 numViewports)
+{
+    MetalRenderer *renderer = metalCommandBuffer->renderer;
+    MTLViewport metalViewports[MAX_VIEWPORT_COUNT];
+    const Uint32 maxViewports = SDL_min(renderer->maxViewports, (Uint32)MAX_VIEWPORT_COUNT);
+    const Uint32 providedCount = SDL_min(numViewports, maxViewports);
+    const Uint32 targetCount = SDL_min(SDL_max(providedCount, metalCommandBuffer->activeViewportCount), maxViewports);
+
+    for (Uint32 i = 0; i < targetCount; i += 1) {
+        const SDL_GPUViewport *src = &viewports[(i < providedCount) ? i : (providedCount - 1)];
+        metalViewports[i].originX = src->x;
+        metalViewports[i].originY = src->y;
+        metalViewports[i].width = src->w;
+        metalViewports[i].height = src->h;
+        metalViewports[i].znear = src->min_depth;
+        metalViewports[i].zfar = src->max_depth;
+    }
+
+    if (targetCount > 1) {
+        if (@available(macOS 10.13, iOS 12.0, tvOS 12.0, *)) {
+            [metalCommandBuffer->renderEncoder setViewports:metalViewports count:targetCount];
+        } else {
+            [metalCommandBuffer->renderEncoder setViewport:metalViewports[0]];
+        }
+    } else {
+        [metalCommandBuffer->renderEncoder setViewport:metalViewports[0]];
+    }
+}
+
 static void METAL_SetViewport(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUViewport *viewport)
 {
     @autoreleasepool {
-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
-        MTLViewport metalViewport;
-
-        metalViewport.originX = viewport->x;
-        metalViewport.originY = viewport->y;
-        metalViewport.width = viewport->w;
-        metalViewport.height = viewport->h;
-        metalViewport.znear = viewport->min_depth;
-        metalViewport.zfar = viewport->max_depth;
-
-        [metalCommandBuffer->renderEncoder setViewport:metalViewport];
+        METAL_INTERNAL_SetViewports((MetalCommandBuffer *)commandBuffer, viewport, 1);
     }
 }
 
@@ -2343,28 +2531,37 @@ static void METAL_SetViewports(
     Uint32 numViewports)
 {
     @autoreleasepool {
-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
-        MTLViewport metalViewports[MAX_VIEWPORT_COUNT];
-        const Uint32 count = SDL_min(numViewports, (Uint32)MAX_VIEWPORT_COUNT);
+        METAL_INTERNAL_SetViewports((MetalCommandBuffer *)commandBuffer, viewports, numViewports);
+    }
+}
 
-        for (Uint32 i = 0; i < count; i += 1) {
-            metalViewports[i].originX = viewports[i].x;
-            metalViewports[i].originY = viewports[i].y;
-            metalViewports[i].width = viewports[i].w;
-            metalViewports[i].height = viewports[i].h;
-            metalViewports[i].znear = viewports[i].min_depth;
-            metalViewports[i].zfar = viewports[i].max_depth;
-        }
+static void METAL_INTERNAL_SetScissors(
+    MetalCommandBuffer *metalCommandBuffer,
+    const SDL_Rect *scissors,
+    Uint32 numScissors)
+{
+    MetalRenderer *renderer = metalCommandBuffer->renderer;
+    MTLScissorRect metalScissors[MAX_VIEWPORT_COUNT];
+    const Uint32 maxViewports = SDL_min(renderer->maxViewports, (Uint32)MAX_VIEWPORT_COUNT);
+    const Uint32 providedCount = SDL_min(numScissors, maxViewports);
+    const Uint32 targetCount = SDL_min(SDL_max(providedCount, metalCommandBuffer->activeViewportCount), maxViewports);
 
-        if (count > 1) {
-            if (@available(macOS 10.13, iOS 12.0, tvOS 12.0, *)) {
-                [metalCommandBuffer->renderEncoder setViewports:metalViewports count:count];
-            } else {
-                [metalCommandBuffer->renderEncoder setViewport:metalViewports[0]];
-            }
+    for (Uint32 i = 0; i < targetCount; i += 1) {
+        const SDL_Rect *src = &scissors[(i < providedCount) ? i : (providedCount - 1)];
+        metalScissors[i].x = src->x;
+        metalScissors[i].y = src->y;
+        metalScissors[i].width = src->w;
+        metalScissors[i].height = src->h;
+    }
+
+    if (targetCount > 1) {
+        if (@available(macOS 10.13, iOS 12.0, tvOS 12.0, *)) {
+            [metalCommandBuffer->renderEncoder setScissorRects:metalScissors count:targetCount];
         } else {
-            [metalCommandBuffer->renderEncoder setViewport:metalViewports[0]];
+            [metalCommandBuffer->renderEncoder setScissorRect:metalScissors[0]];
         }
+    } else {
+        [metalCommandBuffer->renderEncoder setScissorRect:metalScissors[0]];
     }
 }
 
@@ -2373,15 +2570,7 @@ static void METAL_SetScissor(
     const SDL_Rect *scissor)
 {
     @autoreleasepool {
-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
-        MTLScissorRect metalScissor;
-
-        metalScissor.x = scissor->x;
-        metalScissor.y = scissor->y;
-        metalScissor.width = scissor->w;
-        metalScissor.height = scissor->h;
-
-        [metalCommandBuffer->renderEncoder setScissorRect:metalScissor];
+        METAL_INTERNAL_SetScissors((MetalCommandBuffer *)commandBuffer, scissor, 1);
     }
 }
 
@@ -2391,26 +2580,7 @@ static void METAL_SetScissors(
     Uint32 numScissors)
 {
     @autoreleasepool {
-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
-        MTLScissorRect metalScissors[MAX_VIEWPORT_COUNT];
-        const Uint32 count = SDL_min(numScissors, (Uint32)MAX_VIEWPORT_COUNT);
-
-        for (Uint32 i = 0; i < count; i += 1) {
-            metalScissors[i].x = scissors[i].x;
-            metalScissors[i].y = scissors[i].y;
-            metalScissors[i].width = scissors[i].w;
-            metalScissors[i].height = scissors[i].h;
-        }
-
-        if (count > 1) {
-            if (@available(macOS 10.13, iOS 12.0, tvOS 12.0, *)) {
-                [metalCommandBuffer->renderEncoder setScissorRects:metalScissors count:count];
-            } else {
-                [metalCommandBuffer->renderEncoder setScissorRect:metalScissors[0]];
-            }
-        } else {
-            [metalCommandBuffer->renderEncoder setScissorRect:metalScissors[0]];
-        }
+        METAL_INTERNAL_SetScissors((MetalCommandBuffer *)commandBuffer, scissors, numScissors);
     }
 }
 
@@ -2437,11 +2607,12 @@ static void METAL_SetStencilReference(
     }
 }
 
-static void METAL_BeginRenderPass(
+static bool METAL_INTERNAL_BeginRenderPass(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
-    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
+    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo,
+    Uint32 viewMask)
 {
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
@@ -2452,6 +2623,20 @@ static void METAL_BeginRenderPass(
         SDL_GPUViewport viewport;
         SDL_Rect scissorRect;
         SDL_FColor blendConstants;
+        const Uint32 requiredLayers = (viewMask != 0) ? SDL_GPU_ViewMaskRequiredLayers(viewMask) : 1;
+        const bool isLayered = (requiredLayers > 1);
+
+        if (viewMask != 0 && (renderer->maxMultiviewViews == 0 || requiredLayers > renderer->maxMultiviewViews)) {
+            SDL_SetError("Render pass view_mask requires %u views, but Metal device supports at most %u",
+                         requiredLayers, renderer->maxMultiviewViews);
+            return false;
+        }
+
+        if (isLayered) {
+            if (@available(macOS 10.11, iOS 12.0, tvOS 14.5, *)) {
+                passDescriptor.renderTargetArrayLength = requiredLayers;
+            }
+        }
 
         for (Uint32 i = 0; i < numColorTargets; i += 1) {
             MetalTextureContainer *container = (MetalTextureContainer *)colorTargetInfos[i].texture;
@@ -2459,10 +2644,24 @@ static void METAL_BeginRenderPass(
                 renderer,
                 container,
                 colorTargetInfos[i].cycle);
+            id<MTLTexture> attachmentTexture = texture->handle;
 
-            passDescriptor.colorAttachments[i].texture = texture->handle;
+            if (isLayered) {
+                attachmentTexture = METAL_INTERNAL_FetchLayeredAttachmentTexture(
+                    renderer,
+                    texture,
+                    colorTargetInfos[i].layer_or_depth_plane,
+                    requiredLayers);
+                if (attachmentTexture == nil) {
+                    return false;
+                }
+            }
+
+            passDescriptor.colorAttachments[i].texture = attachmentTexture;
             passDescriptor.colorAttachments[i].level = colorTargetInfos[i].mip_level;
-            if (container->header.info.type == SDL_GPU_TEXTURETYPE_3D) {
+            if (isLayered) {
+                passDescriptor.colorAttachments[i].slice = 0;
+            } else if (container->header.info.type == SDL_GPU_TEXTURETYPE_3D) {
                 passDescriptor.colorAttachments[i].depthPlane = colorTargetInfos[i].layer_or_depth_plane;
             } else {
                 passDescriptor.colorAttachments[i].slice = colorTargetInfos[i].layer_or_depth_plane;
@@ -2483,9 +2682,21 @@ static void METAL_BeginRenderPass(
                     renderer,
                     resolveContainer,
                     colorTargetInfos[i].cycle_resolve_texture);
+                id<MTLTexture> resolveAttachmentTexture = resolveTexture->handle;
 
-                passDescriptor.colorAttachments[i].resolveTexture = resolveTexture->handle;
-                passDescriptor.colorAttachments[i].resolveSlice = colorTargetInfos[i].resolve_layer;
+                if (isLayered) {
+                    resolveAttachmentTexture = METAL_INTERNAL_FetchLayeredAttachmentTexture(
+                        renderer,
+                        resolveTexture,
+                        colorTargetInfos[i].resolve_layer,
+                        requiredLayers);
+                    if (resolveAttachmentTexture == nil) {
+                        return false;
+                    }
+                }
+
+                passDescriptor.colorAttachments[i].resolveTexture = resolveAttachmentTexture;
+                passDescriptor.colorAttachments[i].resolveSlice = isLayered ? 0 : colorTargetInfos[i].resolve_layer;
                 passDescriptor.colorAttachments[i].resolveLevel = colorTargetInfos[i].resolve_mip_level;
 
                 METAL_INTERNAL_TrackTexture(metalCommandBuffer, resolveTexture);
@@ -2498,16 +2709,30 @@ static void METAL_BeginRenderPass(
                 renderer,
                 container,
                 depthStencilTargetInfo->cycle);
+            id<MTLTexture> depthAttachmentTexture = texture->handle;
 
-            passDescriptor.depthAttachment.texture = texture->handle;
+            if (isLayered) {
+                depthAttachmentTexture = METAL_INTERNAL_FetchLayeredAttachmentTexture(
+                    renderer,
+                    texture,
+                    depthStencilTargetInfo->layer,
+                    requiredLayers);
+                if (depthAttachmentTexture == nil) {
+                    return false;
+                }
+            }
+
+            passDescriptor.depthAttachment.texture = depthAttachmentTexture;
             passDescriptor.depthAttachment.level = depthStencilTargetInfo->mip_level;
-            passDescriptor.depthAttachment.slice = depthStencilTargetInfo->layer;
+            passDescriptor.depthAttachment.slice = isLayered ? 0 : depthStencilTargetInfo->layer;
             passDescriptor.depthAttachment.loadAction = SDLToMetal_LoadOp[depthStencilTargetInfo->load_op];
             passDescriptor.depthAttachment.storeAction = SDLToMetal_StoreOp[depthStencilTargetInfo->store_op];
             passDescriptor.depthAttachment.clearDepth = depthStencilTargetInfo->clear_depth;
 
             if (IsStencilFormat(container->header.info.format)) {
-                passDescriptor.stencilAttachment.texture = texture->handle;
+                passDescriptor.stencilAttachment.texture = depthAttachmentTexture;
+                passDescriptor.stencilAttachment.level = depthStencilTargetInfo->mip_level;
+                passDescriptor.stencilAttachment.slice = isLayered ? 0 : depthStencilTargetInfo->layer;
                 passDescriptor.stencilAttachment.loadAction = SDLToMetal_LoadOp[depthStencilTargetInfo->stencil_load_op];
                 passDescriptor.stencilAttachment.storeAction = SDLToMetal_StoreOp[depthStencilTargetInfo->stencil_store_op];
                 passDescriptor.stencilAttachment.clearStencil = depthStencilTargetInfo->clear_stencil;
@@ -2537,6 +2762,34 @@ static void METAL_BeginRenderPass(
         }
 
         metalCommandBuffer->renderEncoder = [metalCommandBuffer->handle renderCommandEncoderWithDescriptor:passDescriptor];
+        if (metalCommandBuffer->renderEncoder == nil) {
+            SET_STRING_ERROR_AND_RETURN("Failed to create Metal render command encoder", false);
+        }
+
+        metalCommandBuffer->activeViewportCount =
+            (viewMask != 0) ? SDL_min(requiredLayers, renderer->maxViewports) : 1;
+
+        if (viewMask != 0) {
+            if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+                MTLVertexAmplificationViewMapping mappings[MAX_VIEWPORT_COUNT];
+                Uint32 mappingCount = 0;
+                for (Uint32 bit = 0; bit < requiredLayers && mappingCount < MAX_VIEWPORT_COUNT; bit += 1) {
+                    if (viewMask & (1u << bit)) {
+                        mappings[mappingCount].viewportArrayIndexOffset =
+                            (bit < renderer->maxViewports) ? bit : 0;
+                        mappings[mappingCount].renderTargetArrayIndexOffset = bit;
+                        mappingCount += 1;
+                    }
+                }
+                if (mappingCount > 1 ||
+                    (mappingCount == 1 && (mappings[0].viewportArrayIndexOffset != 0 ||
+                                           mappings[0].renderTargetArrayIndexOffset != 0))) {
+                    [metalCommandBuffer->renderEncoder
+                        setVertexAmplificationCount:mappingCount
+                                       viewMappings:mappings];
+                }
+            }
+        }
 
         // The viewport cannot be larger than the smallest target.
         for (Uint32 i = 0; i < numColorTargets; i += 1) {
@@ -2574,13 +2827,13 @@ static void METAL_BeginRenderPass(
         viewport.h = vpHeight;
         viewport.min_depth = 0;
         viewport.max_depth = 1;
-        METAL_SetViewport(commandBuffer, &viewport);
+        METAL_INTERNAL_SetViewports(metalCommandBuffer, &viewport, 1);
 
         scissorRect.x = 0;
         scissorRect.y = 0;
         scissorRect.w = vpWidth;
         scissorRect.h = vpHeight;
-        METAL_SetScissor(commandBuffer, &scissorRect);
+        METAL_INTERNAL_SetScissors(metalCommandBuffer, &scissorRect, 1);
 
         blendConstants.r = 1.0f;
         blendConstants.g = 1.0f;
@@ -2593,24 +2846,35 @@ static void METAL_BeginRenderPass(
         METAL_SetStencilReference(
             commandBuffer,
             0);
+
+        return true;
     }
+}
+
+static void METAL_BeginRenderPass(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUColorTargetInfo *colorTargetInfos,
+    Uint32 numColorTargets,
+    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
+{
+    METAL_INTERNAL_BeginRenderPass(
+        commandBuffer,
+        colorTargetInfos,
+        numColorTargets,
+        depthStencilTargetInfo,
+        0);
 }
 
 static bool METAL_BeginRenderPassEx(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPURenderPassCreateInfo *createinfo)
 {
-    if (createinfo->view_mask != 0) {
-        SDL_SetError("Single-pass multiview is not yet supported on the Metal backend");
-        return false;
-    }
-
-    METAL_BeginRenderPass(
+    return METAL_INTERNAL_BeginRenderPass(
         commandBuffer,
         createinfo->color_target_infos,
         createinfo->num_color_targets,
-        createinfo->depth_stencil_target_info);
-    return true;
+        createinfo->depth_stencil_target_info,
+        createinfo->view_mask);
 }
 
 static void METAL_BindGraphicsPipeline(
@@ -3186,6 +3450,7 @@ static void METAL_EndRenderPass(
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
         [metalCommandBuffer->renderEncoder endEncoding];
         metalCommandBuffer->renderEncoder = nil;
+        metalCommandBuffer->activeViewportCount = 1;
 
         for (Uint32 i = 0; i < MAX_VERTEX_BUFFERS; i += 1) {
             metalCommandBuffer->vertexBuffers[i] = nil;
@@ -5205,18 +5470,22 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
                 SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
                 renderer->supportsTimestampQueries && renderer->supportsBlitBoundaryTimestamps);
         }
+        renderer->maxViewports = METAL_INTERNAL_MaxViewports(renderer->device);
+        renderer->maxMultiviewViews = METAL_INTERNAL_MaxMultiviewViews(renderer->device);
+        renderer->supportsMultiviewMSAA =
+            (renderer->maxMultiviewViews > 0) && METAL_INTERNAL_SupportsMultisampleArray(renderer->device);
         SDL_SetNumberProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER,
-            0);
+            (Sint64)renderer->maxMultiviewViews);
         SDL_SetBooleanProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN,
-            false);
+            renderer->supportsMultiviewMSAA);
         SDL_SetNumberProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
-            (Sint64)METAL_INTERNAL_MaxViewports(renderer->device));
+            (Sint64)renderer->maxViewports);
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");
@@ -5253,6 +5522,7 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         renderer->disposeLock = SDL_CreateMutex();
         renderer->fenceLock = SDL_CreateMutex();
         renderer->windowLock = SDL_CreateMutex();
+        renderer->layeredViewLock = SDL_CreateMutex();
 
         // Create command buffer pool
         METAL_INTERNAL_AllocateCommandBuffers(renderer, 2);

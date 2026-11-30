@@ -172,12 +172,14 @@ static const IID D3D_IID_IDXGIInfoQueue = { 0xd67441c7, 0x672a, 0x476f, { 0x9e, 
 static const GUID D3D_IID_DXGI_DEBUG_ALL = { 0xe48ae283, 0xda80, 0x490b, { 0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x08 } };
 
 static const IID D3D_IID_ID3D12Device = { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
+static const IID D3D_IID_ID3D12Device2 = { 0x30baa41e, 0xb15b, 0x475c, { 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28 } };
 static const IID D3D_IID_ID3D12CommandQueue = { 0x0ec870a6, 0x5d7e, 0x4c22, { 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed } };
 static const IID D3D_IID_ID3D12DescriptorHeap = { 0x8efb471d, 0x616c, 0x4f49, { 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 } };
 static const IID D3D_IID_ID3D12Resource = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
 static const IID D3D_IID_ID3D12CommandAllocator = { 0x6102dee4, 0xaf59, 0x4b09, { 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24 } };
 static const IID D3D_IID_ID3D12CommandList = { 0x7116d91c, 0xe7e4, 0x47ce, { 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5 } };
 static const IID D3D_IID_ID3D12GraphicsCommandList = { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
+static const IID D3D_IID_ID3D12GraphicsCommandList1 = { 0x553103fb, 0x1fe7, 0x4557, { 0xbb, 0x38, 0x94, 0x6d, 0x7d, 0x0e, 0x7c, 0xa7 } };
 static const IID D3D_IID_ID3D12Fence = { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 } };
 static const IID D3D_IID_ID3D12RootSignature = { 0xc54a6b66, 0x72df, 0x4ee8, { 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 } };
 static const IID D3D_IID_ID3D12CommandSignature = { 0xc36a797c, 0xec80, 0x4f0a, { 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1 } };
@@ -857,6 +859,15 @@ typedef struct D3D12TextureSubresource
     D3D12StagingDescriptor dsvHandle; // NULL if not a depth stencil target
 } D3D12TextureSubresource;
 
+typedef struct D3D12LayeredAttachmentView
+{
+    Uint32 mipLevel;
+    Uint32 baseLayer;
+    Uint32 layerCount;
+    bool isDepth;
+    D3D12StagingDescriptor descriptor;
+} D3D12LayeredAttachmentView;
+
 struct D3D12Texture
 {
     D3D12TextureContainer *container;
@@ -867,6 +878,10 @@ struct D3D12Texture
 
     ID3D12Resource *resource;
     D3D12StagingDescriptor srvHandle;
+
+    D3D12LayeredAttachmentView *layeredAttachmentViews;
+    Uint32 layeredAttachmentViewCount;
+    Uint32 layeredAttachmentViewCapacity;
 
     SDL_AtomicInt referenceCount;
 
@@ -946,6 +961,7 @@ struct D3D12Renderer
     BOOL supportsTearing;
     SDL_SharedObject *d3d12_dll;
     ID3D12Device *device;
+    ID3D12Device2 *device2;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE pD3D12SerializeRootSignature;
     char *semantic;
     SDL_iconv_t iconv;
@@ -955,6 +971,9 @@ struct D3D12Renderer
     bool debug_mode;
     bool GPUUploadHeapSupported;
     bool UnrestrictedBufferTextureCopyPitchSupported;
+    D3D12_VIEW_INSTANCING_TIER viewInstancingTier;
+    Uint32 maxMultiviewViews;
+    bool supportsMultiviewMSAA;
     SDL_PropertiesID props;
     Uint32 allowedFramesInFlight;
 
@@ -1041,6 +1060,7 @@ struct D3D12Renderer
     SDL_Mutex *windowLock;
     SDL_Mutex *fenceLock;
     SDL_Mutex *disposeLock;
+    SDL_Mutex *layeredViewLock;
 
 #ifdef HAVE_GPU_OPENXR
     // OpenXR state
@@ -1060,6 +1080,7 @@ struct D3D12CommandBuffer
 
     ID3D12CommandAllocator *commandAllocator;
     ID3D12GraphicsCommandList *graphicsCommandList;
+    ID3D12GraphicsCommandList1 *graphicsCommandList1;
     D3D12Fence *inFlightFence;
     bool autoReleaseFence;
     D3D12CommandBufferTimingSlot *timingSlot;
@@ -1081,6 +1102,10 @@ struct D3D12CommandBuffer
     D3D12TextureSubresource *colorTargetSubresources[MAX_COLOR_TARGET_BINDINGS];
     D3D12TextureSubresource *colorResolveSubresources[MAX_COLOR_TARGET_BINDINGS];
     D3D12TextureSubresource *depthStencilTextureSubresource;
+    Uint32 renderPassViewMask;
+    Uint32 renderPassLayerCount;
+    Uint32 activeViewportCount;
+    bool renderPassUsesViewInstanceMask;
     D3D12GraphicsPipeline *currentGraphicsPipeline;
     D3D12ComputePipeline *currentComputePipeline;
 
@@ -1486,6 +1511,12 @@ static void D3D12_INTERNAL_DestroyTexture(
     }
     SDL_free(texture->subresources);
 
+    for (Uint32 i = 0; i < texture->layeredAttachmentViewCount; i += 1) {
+        D3D12_INTERNAL_ReleaseStagingDescriptorHandle(
+            &texture->layeredAttachmentViews[i].descriptor);
+    }
+    SDL_free(texture->layeredAttachmentViews);
+
     D3D12_INTERNAL_ReleaseStagingDescriptorHandle(
         &texture->srvHandle);
 
@@ -1883,6 +1914,9 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     if (!commandBuffer) {
         return;
     }
+    if (commandBuffer->graphicsCommandList1) {
+        ID3D12GraphicsCommandList1_Release(commandBuffer->graphicsCommandList1);
+    }
     if (commandBuffer->graphicsCommandList) {
         ID3D12GraphicsCommandList_Release(commandBuffer->graphicsCommandList);
     }
@@ -2007,6 +2041,10 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
         ID3D12CommandSignature_Release(renderer->indirectDispatchCommandSignature);
         renderer->indirectDispatchCommandSignature = NULL;
     }
+    if (renderer->device2) {
+        ID3D12Device2_Release(renderer->device2);
+        renderer->device2 = NULL;
+    }
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
     if (renderer->commandQueue) {
         ID3D12CommandQueue_Release(renderer->commandQueue);
@@ -2069,6 +2107,7 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
     SDL_DestroyMutex(renderer->windowLock);
     SDL_DestroyMutex(renderer->fenceLock);
     SDL_DestroyMutex(renderer->disposeLock);
+    SDL_DestroyMutex(renderer->layeredViewLock);
     SDL_free(renderer->semantic);
     SDL_free(renderer);
 }
@@ -3742,6 +3781,36 @@ static bool D3D12_INTERNAL_AssignStagingDescriptorHandle(
     return true;
 }
 
+#define D3D12_PSO_SUBOBJECT(FieldType)                \
+    union {                                           \
+        void *alignPtr;                               \
+        struct {                                      \
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; \
+            FieldType value;                          \
+        } data;                                       \
+    }
+
+typedef struct D3D12MultiviewPipelineStateStream
+{
+    D3D12_PSO_SUBOBJECT(ID3D12RootSignature *) rootSignature;
+    D3D12_PSO_SUBOBJECT(D3D12_SHADER_BYTECODE) vs;
+    D3D12_PSO_SUBOBJECT(D3D12_SHADER_BYTECODE) ps;
+    D3D12_PSO_SUBOBJECT(D3D12_BLEND_DESC) blend;
+    D3D12_PSO_SUBOBJECT(UINT) sampleMask;
+    D3D12_PSO_SUBOBJECT(D3D12_RASTERIZER_DESC) rasterizer;
+    D3D12_PSO_SUBOBJECT(D3D12_DEPTH_STENCIL_DESC) depthStencil;
+    D3D12_PSO_SUBOBJECT(D3D12_INPUT_LAYOUT_DESC) inputLayout;
+    D3D12_PSO_SUBOBJECT(D3D12_PRIMITIVE_TOPOLOGY_TYPE) primitiveTopology;
+    D3D12_PSO_SUBOBJECT(struct D3D12_RT_FORMAT_ARRAY) rtFormats;
+    D3D12_PSO_SUBOBJECT(DXGI_FORMAT) dsvFormat;
+    D3D12_PSO_SUBOBJECT(DXGI_SAMPLE_DESC) sampleDesc;
+    D3D12_PSO_SUBOBJECT(UINT) nodeMask;
+    D3D12_PSO_SUBOBJECT(D3D12_PIPELINE_STATE_FLAGS) flags;
+    D3D12_PSO_SUBOBJECT(D3D12_VIEW_INSTANCING_DESC) viewInstancing;
+} D3D12MultiviewPipelineStateStream;
+
+#undef D3D12_PSO_SUBOBJECT
+
 static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     SDL_GPURenderer *driverData,
     const SDL_GPUGraphicsPipelineCreateInfo *createinfo)
@@ -3749,10 +3818,16 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
     D3D12Shader *vertShader = (D3D12Shader *)createinfo->vertex_shader;
     D3D12Shader *fragShader = (D3D12Shader *)createinfo->fragment_shader;
+    const Uint32 viewMask = createinfo->target_info.view_mask;
 
-    if (createinfo->target_info.view_mask != 0) {
-        SDL_SetError("Single-pass multiview is not yet supported on the D3D12 backend");
-        return NULL;
+    if (viewMask != 0) {
+        const Uint32 requiredLayers = SDL_GPU_ViewMaskRequiredLayers(viewMask);
+        if (renderer->device2 == NULL || renderer->maxMultiviewViews == 0 ||
+            requiredLayers > renderer->maxMultiviewViews) {
+            SDL_SetError("Graphics pipeline view_mask requires %u views, but D3D12 device supports at most %u",
+                         requiredLayers, renderer->maxMultiviewViews);
+            return NULL;
+        }
     }
 
     if (renderer->debug_mode) {
@@ -3823,13 +3898,73 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     pipeline->rootSignature = rootSignature;
 
     psoDesc.pRootSignature = rootSignature->handle;
-    ID3D12PipelineState *pipelineState;
+    ID3D12PipelineState *pipelineState = NULL;
+    HRESULT res;
 
-    HRESULT res = ID3D12Device_CreateGraphicsPipelineState(
-        renderer->device,
-        &psoDesc,
-        D3D_GUID(D3D_IID_ID3D12PipelineState),
-        (void **)&pipelineState);
+    if (viewMask != 0) {
+        const Uint32 requiredLayers = SDL_GPU_ViewMaskRequiredLayers(viewMask);
+        const bool isSparseMask = (viewMask != ((1u << requiredLayers) - 1u));
+        D3D12_VIEW_INSTANCE_LOCATION viewLocations[D3D12_MAX_VIEW_INSTANCE_COUNT];
+        D3D12MultiviewPipelineStateStream stream;
+        D3D12_PIPELINE_STATE_STREAM_DESC streamDesc;
+
+        for (Uint32 i = 0; i < requiredLayers; i += 1) {
+            viewLocations[i].ViewportArrayIndex = i;
+            viewLocations[i].RenderTargetArrayIndex = i;
+        }
+
+        SDL_zero(stream);
+        stream.rootSignature.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+        stream.rootSignature.data.value = psoDesc.pRootSignature;
+        stream.vs.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;
+        stream.vs.data.value = psoDesc.VS;
+        stream.ps.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+        stream.ps.data.value = psoDesc.PS;
+        stream.blend.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
+        stream.blend.data.value = psoDesc.BlendState;
+        stream.sampleMask.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK;
+        stream.sampleMask.data.value = psoDesc.SampleMask;
+        stream.rasterizer.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
+        stream.rasterizer.data.value = psoDesc.RasterizerState;
+        stream.depthStencil.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
+        stream.depthStencil.data.value = psoDesc.DepthStencilState;
+        stream.inputLayout.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT;
+        stream.inputLayout.data.value = psoDesc.InputLayout;
+        stream.primitiveTopology.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;
+        stream.primitiveTopology.data.value = psoDesc.PrimitiveTopologyType;
+        stream.rtFormats.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+        stream.rtFormats.data.value.NumRenderTargets = psoDesc.NumRenderTargets;
+        SDL_memcpy(stream.rtFormats.data.value.RTFormats, psoDesc.RTVFormats, sizeof(psoDesc.RTVFormats));
+        stream.dsvFormat.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
+        stream.dsvFormat.data.value = psoDesc.DSVFormat;
+        stream.sampleDesc.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
+        stream.sampleDesc.data.value = psoDesc.SampleDesc;
+        stream.nodeMask.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK;
+        stream.nodeMask.data.value = psoDesc.NodeMask;
+        stream.flags.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS;
+        stream.flags.data.value = psoDesc.Flags;
+        stream.viewInstancing.data.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING;
+        stream.viewInstancing.data.value.ViewInstanceCount = requiredLayers;
+        stream.viewInstancing.data.value.pViewInstanceLocations = viewLocations;
+        stream.viewInstancing.data.value.Flags = isSparseMask
+            ? D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING
+            : D3D12_VIEW_INSTANCING_FLAG_NONE;
+
+        streamDesc.SizeInBytes = sizeof(stream);
+        streamDesc.pPipelineStateSubobjectStream = &stream;
+
+        res = ID3D12Device2_CreatePipelineState(
+            renderer->device2,
+            &streamDesc,
+            D3D_GUID(D3D_IID_ID3D12PipelineState),
+            (void **)&pipelineState);
+    } else {
+        res = ID3D12Device_CreateGraphicsPipelineState(
+            renderer->device,
+            &psoDesc,
+            D3D_GUID(D3D_IID_ID3D12PipelineState),
+            (void **)&pipelineState);
+    }
     if (FAILED(res)) {
         D3D12_INTERNAL_SetError(renderer, "Could not create graphics pipeline state", res);
         D3D12_INTERNAL_DestroyGraphicsPipeline(pipeline);
@@ -3854,7 +3989,7 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     pipeline->header.num_fragment_storage_textures = fragShader->numStorageTextures;
     pipeline->header.num_fragment_storage_buffers = fragShader->numStorageBuffers;
     pipeline->header.num_fragment_uniform_buffers = fragShader->numUniformBuffers;
-    pipeline->header.view_mask = 0;
+    pipeline->header.view_mask = viewMask;
 
     SDL_SetAtomicInt(&pipeline->referenceCount, 0);
 
@@ -4090,13 +4225,19 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
             srvDesc.TextureCubeArray.NumCubes = createinfo->layer_count_or_depth / 6;
             srvDesc.TextureCubeArray.ResourceMinLODClamp = 0;
         } else if (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY) {
-            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-            srvDesc.Texture2DArray.MipLevels = createinfo->num_levels;
-            srvDesc.Texture2DArray.MostDetailedMip = 0;
-            srvDesc.Texture2DArray.FirstArraySlice = 0;
-            srvDesc.Texture2DArray.ArraySize = layerCount;
-            srvDesc.Texture2DArray.ResourceMinLODClamp = 0;
-            srvDesc.Texture2DArray.PlaneSlice = 0;
+            if (isMultisample) {
+                srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                srvDesc.Texture2DMSArray.FirstArraySlice = 0;
+                srvDesc.Texture2DMSArray.ArraySize = layerCount;
+            } else {
+                srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                srvDesc.Texture2DArray.MipLevels = createinfo->num_levels;
+                srvDesc.Texture2DArray.MostDetailedMip = 0;
+                srvDesc.Texture2DArray.FirstArraySlice = 0;
+                srvDesc.Texture2DArray.ArraySize = layerCount;
+                srvDesc.Texture2DArray.ResourceMinLODClamp = 0;
+                srvDesc.Texture2DArray.PlaneSlice = 0;
+            }
         } else if (createinfo->type == SDL_GPU_TEXTURETYPE_3D) {
             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
             srvDesc.Texture3D.MipLevels = createinfo->num_levels;
@@ -4161,11 +4302,17 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
                     rtvDesc.Format = SDLToD3D12_TextureFormat[createinfo->format];
 
                     if (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY || createinfo->type == SDL_GPU_TEXTURETYPE_CUBE || createinfo->type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) {
-                        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                        rtvDesc.Texture2DArray.MipSlice = levelIndex;
-                        rtvDesc.Texture2DArray.FirstArraySlice = layerIndex;
-                        rtvDesc.Texture2DArray.ArraySize = 1;
-                        rtvDesc.Texture2DArray.PlaneSlice = 0;
+                        if (isMultisample) {
+                            rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+                            rtvDesc.Texture2DMSArray.FirstArraySlice = layerIndex;
+                            rtvDesc.Texture2DMSArray.ArraySize = 1;
+                        } else {
+                            rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                            rtvDesc.Texture2DArray.MipSlice = levelIndex;
+                            rtvDesc.Texture2DArray.FirstArraySlice = layerIndex;
+                            rtvDesc.Texture2DArray.ArraySize = 1;
+                            rtvDesc.Texture2DArray.PlaneSlice = 0;
+                        }
                     } else if (createinfo->type == SDL_GPU_TEXTURETYPE_3D) {
                         rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
                         rtvDesc.Texture3D.MipSlice = levelIndex;
@@ -4200,10 +4347,16 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
                 dsvDesc.Flags = (D3D12_DSV_FLAGS)0;
 
                 if (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY || createinfo->type == SDL_GPU_TEXTURETYPE_CUBE || createinfo->type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) {
-                    dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-                    dsvDesc.Texture2DArray.MipSlice = levelIndex;
-                    dsvDesc.Texture2DArray.FirstArraySlice = layerIndex;
-                    dsvDesc.Texture2DArray.ArraySize = 1;
+                    if (isMultisample) {
+                        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+                        dsvDesc.Texture2DMSArray.FirstArraySlice = layerIndex;
+                        dsvDesc.Texture2DMSArray.ArraySize = 1;
+                    } else {
+                        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                        dsvDesc.Texture2DArray.MipSlice = levelIndex;
+                        dsvDesc.Texture2DArray.FirstArraySlice = layerIndex;
+                        dsvDesc.Texture2DArray.ArraySize = 1;
+                    }
                 } else if (isMultisample) {
                     dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
                 } else {
@@ -4722,19 +4875,33 @@ static void D3D12_INTERNAL_ReleaseBlitPipelines(SDL_GPURenderer *driverData)
 
 // Render Pass
 
+static void D3D12_INTERNAL_SetViewports(
+    D3D12CommandBuffer *d3d12CommandBuffer,
+    const SDL_GPUViewport *viewports,
+    Uint32 numViewports)
+{
+    D3D12_VIEWPORT d3d12Viewports[MAX_VIEWPORT_COUNT];
+    const Uint32 providedCount = SDL_min(numViewports, (Uint32)MAX_VIEWPORT_COUNT);
+    const Uint32 targetCount = SDL_min(SDL_max(providedCount, d3d12CommandBuffer->activeViewportCount), (Uint32)MAX_VIEWPORT_COUNT);
+
+    for (Uint32 i = 0; i < targetCount; i += 1) {
+        const SDL_GPUViewport *src = &viewports[(i < providedCount) ? i : (providedCount - 1)];
+        d3d12Viewports[i].TopLeftX = src->x;
+        d3d12Viewports[i].TopLeftY = src->y;
+        d3d12Viewports[i].Width = src->w;
+        d3d12Viewports[i].Height = src->h;
+        d3d12Viewports[i].MinDepth = src->min_depth;
+        d3d12Viewports[i].MaxDepth = src->max_depth;
+    }
+
+    ID3D12GraphicsCommandList_RSSetViewports(d3d12CommandBuffer->graphicsCommandList, targetCount, d3d12Viewports);
+}
+
 static void D3D12_SetViewport(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUViewport *viewport)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_VIEWPORT d3d12Viewport;
-    d3d12Viewport.TopLeftX = viewport->x;
-    d3d12Viewport.TopLeftY = viewport->y;
-    d3d12Viewport.Width = viewport->w;
-    d3d12Viewport.Height = viewport->h;
-    d3d12Viewport.MinDepth = viewport->min_depth;
-    d3d12Viewport.MaxDepth = viewport->max_depth;
-    ID3D12GraphicsCommandList_RSSetViewports(d3d12CommandBuffer->graphicsCommandList, 1, &d3d12Viewport);
+    D3D12_INTERNAL_SetViewports((D3D12CommandBuffer *)commandBuffer, viewport, 1);
 }
 
 static void D3D12_SetViewports(
@@ -4742,33 +4909,34 @@ static void D3D12_SetViewports(
     const SDL_GPUViewport *viewports,
     Uint32 numViewports)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_VIEWPORT d3d12Viewports[MAX_VIEWPORT_COUNT];
-    const Uint32 count = SDL_min(numViewports, (Uint32)MAX_VIEWPORT_COUNT);
+    D3D12_INTERNAL_SetViewports((D3D12CommandBuffer *)commandBuffer, viewports, numViewports);
+}
 
-    for (Uint32 i = 0; i < count; i += 1) {
-        d3d12Viewports[i].TopLeftX = viewports[i].x;
-        d3d12Viewports[i].TopLeftY = viewports[i].y;
-        d3d12Viewports[i].Width = viewports[i].w;
-        d3d12Viewports[i].Height = viewports[i].h;
-        d3d12Viewports[i].MinDepth = viewports[i].min_depth;
-        d3d12Viewports[i].MaxDepth = viewports[i].max_depth;
+static void D3D12_INTERNAL_SetScissors(
+    D3D12CommandBuffer *d3d12CommandBuffer,
+    const SDL_Rect *scissors,
+    Uint32 numScissors)
+{
+    D3D12_RECT scissorRects[MAX_VIEWPORT_COUNT];
+    const Uint32 providedCount = SDL_min(numScissors, (Uint32)MAX_VIEWPORT_COUNT);
+    const Uint32 targetCount = SDL_min(SDL_max(providedCount, d3d12CommandBuffer->activeViewportCount), (Uint32)MAX_VIEWPORT_COUNT);
+
+    for (Uint32 i = 0; i < targetCount; i += 1) {
+        const SDL_Rect *src = &scissors[(i < providedCount) ? i : (providedCount - 1)];
+        scissorRects[i].left = src->x;
+        scissorRects[i].top = src->y;
+        scissorRects[i].right = src->x + src->w;
+        scissorRects[i].bottom = src->y + src->h;
     }
 
-    ID3D12GraphicsCommandList_RSSetViewports(d3d12CommandBuffer->graphicsCommandList, count, d3d12Viewports);
+    ID3D12GraphicsCommandList_RSSetScissorRects(d3d12CommandBuffer->graphicsCommandList, targetCount, scissorRects);
 }
 
 static void D3D12_SetScissor(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_Rect *scissor)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_RECT scissorRect;
-    scissorRect.left = scissor->x;
-    scissorRect.top = scissor->y;
-    scissorRect.right = scissor->x + scissor->w;
-    scissorRect.bottom = scissor->y + scissor->h;
-    ID3D12GraphicsCommandList_RSSetScissorRects(d3d12CommandBuffer->graphicsCommandList, 1, &scissorRect);
+    D3D12_INTERNAL_SetScissors((D3D12CommandBuffer *)commandBuffer, scissor, 1);
 }
 
 static void D3D12_SetScissors(
@@ -4776,18 +4944,7 @@ static void D3D12_SetScissors(
     const SDL_Rect *scissors,
     Uint32 numScissors)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_RECT scissorRects[MAX_VIEWPORT_COUNT];
-    const Uint32 count = SDL_min(numScissors, (Uint32)MAX_VIEWPORT_COUNT);
-
-    for (Uint32 i = 0; i < count; i += 1) {
-        scissorRects[i].left = scissors[i].x;
-        scissorRects[i].top = scissors[i].y;
-        scissorRects[i].right = scissors[i].x + scissors[i].w;
-        scissorRects[i].bottom = scissors[i].y + scissors[i].h;
-    }
-
-    ID3D12GraphicsCommandList_RSSetScissorRects(d3d12CommandBuffer->graphicsCommandList, count, scissorRects);
+    D3D12_INTERNAL_SetScissors((D3D12CommandBuffer *)commandBuffer, scissors, numScissors);
 }
 
 static void D3D12_SetBlendConstants(
@@ -4965,13 +5122,137 @@ static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
     return container->activeBuffer;
 }
 
-static void D3D12_BeginRenderPass(
+static bool D3D12_INTERNAL_FetchLayeredAttachmentView(
+    D3D12Renderer *renderer,
+    D3D12Texture *texture,
+    Uint32 mipLevel,
+    Uint32 baseLayer,
+    Uint32 layerCount,
+    bool isDepth,
+    D3D12_CPU_DESCRIPTOR_HANDLE *outHandle)
+{
+    SDL_LockMutex(renderer->layeredViewLock);
+
+    for (Uint32 i = 0; i < texture->layeredAttachmentViewCount; i += 1) {
+        D3D12LayeredAttachmentView *entry = &texture->layeredAttachmentViews[i];
+        if (entry->mipLevel == mipLevel &&
+            entry->baseLayer == baseLayer &&
+            entry->layerCount == layerCount &&
+            entry->isDepth == isDepth) {
+            *outHandle = entry->descriptor.cpuHandle;
+            SDL_UnlockMutex(renderer->layeredViewLock);
+            return true;
+        }
+    }
+
+    D3D12StagingDescriptor descriptor;
+    SDL_zero(descriptor);
+    if (!D3D12_INTERNAL_AssignStagingDescriptorHandle(
+            renderer,
+            isDepth ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            &descriptor)) {
+        SDL_UnlockMutex(renderer->layeredViewLock);
+        SDL_SetError("Failed to allocate D3D12 layered attachment descriptor");
+        return false;
+    }
+
+    const SDL_GPUTextureCreateInfo *info = &texture->container->header.info;
+    const bool isMultisample = (info->sample_count > SDL_GPU_SAMPLECOUNT_1);
+
+    if (isDepth) {
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc;
+        SDL_zero(dsvDesc);
+        dsvDesc.Format = SDLToD3D12_DepthFormat[info->format];
+        dsvDesc.Flags = (D3D12_DSV_FLAGS)0;
+        if (isMultisample) {
+            dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+            dsvDesc.Texture2DMSArray.FirstArraySlice = baseLayer;
+            dsvDesc.Texture2DMSArray.ArraySize = layerCount;
+        } else {
+            dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            dsvDesc.Texture2DArray.MipSlice = mipLevel;
+            dsvDesc.Texture2DArray.FirstArraySlice = baseLayer;
+            dsvDesc.Texture2DArray.ArraySize = layerCount;
+        }
+        ID3D12Device_CreateDepthStencilView(
+            renderer->device,
+            texture->resource,
+            &dsvDesc,
+            descriptor.cpuHandle);
+    } else {
+        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc;
+        SDL_zero(rtvDesc);
+        rtvDesc.Format = SDLToD3D12_TextureFormat[info->format];
+        if (isMultisample) {
+            rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+            rtvDesc.Texture2DMSArray.FirstArraySlice = baseLayer;
+            rtvDesc.Texture2DMSArray.ArraySize = layerCount;
+        } else {
+            rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            rtvDesc.Texture2DArray.MipSlice = mipLevel;
+            rtvDesc.Texture2DArray.FirstArraySlice = baseLayer;
+            rtvDesc.Texture2DArray.ArraySize = layerCount;
+            rtvDesc.Texture2DArray.PlaneSlice = 0;
+        }
+        ID3D12Device_CreateRenderTargetView(
+            renderer->device,
+            texture->resource,
+            &rtvDesc,
+            descriptor.cpuHandle);
+    }
+
+    if (texture->layeredAttachmentViewCount >= texture->layeredAttachmentViewCapacity) {
+        const Uint32 newCapacity = (texture->layeredAttachmentViewCapacity == 0) ? 2 : (texture->layeredAttachmentViewCapacity * 2);
+        D3D12LayeredAttachmentView *newViews = (D3D12LayeredAttachmentView *)SDL_realloc(
+            texture->layeredAttachmentViews,
+            newCapacity * sizeof(D3D12LayeredAttachmentView));
+        if (newViews == NULL) {
+            D3D12_INTERNAL_ReleaseStagingDescriptorHandle(&descriptor);
+            SDL_UnlockMutex(renderer->layeredViewLock);
+            return false;
+        }
+        texture->layeredAttachmentViews = newViews;
+        texture->layeredAttachmentViewCapacity = newCapacity;
+    }
+
+    D3D12LayeredAttachmentView *entry = &texture->layeredAttachmentViews[texture->layeredAttachmentViewCount];
+    entry->mipLevel = mipLevel;
+    entry->baseLayer = baseLayer;
+    entry->layerCount = layerCount;
+    entry->isDepth = isDepth;
+    entry->descriptor = descriptor;
+    texture->layeredAttachmentViewCount += 1;
+
+    *outHandle = descriptor.cpuHandle;
+    SDL_UnlockMutex(renderer->layeredViewLock);
+    return true;
+}
+
+static bool D3D12_INTERNAL_BeginRenderPass(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUColorTargetInfo *colorTargetInfos,
     Uint32 numColorTargets,
-    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
+    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo,
+    Uint32 viewMask)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
+    const Uint32 requiredLayers = (viewMask != 0) ? SDL_GPU_ViewMaskRequiredLayers(viewMask) : 1;
+    const bool isLayered = (requiredLayers > 1);
+    const bool isSparseMask = (viewMask != 0) && (viewMask != ((1u << requiredLayers) - 1u));
+
+    if (viewMask != 0) {
+        if (renderer->device2 == NULL || renderer->maxMultiviewViews == 0 ||
+            requiredLayers > renderer->maxMultiviewViews) {
+            SDL_SetError("Render pass view_mask requires %u views, but D3D12 device supports at most %u",
+                         requiredLayers, renderer->maxMultiviewViews);
+            return false;
+        }
+        if (isSparseMask && d3d12CommandBuffer->graphicsCommandList1 == NULL) {
+            SDL_SetError("Sparse multiview view_mask requires ID3D12GraphicsCommandList1");
+            return false;
+        }
+    }
 
     Uint32 framebufferWidth = SDL_MAX_UINT32;
     Uint32 framebufferHeight = SDL_MAX_UINT32;
@@ -5015,16 +5296,42 @@ static void D3D12_BeginRenderPass(
 
     for (Uint32 i = 0; i < numColorTargets; i += 1) {
         D3D12TextureContainer *container = (D3D12TextureContainer *)colorTargetInfos[i].texture;
+        const Uint32 baseLayer = container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? 0 : colorTargetInfos[i].layer_or_depth_plane;
         D3D12TextureSubresource *subresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
             d3d12CommandBuffer,
             container,
-            container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? 0 : colorTargetInfos[i].layer_or_depth_plane,
+            baseLayer,
             colorTargetInfos[i].mip_level,
             colorTargetInfos[i].cycle,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-        Uint32 rtvIndex = container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? colorTargetInfos[i].layer_or_depth_plane : 0;
-        D3D12_CPU_DESCRIPTOR_HANDLE rtv = subresource->rtvHandles[rtvIndex].cpuHandle;
+        for (Uint32 l = 1; l < requiredLayers; l += 1) {
+            D3D12TextureSubresource *extraLayer = D3D12_INTERNAL_FetchTextureSubresource(
+                container,
+                baseLayer + l,
+                colorTargetInfos[i].mip_level);
+            D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                extraLayer);
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+        if (isLayered) {
+            if (!D3D12_INTERNAL_FetchLayeredAttachmentView(
+                    renderer,
+                    subresource->parent,
+                    colorTargetInfos[i].mip_level,
+                    baseLayer,
+                    requiredLayers,
+                    false,
+                    &rtv)) {
+                return false;
+            }
+        } else {
+            Uint32 rtvIndex = container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? colorTargetInfos[i].layer_or_depth_plane : 0;
+            rtv = subresource->rtvHandles[rtvIndex].cpuHandle;
+        }
 
         if (colorTargetInfos[i].load_op == SDL_GPU_LOADOP_CLEAR) {
             float clearColor[4];
@@ -5033,12 +5340,29 @@ static void D3D12_BeginRenderPass(
             clearColor[2] = colorTargetInfos[i].clear_color.b;
             clearColor[3] = colorTargetInfos[i].clear_color.a;
 
-            ID3D12GraphicsCommandList_ClearRenderTargetView(
-                d3d12CommandBuffer->graphicsCommandList,
-                rtv,
-                clearColor,
-                0,
-                NULL);
+            if (isSparseMask) {
+                for (Uint32 l = 0; l < requiredLayers; l += 1) {
+                    if (viewMask & (1u << l)) {
+                        D3D12TextureSubresource *clearLayer = D3D12_INTERNAL_FetchTextureSubresource(
+                            container,
+                            baseLayer + l,
+                            colorTargetInfos[i].mip_level);
+                        ID3D12GraphicsCommandList_ClearRenderTargetView(
+                            d3d12CommandBuffer->graphicsCommandList,
+                            clearLayer->rtvHandles[0].cpuHandle,
+                            clearColor,
+                            0,
+                            NULL);
+                    }
+                }
+            } else {
+                ID3D12GraphicsCommandList_ClearRenderTargetView(
+                    d3d12CommandBuffer->graphicsCommandList,
+                    rtv,
+                    clearColor,
+                    0,
+                    NULL);
+            }
         }
 
         rtvs[i] = rtv;
@@ -5056,6 +5380,17 @@ static void D3D12_BeginRenderPass(
                 colorTargetInfos[i].cycle_resolve_texture,
                 D3D12_RESOURCE_STATE_RESOLVE_DEST);
 
+            for (Uint32 l = 1; l < requiredLayers; l += 1) {
+                D3D12TextureSubresource *extraResolveLayer = D3D12_INTERNAL_FetchTextureSubresource(
+                    resolveContainer,
+                    colorTargetInfos[i].resolve_layer + l,
+                    colorTargetInfos[i].resolve_mip_level);
+                D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
+                    d3d12CommandBuffer,
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                    extraResolveLayer);
+            }
+
             d3d12CommandBuffer->colorResolveSubresources[i] = resolveSubresource;
             D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, resolveSubresource->parent);
         }
@@ -5072,6 +5407,32 @@ static void D3D12_BeginRenderPass(
             depthStencilTargetInfo->cycle,
             D3D12_RESOURCE_STATE_DEPTH_WRITE);
 
+        for (Uint32 l = 1; l < requiredLayers; l += 1) {
+            D3D12TextureSubresource *extraDepthLayer = D3D12_INTERNAL_FetchTextureSubresource(
+                container,
+                depthStencilTargetInfo->layer + l,
+                depthStencilTargetInfo->mip_level);
+            D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                extraDepthLayer);
+        }
+
+        if (isLayered) {
+            if (!D3D12_INTERNAL_FetchLayeredAttachmentView(
+                    renderer,
+                    subresource->parent,
+                    depthStencilTargetInfo->mip_level,
+                    depthStencilTargetInfo->layer,
+                    requiredLayers,
+                    true,
+                    &dsv)) {
+                return false;
+            }
+        } else {
+            dsv = subresource->dsvHandle.cpuHandle;
+        }
+
         if (
             depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR ||
             depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR) {
@@ -5083,19 +5444,48 @@ static void D3D12_BeginRenderPass(
                 clearFlags |= D3D12_CLEAR_FLAG_STENCIL;
             }
 
-            ID3D12GraphicsCommandList_ClearDepthStencilView(
-                d3d12CommandBuffer->graphicsCommandList,
-                subresource->dsvHandle.cpuHandle,
-                clearFlags,
-                depthStencilTargetInfo->clear_depth,
-                depthStencilTargetInfo->clear_stencil,
-                0,
-                NULL);
+            if (isSparseMask) {
+                for (Uint32 l = 0; l < requiredLayers; l += 1) {
+                    if (viewMask & (1u << l)) {
+                        D3D12TextureSubresource *clearLayer = D3D12_INTERNAL_FetchTextureSubresource(
+                            container,
+                            depthStencilTargetInfo->layer + l,
+                            depthStencilTargetInfo->mip_level);
+                        ID3D12GraphicsCommandList_ClearDepthStencilView(
+                            d3d12CommandBuffer->graphicsCommandList,
+                            clearLayer->dsvHandle.cpuHandle,
+                            clearFlags,
+                            depthStencilTargetInfo->clear_depth,
+                            depthStencilTargetInfo->clear_stencil,
+                            0,
+                            NULL);
+                    }
+                }
+            } else {
+                ID3D12GraphicsCommandList_ClearDepthStencilView(
+                    d3d12CommandBuffer->graphicsCommandList,
+                    dsv,
+                    clearFlags,
+                    depthStencilTargetInfo->clear_depth,
+                    depthStencilTargetInfo->clear_stencil,
+                    0,
+                    NULL);
+            }
         }
 
-        dsv = subresource->dsvHandle.cpuHandle;
         d3d12CommandBuffer->depthStencilTextureSubresource = subresource;
         D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
+    }
+
+    d3d12CommandBuffer->renderPassViewMask = viewMask;
+    d3d12CommandBuffer->renderPassLayerCount = requiredLayers;
+    d3d12CommandBuffer->activeViewportCount = (viewMask != 0) ? SDL_min(requiredLayers, (Uint32)MAX_VIEWPORT_COUNT) : 1;
+    d3d12CommandBuffer->renderPassUsesViewInstanceMask = isSparseMask;
+
+    if (isSparseMask) {
+        ID3D12GraphicsCommandList1_SetViewInstanceMask(
+            d3d12CommandBuffer->graphicsCommandList1,
+            viewMask);
     }
 
     ID3D12GraphicsCommandList_OMSetRenderTargets(
@@ -5114,9 +5504,10 @@ static void D3D12_BeginRenderPass(
     defaultViewport.min_depth = 0;
     defaultViewport.max_depth = 1;
 
-    D3D12_SetViewport(
-        commandBuffer,
-        &defaultViewport);
+    D3D12_INTERNAL_SetViewports(
+        d3d12CommandBuffer,
+        &defaultViewport,
+        1);
 
     SDL_Rect defaultScissor;
     defaultScissor.x = 0;
@@ -5124,9 +5515,10 @@ static void D3D12_BeginRenderPass(
     defaultScissor.w = (Sint32)framebufferWidth;
     defaultScissor.h = (Sint32)framebufferHeight;
 
-    D3D12_SetScissor(
-        commandBuffer,
-        &defaultScissor);
+    D3D12_INTERNAL_SetScissors(
+        d3d12CommandBuffer,
+        &defaultScissor,
+        1);
 
     D3D12_SetStencilReference(
         commandBuffer,
@@ -5141,23 +5533,34 @@ static void D3D12_BeginRenderPass(
     D3D12_SetBlendConstants(
         commandBuffer,
         blendConstants);
+
+    return true;
+}
+
+static void D3D12_BeginRenderPass(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUColorTargetInfo *colorTargetInfos,
+    Uint32 numColorTargets,
+    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
+{
+    D3D12_INTERNAL_BeginRenderPass(
+        commandBuffer,
+        colorTargetInfos,
+        numColorTargets,
+        depthStencilTargetInfo,
+        0);
 }
 
 static bool D3D12_BeginRenderPassEx(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPURenderPassCreateInfo *createinfo)
 {
-    if (createinfo->view_mask != 0) {
-        SDL_SetError("Single-pass multiview is not yet supported on the D3D12 backend");
-        return false;
-    }
-
-    D3D12_BeginRenderPass(
+    return D3D12_INTERNAL_BeginRenderPass(
         commandBuffer,
         createinfo->color_target_infos,
         createinfo->num_color_targets,
-        createinfo->depth_stencil_target_info);
-    return true;
+        createinfo->depth_stencil_target_info,
+        createinfo->view_mask);
 }
 
 static void D3D12_INTERNAL_TrackUniformBuffer(
@@ -6023,53 +6426,102 @@ static void D3D12_EndRenderPass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    const Uint32 viewMask = d3d12CommandBuffer->renderPassViewMask;
+    const Uint32 layerCount = (d3d12CommandBuffer->renderPassLayerCount > 0) ? d3d12CommandBuffer->renderPassLayerCount : 1;
     Uint32 i;
 
     for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
-        if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL) {
-            if (d3d12CommandBuffer->colorResolveSubresources[i] != NULL) {
-                // Resolving requires some extra barriers
-                D3D12_INTERNAL_TextureSubresourceBarrier(
-                    d3d12CommandBuffer,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
-                    d3d12CommandBuffer->colorTargetSubresources[i]
-                );
+        D3D12TextureSubresource *colorBase = d3d12CommandBuffer->colorTargetSubresources[i];
+        if (colorBase != NULL) {
+            D3D12TextureSubresource *resolveBase = d3d12CommandBuffer->colorResolveSubresources[i];
+            if (resolveBase != NULL) {
+                // Resolving requires some extra barriers across all active layers
+                for (Uint32 l = 0; l < layerCount; l += 1) {
+                    D3D12TextureSubresource *colorLayer =
+                        &colorBase->parent->subresources[D3D12_INTERNAL_CalcSubresource(
+                            colorBase->level,
+                            colorBase->layer + l,
+                            colorBase->parent->container->header.info.num_levels)];
+                    D3D12TextureSubresource *resolveLayer =
+                        &resolveBase->parent->subresources[D3D12_INTERNAL_CalcSubresource(
+                            resolveBase->level,
+                            resolveBase->layer + l,
+                            resolveBase->parent->container->header.info.num_levels)];
 
-                ID3D12GraphicsCommandList_ResolveSubresource(
-                    d3d12CommandBuffer->graphicsCommandList,
-                    d3d12CommandBuffer->colorResolveSubresources[i]->parent->resource,
-                    d3d12CommandBuffer->colorResolveSubresources[i]->index,
-                    d3d12CommandBuffer->colorTargetSubresources[i]->parent->resource,
-                    d3d12CommandBuffer->colorTargetSubresources[i]->index,
-                    SDLToD3D12_TextureFormat[d3d12CommandBuffer->colorTargetSubresources[i]->parent->container->header.info.format]);
+                    if (viewMask == 0 || (viewMask & (1u << l)) != 0) {
+                        D3D12_INTERNAL_TextureSubresourceBarrier(
+                            d3d12CommandBuffer,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                            colorLayer);
 
-                D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
-                    d3d12CommandBuffer,
-                    D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
-                    d3d12CommandBuffer->colorTargetSubresources[i]);
+                        ID3D12GraphicsCommandList_ResolveSubresource(
+                            d3d12CommandBuffer->graphicsCommandList,
+                            resolveLayer->parent->resource,
+                            resolveLayer->index,
+                            colorLayer->parent->resource,
+                            colorLayer->index,
+                            SDLToD3D12_TextureFormat[colorLayer->parent->container->header.info.format]);
 
-                D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
-                    d3d12CommandBuffer,
-                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
-                    d3d12CommandBuffer->colorResolveSubresources[i]);
+                        D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                            d3d12CommandBuffer,
+                            D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                            colorLayer);
+                    } else {
+                        D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                            d3d12CommandBuffer,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            colorLayer);
+                    }
+
+                    D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                        d3d12CommandBuffer,
+                        D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                        resolveLayer);
+                }
             } else {
-                D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
-                    d3d12CommandBuffer,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    d3d12CommandBuffer->colorTargetSubresources[i]);
+                for (Uint32 l = 0; l < layerCount; l += 1) {
+                    D3D12TextureSubresource *colorLayer =
+                        &colorBase->parent->subresources[D3D12_INTERNAL_CalcSubresource(
+                            colorBase->level,
+                            colorBase->layer + l,
+                            colorBase->parent->container->header.info.num_levels)];
+                    D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                        d3d12CommandBuffer,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        colorLayer);
+                }
             }
         }
     }
 
     if (d3d12CommandBuffer->depthStencilTextureSubresource != NULL) {
-        D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
-            d3d12CommandBuffer,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,
-            d3d12CommandBuffer->depthStencilTextureSubresource);
+        D3D12TextureSubresource *depthBase = d3d12CommandBuffer->depthStencilTextureSubresource;
+        for (Uint32 l = 0; l < layerCount; l += 1) {
+            D3D12TextureSubresource *depthLayer =
+                &depthBase->parent->subresources[D3D12_INTERNAL_CalcSubresource(
+                    depthBase->level,
+                    depthBase->layer + l,
+                    depthBase->parent->container->header.info.num_levels)];
+            D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                depthLayer);
+        }
 
         d3d12CommandBuffer->depthStencilTextureSubresource = NULL;
     }
+
+    if (d3d12CommandBuffer->renderPassUsesViewInstanceMask &&
+        d3d12CommandBuffer->graphicsCommandList1 != NULL) {
+        ID3D12GraphicsCommandList1_SetViewInstanceMask(
+            d3d12CommandBuffer->graphicsCommandList1,
+            0xFFFFFFFFu);
+    }
+    d3d12CommandBuffer->renderPassUsesViewInstanceMask = false;
+    d3d12CommandBuffer->renderPassViewMask = 0;
+    d3d12CommandBuffer->renderPassLayerCount = 1;
+    d3d12CommandBuffer->activeViewportCount = 1;
 
     d3d12CommandBuffer->currentGraphicsPipeline = NULL;
 
@@ -8095,6 +8547,13 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
         return false;
     }
     commandBuffer->graphicsCommandList = commandList;
+    commandBuffer->graphicsCommandList1 = NULL;
+    if (FAILED(ID3D12GraphicsCommandList_QueryInterface(
+            commandList,
+            D3D_GUID(D3D_IID_ID3D12GraphicsCommandList1),
+            (void **)&commandBuffer->graphicsCommandList1))) {
+        commandBuffer->graphicsCommandList1 = NULL;
+    }
 
     commandBuffer->renderer = renderer;
     commandBuffer->inFlightFence = NULL;
@@ -8216,6 +8675,10 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
     SDL_zeroa(commandBuffer->colorTargetSubresources);
     SDL_zeroa(commandBuffer->colorResolveSubresources);
     commandBuffer->depthStencilTextureSubresource = NULL;
+    commandBuffer->renderPassViewMask = 0;
+    commandBuffer->renderPassLayerCount = 1;
+    commandBuffer->activeViewportCount = 1;
+    commandBuffer->renderPassUsesViewInstanceMask = false;
 
     SDL_zeroa(commandBuffer->vertexBuffers);
     SDL_zeroa(commandBuffer->vertexBufferOffsets);
@@ -10634,6 +11097,31 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
 #endif
 
     {
+        ID3D12Device2 *device2 = NULL;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3;
+        SDL_zero(options3);
+
+        if (SUCCEEDED(ID3D12Device_QueryInterface(
+                renderer->device,
+                D3D_GUID(D3D_IID_ID3D12Device2),
+                (void **)&device2)) &&
+            device2 != NULL) {
+            renderer->device2 = device2;
+            if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(
+                    renderer->device,
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    &options3,
+                    sizeof(options3)))) {
+                renderer->viewInstancingTier = options3.ViewInstancingTier;
+                if (options3.ViewInstancingTier >= D3D12_VIEW_INSTANCING_TIER_1) {
+                    renderer->maxMultiviewViews = D3D12_MAX_VIEW_INSTANCE_COUNT;
+                    renderer->supportsMultiviewMSAA = true;
+                }
+            }
+        }
+    }
+
+    {
         UINT64 timestampFrequency = 0;
         if (SUCCEEDED(ID3D12CommandQueue_GetTimestampFrequency(renderer->commandQueue, &timestampFrequency)) &&
             timestampFrequency > 0) {
@@ -10654,11 +11142,11 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         SDL_SetNumberProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER,
-            0);
+            (Sint64)renderer->maxMultiviewViews);
         SDL_SetBooleanProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN,
-            false);
+            renderer->supportsMultiviewMSAA);
         SDL_SetNumberProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
@@ -10844,6 +11332,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     renderer->windowLock = SDL_CreateMutex();
     renderer->fenceLock = SDL_CreateMutex();
     renderer->disposeLock = SDL_CreateMutex();
+    renderer->layeredViewLock = SDL_CreateMutex();
 
     renderer->debug_mode = debugMode;
     renderer->allowedFramesInFlight = 2;
