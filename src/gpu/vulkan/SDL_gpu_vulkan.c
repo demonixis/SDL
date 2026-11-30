@@ -7419,7 +7419,12 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
 
     // NOTE: viewport and scissor are dynamic, and must be set using the command buffer
 
-    const Uint32 viewportCount = (viewMask != 0 && renderer->supportsMultiViewport)
+    // VK_EXT_fragment_density_map tile scaling on mobile TBDR GPUs (e.g. Qualcomm Adreno)
+    // falls back to 1x1 full-rate shading when graphics pipelines declare viewportCount > 1.
+    // Multiview passes without per-view viewport indexing only require viewport 0.
+    const bool densityMapFoveation =
+        foveated && renderer->foveationState.caps.method == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP;
+    const Uint32 viewportCount = (viewMask != 0 && !densityMapFoveation && renderer->supportsMultiViewport)
         ? SDL_min(SDL_GPU_ViewMaskRequiredLayers(viewMask), renderer->maxViewports)
         : 1;
     viewportStateCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -8713,8 +8718,13 @@ static void VULKAN_INTERNAL_SetCurrentViewports(
 {
     VulkanCommandBuffer *vulkanCommandBuffer = commandBuffer;
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    const bool densityMapFoveation =
+        vulkanCommandBuffer->foveationMap != NULL &&
+        renderer->foveationState.caps.method == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP;
     const Uint32 minCount = vulkanCommandBuffer->activeViewportCount > 0 ? vulkanCommandBuffer->activeViewportCount : 1;
-    const Uint32 emitCount = SDL_min(SDL_max(numViewports, minCount), renderer->maxViewports);
+    const Uint32 emitCount = densityMapFoveation
+        ? 1
+        : SDL_min(SDL_max(numViewports, minCount), renderer->maxViewports);
 
     for (Uint32 i = 0; i < emitCount; i += 1) {
         const SDL_GPUViewport *src = &viewports[i < numViewports ? i : (numViewports - 1)];
@@ -8766,8 +8776,13 @@ static void VULKAN_INTERNAL_SetCurrentScissors(
     Uint32 numScissors)
 {
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    const bool densityMapFoveation =
+        vulkanCommandBuffer->foveationMap != NULL &&
+        renderer->foveationState.caps.method == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP;
     const Uint32 minCount = vulkanCommandBuffer->activeViewportCount > 0 ? vulkanCommandBuffer->activeViewportCount : 1;
-    const Uint32 emitCount = SDL_min(SDL_max(numScissors, minCount), renderer->maxViewports);
+    const Uint32 emitCount = densityMapFoveation
+        ? 1
+        : SDL_min(SDL_max(numScissors, minCount), renderer->maxViewports);
 
     for (Uint32 i = 0; i < emitCount; i += 1) {
         const SDL_Rect *src = &scissors[i < numScissors ? i : (numScissors - 1)];
@@ -9314,9 +9329,13 @@ static bool VULKAN_INTERNAL_BeginRenderPass(
     vulkanCommandBuffer->foveationMap = foveationTexture;
     vulkanCommandBuffer->renderPassViewMask = viewMask;
     vulkanCommandBuffer->renderPassLayerCount = requiredLayers;
-    vulkanCommandBuffer->activeViewportCount = (viewMask != 0 && renderer->supportsMultiViewport)
-        ? SDL_min(requiredLayers, renderer->maxViewports)
-        : 1;
+    const bool densityMapFoveation =
+        foveationTexture != NULL &&
+        renderer->foveationState.caps.method == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP;
+    vulkanCommandBuffer->activeViewportCount =
+        (viewMask != 0 && !densityMapFoveation && renderer->supportsMultiViewport)
+            ? SDL_min(requiredLayers, renderer->maxViewports)
+            : 1;
     vulkanCommandBuffer->renderPassStarted = false;
     vulkanCommandBuffer->renderPassUsesRenderPass2 = false;
 
