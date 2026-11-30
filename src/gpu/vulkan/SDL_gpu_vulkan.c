@@ -13861,11 +13861,16 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         deviceExtensions[extensionCount++] = features->additionalDeviceExtensionNames[i];
     }
 
-    const bool coreDrawIndirectCount =
+    const bool usesVulkan12Features =
         features->usesCustomVulkanOptions &&
-        VK_VERSION_MINOR(features->desiredApiVersion) >= 2 &&
+        VK_VERSION_MINOR(features->desiredApiVersion) >= 2;
+    if (usesVulkan12Features && renderer->supports.KHR_draw_indirect_count) {
+        features->desiredVulkan12DeviceFeatures.drawIndirectCount = VK_TRUE;
+    }
+    const bool coreDrawIndirectCount =
+        usesVulkan12Features &&
         features->desiredVulkan12DeviceFeatures.drawIndirectCount;
-    if (!coreDrawIndirectCount && renderer->supports.KHR_draw_indirect_count) {
+    if (!usesVulkan12Features && renderer->supports.KHR_draw_indirect_count) {
         VULKAN_INTERNAL_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
     }
 
@@ -14054,7 +14059,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         renderer->drawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)renderer->vkGetDeviceProcAddr(
             renderer->logicalDevice,
             "vkCmdDrawIndexedIndirectCount");
-    } else if (renderer->supports.KHR_draw_indirect_count) {
+    } else if (!usesVulkan12Features && renderer->supports.KHR_draw_indirect_count) {
         renderer->drawIndirectCount = (PFN_vkCmdDrawIndirectCount)renderer->vkGetDeviceProcAddr(
             renderer->logicalDevice,
             "vkCmdDrawIndirectCountKHR");
