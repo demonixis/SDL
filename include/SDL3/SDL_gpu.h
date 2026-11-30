@@ -983,6 +983,16 @@ typedef enum SDL_GPUTextureFormat
  * transient textures with memoryless or lazily-allocated tile memory; on other
  * GPUs, SDL transparently falls back to normal device-local memory.
  *
+ * `SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP` indicates that a texture is a hardware
+ * foveation density or shading-rate map attachment passed via
+ * `SDL_GPURenderPassCreateInfo::foveation_map`. Its format, dimensions, and
+ * layer support must match the capabilities returned by
+ * SDL_GetGPUFoveationCapabilities(). It must have a single mip level and a
+ * sample count of 1, can be updated via copy passes (SDL_UploadToGPUTexture),
+ * and may additionally be combined with
+ * `SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE` when
+ * `SDL_GPUFoveationCapabilities::supports_compute_write` is true.
+ *
  * \since This datatype is available since SDL 3.2.0.
  *
  * \sa SDL_CreateGPUTexture
@@ -997,6 +1007,7 @@ typedef Uint32 SDL_GPUTextureUsageFlags;
 #define SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE                   (1u << 5) /**< Texture supports storage writes in the compute stage. */
 #define SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE (1u << 6) /**< Texture supports reads and writes in the same compute shader. This is NOT equivalent to READ | WRITE. */
 #define SDL_GPU_TEXTUREUSAGE_TRANSIENT                               (1u << 7) /**< Texture is a transient in-pass attachment eligible for memoryless or lazily-allocated tile memory. */
+#define SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP                           (1u << 8) /**< Texture is a foveation density or shading-rate map attachment for foveated render passes. */
 
 /**
  * Specifies the type of a texture.
@@ -2029,7 +2040,7 @@ typedef struct SDL_GPUGraphicsPipelineTargetInfo
     Uint32 num_color_targets;                                        /**< The number of color target descriptions in the above array. */
     SDL_GPUTextureFormat depth_stencil_format;                       /**< The pixel format of the depth-stencil target. Ignored if has_depth_stencil_target is false. */
     bool has_depth_stencil_target;                                   /**< true specifies that the pipeline uses a depth-stencil target. */
-    Uint8 padding1;
+    bool enable_foveation;                                           /**< true specifies that the pipeline is compatible with foveated render passes begun with SDL_BeginGPURenderPassEx. */
     Uint8 padding2;
     Uint8 padding3;
     Uint32 view_mask;                                                /**< Bitmask of views rendered by this pipeline in a single-pass multiview render pass, or 0 for standard single-view rendering. */
@@ -2205,6 +2216,94 @@ typedef struct SDL_GPUDepthStencilTargetInfo
 } SDL_GPUDepthStencilTargetInfo;
 
 /**
+ * Specifies the hardware foveated rendering mechanism used by a GPU device.
+ *
+ * \since This enum is available since SDL 3.5.0.
+ *
+ * \sa SDL_GetGPUFoveationCapabilities
+ * \sa SDL_GPUFoveationCapabilities
+ */
+typedef enum SDL_GPUFoveationMethod
+{
+    SDL_GPU_FOVEATIONMETHOD_NONE,                   /**< Foveated rendering is not supported or not enabled on this device. */
+    SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP,   /**< Fragment density map (Vulkan VK_EXT_fragment_density_map; R8G8_UNORM density texels). */
+    SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE,     /**< Shading rate attachment image (Vulkan VK_KHR_fragment_shading_rate / Direct3D 12 VRS Tier 2; R8_UINT rate codes). */
+    SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP  /**< Parametric rasterization rate map (Metal MTLRasterizationRateMap). */
+} SDL_GPUFoveationMethod;
+
+/**
+ * Specifies a coarse fragment shading rate for shading-rate foveation maps.
+ *
+ * Each enumerant value equals the 8-bit texel encoding used by both Vulkan
+ * `VK_KHR_fragment_shading_rate` and Direct3D 12 Variable Rate Shading Tier 2
+ * (`((log2(width) << 2) | log2(height))`), and corresponds to bit
+ * `(1u << rate)` in `SDL_GPUFoveationCapabilities::rate_mask`.
+ *
+ * \since This enum is available since SDL 3.5.0.
+ *
+ * \sa SDL_GPUFoveationCapabilities
+ */
+typedef enum SDL_GPUShadingRate
+{
+    SDL_GPU_SHADINGRATE_1X1 = 0x0, /**< 1x1 full-rate shading. */
+    SDL_GPU_SHADINGRATE_1X2 = 0x1, /**< 1x2 coarse shading. */
+    SDL_GPU_SHADINGRATE_1X4 = 0x2, /**< 1x4 coarse shading. */
+    SDL_GPU_SHADINGRATE_2X1 = 0x4, /**< 2x1 coarse shading. */
+    SDL_GPU_SHADINGRATE_2X2 = 0x5, /**< 2x2 coarse shading. */
+    SDL_GPU_SHADINGRATE_2X4 = 0x6, /**< 2x4 coarse shading. */
+    SDL_GPU_SHADINGRATE_4X1 = 0x8, /**< 4x1 coarse shading. */
+    SDL_GPU_SHADINGRATE_4X2 = 0x9, /**< 4x2 coarse shading. */
+    SDL_GPU_SHADINGRATE_4X4 = 0xA  /**< 4x4 coarse shading. */
+} SDL_GPUShadingRate;
+
+/**
+ * A structure specifying a per-view pixel offset applied to a foveation map
+ * for eye-tracked foveated rendering.
+ *
+ * Both `x` and `y` must be integer multiples of
+ * `SDL_GPUFoveationCapabilities::offset_granularity_x` and
+ * `offset_granularity_y`, respectively.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_GPURenderPassCreateInfo
+ * \sa SDL_GPUFoveationCapabilities
+ */
+typedef struct SDL_GPUFoveationOffset
+{
+    Sint32 x; /**< Horizontal offset in pixels. */
+    Sint32 y; /**< Vertical offset in pixels. */
+} SDL_GPUFoveationOffset;
+
+/**
+ * A structure describing the foveated rendering capabilities of a GPU device.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_GetGPUFoveationCapabilities
+ * \sa SDL_GPUFoveationMethod
+ * \sa SDL_GPUShadingRate
+ */
+typedef struct SDL_GPUFoveationCapabilities
+{
+    SDL_GPUFoveationMethod method;        /**< Active hardware foveation method, or SDL_GPU_FOVEATIONMETHOD_NONE if unavailable. */
+    SDL_GPUTextureFormat map_format;      /**< Required texture format for SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP, or SDL_GPU_TEXTUREFORMAT_INVALID if unused. */
+    Uint32 tile_width;                    /**< Width in pixels covered by one foveation map texel, or 0 if unavailable. */
+    Uint32 tile_height;                   /**< Height in pixels covered by one foveation map texel, or 0 if unavailable. */
+    Uint32 offset_granularity_x;          /**< Horizontal pixel alignment granularity for per-view foveation offsets, or 0 if offsets are unsupported. */
+    Uint32 offset_granularity_y;          /**< Vertical pixel alignment granularity for per-view foveation offsets, or 0 if offsets are unsupported. */
+    Uint16 rate_mask[4];                  /**< Indexed by SDL_GPUSampleCount; bit (1u << SDL_GPUShadingRate) is set when that shading rate is supported. */
+    bool supports_layered_map;            /**< true if a 2D array foveation map can provide a separate layer per view in multiview passes. */
+    bool supports_dynamic_update;         /**< true if foveation map contents can be updated per frame (for eye-tracked foveated rendering). */
+    bool supports_compute_write;          /**< true if SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP can be combined with SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE. */
+    bool supports_offset;                 /**< true if per-view pixel offsets (foveation_offsets) can shift a static foveation map per frame without re-uploading. */
+    bool supports_subsampled_attachments; /**< true if subsampled fragment density map attachments are supported. */
+    Uint8 padding1;
+    Uint8 padding2;
+    Uint8 padding3;
+} SDL_GPUFoveationCapabilities;
+
+/**
  * A structure specifying the parameters of a render pass begun with
  * SDL_BeginGPURenderPassEx.
  *
@@ -2214,11 +2313,23 @@ typedef struct SDL_GPUDepthStencilTargetInfo
  * enough array layers starting at its specified base layer to cover the
  * highest set bit in `view_mask`.
  *
+ * When `foveation_map` is non-NULL, the render pass enables hardware foveated
+ * rendering using that map (created with `SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP`),
+ * and any graphics pipeline bound in the pass must have been created with
+ * `SDL_GPUGraphicsPipelineTargetInfo::enable_foveation` set to true. When
+ * `foveation_offsets` is also provided (requires
+ * `SDL_GPUFoveationCapabilities::supports_offset`), the map is shifted without
+ * modifying or re-uploading its contents; supplying distinct per-view offsets
+ * (`num_foveation_offsets > 1`) requires a layered `SDL_GPU_TEXTURETYPE_2D_ARRAY`
+ * `foveation_map`.
+ *
  * \since This struct is available since SDL 3.5.0.
  *
  * \sa SDL_BeginGPURenderPassEx
+ * \sa SDL_GetGPUFoveationCapabilities
  * \sa SDL_GPUColorTargetInfo
  * \sa SDL_GPUDepthStencilTargetInfo
+ * \sa SDL_GPUFoveationOffset
  */
 typedef struct SDL_GPURenderPassCreateInfo
 {
@@ -2226,6 +2337,9 @@ typedef struct SDL_GPURenderPassCreateInfo
     Uint32 num_color_targets;                                        /**< The number of color targets in the color_target_infos array. */
     const SDL_GPUDepthStencilTargetInfo *depth_stencil_target_info;  /**< A texture subresource with corresponding clear value and load/store ops, may be NULL. */
     Uint32 view_mask;                                                /**< Bitmask of views to render in a single-pass multiview render pass, or 0 for standard single-view rendering. */
+    SDL_GPUTexture *foveation_map;                                   /**< Optional foveation map texture (created with SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) for foveated rendering, or NULL. */
+    const SDL_GPUFoveationOffset *foveation_offsets;                 /**< Optional array of per-view pixel offsets shifting foveation_map for eye-tracked foveated rendering, or NULL. */
+    Uint32 num_foveation_offsets;                                    /**< Number of elements in foveation_offsets (0, 1, or matching the view count of the render pass). */
     SDL_PropertiesID props;                                          /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
 } SDL_GPURenderPassCreateInfo;
 
@@ -2422,6 +2536,10 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDevice(
  *   SDL_GPUSamplerCreateInfo must be set to false. Disabling optional
  *   features allows the application to run on some older Android devices.
  *   Defaults to true.
+ * - `SDL_PROP_GPU_DEVICE_CREATE_FEATURE_FOVEATION_BOOLEAN`: Enable hardware
+ *   foveated rendering extensions when supported by the GPU driver (such as
+ *   Vulkan fragment density maps or fragment shading rate attachments).
+ *   Defaults to true; set to false to opt out of foveation extensions.
  *
  * These are the current shader format properties:
  *
@@ -2520,6 +2638,7 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDeviceWithProperties(
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN               "SDL.gpu.device.create.feature.depth_clamping"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN "SDL.gpu.device.create.feature.indirect_draw_first_instance"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN                   "SDL.gpu.device.create.feature.anisotropy"
+#define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_FOVEATION_BOOLEAN                    "SDL.gpu.device.create.feature.foveation"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_PRIVATE_BOOLEAN                      "SDL.gpu.device.create.shaders.private"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN                        "SDL.gpu.device.create.shaders.spirv"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN                         "SDL.gpu.device.create.shaders.dxbc"
@@ -2782,6 +2901,24 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * and scissor rectangles that can be bound simultaneously via
  * SDL_SetGPUViewports() and SDL_SetGPUScissors() (at least 1).
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_METHOD_NUMBER`: Active
+ * SDL_GPUFoveationMethod on this device (0 when unavailable).
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_WIDTH_NUMBER` and
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_HEIGHT_NUMBER`: Pixel dimensions of
+ * one foveation map texel (0 when unavailable).
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN`: True if foveation map
+ * contents can be updated per frame for eye-tracked foveated rendering.
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_OFFSET_BOOLEAN`: True if per-view pixel
+ * offsets (`foveation_offsets`) can shift a static foveation map without
+ * re-uploading its contents.
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN`: True if
+ * `SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP` can be combined with
+ * `SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE`.
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -2792,20 +2929,50 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  */
 extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUDevice *device);
 
-#define SDL_PROP_GPU_DEVICE_NAME_STRING                       "SDL.gpu.device.name"
-#define SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING                "SDL.gpu.device.driver_name"
-#define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING             "SDL.gpu.device.driver_version"
-#define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING                "SDL.gpu.device.driver_info"
-#define SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN    "SDL.gpu.device.cap.transient_textures"
-#define SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN        "SDL.gpu.device.cap.pipeline_cache"
-#define SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN   "SDL.gpu.device.cap.multi_draw_indirect"
-#define SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN   "SDL.gpu.device.cap.draw_indirect_count"
-#define SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN "SDL.gpu.device.cap.command_buffer_timing"
-#define SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN     "SDL.gpu.device.cap.timestamp_queries"
-#define SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN "SDL.gpu.device.cap.standalone_timestamps"
-#define SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER    "SDL.gpu.device.cap.multiview_max_views"
-#define SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN        "SDL.gpu.device.cap.multiview_msaa"
-#define SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER          "SDL.gpu.device.cap.max_viewports"
+#define SDL_PROP_GPU_DEVICE_NAME_STRING                          "SDL.gpu.device.name"
+#define SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING                   "SDL.gpu.device.driver_name"
+#define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING                "SDL.gpu.device.driver_version"
+#define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING                   "SDL.gpu.device.driver_info"
+#define SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN       "SDL.gpu.device.cap.transient_textures"
+#define SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN           "SDL.gpu.device.cap.pipeline_cache"
+#define SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN      "SDL.gpu.device.cap.multi_draw_indirect"
+#define SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN      "SDL.gpu.device.cap.draw_indirect_count"
+#define SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN    "SDL.gpu.device.cap.command_buffer_timing"
+#define SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN        "SDL.gpu.device.cap.timestamp_queries"
+#define SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN    "SDL.gpu.device.cap.standalone_timestamps"
+#define SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER       "SDL.gpu.device.cap.multiview_max_views"
+#define SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN           "SDL.gpu.device.cap.multiview_msaa"
+#define SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER             "SDL.gpu.device.cap.max_viewports"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_METHOD_NUMBER          "SDL.gpu.device.cap.foveation_method"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_WIDTH_NUMBER      "SDL.gpu.device.cap.foveation_tile_width"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_HEIGHT_NUMBER     "SDL.gpu.device.cap.foveation_tile_height"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN        "SDL.gpu.device.cap.foveation_dynamic"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_OFFSET_BOOLEAN         "SDL.gpu.device.cap.foveation_offset"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN  "SDL.gpu.device.cap.foveation_compute_write"
+
+/**
+ * Queries the foveated rendering capabilities of a GPU device.
+ *
+ * When foveated rendering is unavailable or disabled on the device, this
+ * function still returns true and fills `capabilities` with zeroes
+ * (`method == SDL_GPU_FOVEATIONMETHOD_NONE`).
+ *
+ * \param device a GPU context to query.
+ * \param capabilities filled in with the device's foveated rendering
+ *                     capabilities. Must not be NULL.
+ * \returns true on success or false on invalid parameters; call
+ *          SDL_GetError() for more information.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_GPUFoveationCapabilities
+ * \sa SDL_BeginGPURenderPassEx
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUFoveationCapabilities(
+    SDL_GPUDevice *device,
+    SDL_GPUFoveationCapabilities *capabilities);
 
 /**
  * Retrieves serialized binary pipeline cache data from a GPU device.

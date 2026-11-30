@@ -1378,3 +1378,4 @@ SDL_DYNAPI_PROC(bool,SDL_GetGPUTimestampQueryResultsNS,(SDL_GPUDevice *a,SDL_GPU
 SDL_DYNAPI_PROC(SDL_GPURenderPass*,SDL_BeginGPURenderPassEx,(SDL_GPUCommandBuffer *a,const SDL_GPURenderPassCreateInfo *b),(a,b),return)
 SDL_DYNAPI_PROC(void,SDL_SetGPUViewports,(SDL_GPURenderPass *a,const SDL_GPUViewport *b,Uint32 c),(a,b,c),)
 SDL_DYNAPI_PROC(void,SDL_SetGPUScissors,(SDL_GPURenderPass *a,const SDL_Rect *b,Uint32 c),(a,b,c),)
+SDL_DYNAPI_PROC(bool,SDL_GetGPUFoveationCapabilities,(SDL_GPUDevice *a,SDL_GPUFoveationCapabilities *b),(a,b),return)

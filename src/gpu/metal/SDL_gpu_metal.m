@@ -1624,6 +1624,15 @@ static bool METAL_SupportsSampleCount(
     }
 }
 
+static bool METAL_GetFoveationCapabilities(
+    SDL_GPURenderer *driverData,
+    SDL_GPUFoveationCapabilities *capabilities)
+{
+    (void)driverData;
+    SDL_zerop(capabilities);
+    return true;
+}
+
 static SDL_GPUTexture *METAL_CreateTexture(
     SDL_GPURenderer *driverData,
     const SDL_GPUTextureCreateInfo *createinfo)

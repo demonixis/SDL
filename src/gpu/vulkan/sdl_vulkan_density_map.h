@@ -1,21 +1,61 @@
 // Included by SDL's Vulkan backend and its headless device-query tests.
-static bool AF_QueryDensityMap(VkPhysicalDevice device, PFN_vkGetPhysicalDeviceFeatures2 getFeatures,
-                               PFN_vkGetPhysicalDeviceProperties2 getProperties,
-                               PFN_vkGetPhysicalDeviceImageFormatProperties getImageProperties, AF_GpuFoveation *caps)
+#ifndef SDL_VULKAN_FOVEATION_STATE_DEFINED
+#define SDL_VULKAN_FOVEATION_STATE_DEFINED
+typedef struct VulkanFoveationState
 {
-    if (!getFeatures || !getProperties || !getImageProperties) {
+    SDL_GPUFoveationCapabilities caps;
+    bool supportsDynamic;
+    bool supportsDeferred;
+    bool usesExtOffsetExtension;
+} VulkanFoveationState;
+#endif
+
+static bool VULKAN_INTERNAL_QueryDensityMap(
+    VkPhysicalDevice device,
+    PFN_vkGetPhysicalDeviceFeatures2 getFeatures,
+    PFN_vkGetPhysicalDeviceProperties2 getProperties,
+    PFN_vkGetPhysicalDeviceFormatProperties getFormat,
+    PFN_vkGetPhysicalDeviceImageFormatProperties getImageProperties,
+    bool hasDensityMap2,
+    bool hasExtOffset,
+    bool hasQcomOffset,
+    bool hasRenderPass2,
+    VulkanFoveationState *out)
+{
+    if (!getFeatures || !getProperties || !getFormat || !getImageProperties || !out) {
         return false;
     }
+
+    const bool canQueryOffset = hasRenderPass2 && (hasExtOffset || hasQcomOffset);
 
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT density;
     SDL_zero(density);
     density.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT;
+
+    VkPhysicalDeviceFragmentDensityMap2FeaturesEXT density2;
+    SDL_zero(density2);
+    density2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT;
+
+    VkPhysicalDeviceFragmentDensityMapOffsetFeaturesEXT offsetFeatures;
+    SDL_zero(offsetFeatures);
+    offsetFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_OFFSET_FEATURES_EXT;
+
     VkPhysicalDeviceFeatures2 features;
     SDL_zero(features);
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    features.pNext = &density;
+    void **featureNext = &features.pNext;
+    *featureNext = &density;
+    featureNext = &density.pNext;
+    if (hasDensityMap2) {
+        *featureNext = &density2;
+        featureNext = &density2.pNext;
+    }
+    if (canQueryOffset) {
+        *featureNext = &offsetFeatures;
+        featureNext = &offsetFeatures.pNext;
+    }
     getFeatures(device, &features);
-    // The HDR scene and depth are regular attachments, sampled by independent post and UI passes.
+
     if (!density.fragmentDensityMap || !density.fragmentDensityMapNonSubsampledImages) {
         return false;
     }
@@ -23,33 +63,102 @@ static bool AF_QueryDensityMap(VkPhysicalDevice device, PFN_vkGetPhysicalDeviceF
     VkPhysicalDeviceFragmentDensityMapPropertiesEXT limits;
     SDL_zero(limits);
     limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT;
+
+    VkPhysicalDeviceFragmentDensityMapOffsetPropertiesEXT offsetProps;
+    SDL_zero(offsetProps);
+    offsetProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_OFFSET_PROPERTIES_EXT;
+
     VkPhysicalDeviceProperties2 properties;
     SDL_zero(properties);
     properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    properties.pNext = &limits;
+    void **propNext = &properties.pNext;
+    *propNext = &limits;
+    propNext = &limits.pNext;
+    if (canQueryOffset && offsetFeatures.fragmentDensityMapOffset) {
+        *propNext = &offsetProps;
+        propNext = &offsetProps.pNext;
+    }
     getProperties(device, &properties);
+
     const VkExtent2D tile = limits.minFragmentDensityTexelSize;
-    if (!tile.width || !tile.height || limits.maxFragmentDensityTexelSize.width < tile.width ||
+    if (!tile.width || !tile.height ||
+        limits.maxFragmentDensityTexelSize.width < tile.width ||
         limits.maxFragmentDensityTexelSize.height < tile.height) {
         return false;
     }
 
     VkImageFormatProperties map;
-    if (getImageProperties(device, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                           VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                           0, &map) != VK_SUCCESS || !(map.sampleCounts & VK_SAMPLE_COUNT_1_BIT) || !map.maxArrayLayers) {
+    if (getImageProperties(
+            device,
+            VK_FORMAT_R8G8_UNORM,
+            VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            0,
+            &map) != VK_SUCCESS ||
+        !(map.sampleCounts & VK_SAMPLE_COUNT_1_BIT) ||
+        !map.maxArrayLayers) {
         return false;
     }
-    caps->method = AF_FOVEATION_DENSITY;
-    caps->texelWidth = tile.width;
-    caps->texelHeight = tile.height;
-    caps->layered = map.maxArrayLayers >= 2;
+
+    // Compute writes to a fragment density map require both storage image support and GPU-side dynamic reads.
+    bool computeWritable = false;
+    if (density.fragmentDensityMapDynamic) {
+        VkFormatProperties fmtProps;
+        SDL_zero(fmtProps);
+        getFormat(device, VK_FORMAT_R8G8_UNORM, &fmtProps);
+        VkImageFormatProperties storageMap;
+        if ((fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+            getImageProperties(
+                device,
+                VK_FORMAT_R8G8_UNORM,
+                VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_STORAGE_BIT,
+                0,
+                &storageMap) == VK_SUCCESS &&
+            (storageMap.sampleCounts & VK_SAMPLE_COUNT_1_BIT)) {
+            computeWritable = true;
+        }
+    }
+
+    const bool offsetSupported =
+        canQueryOffset &&
+        offsetFeatures.fragmentDensityMapOffset != VK_FALSE &&
+        offsetProps.fragmentDensityOffsetGranularity.width > 0 &&
+        offsetProps.fragmentDensityOffsetGranularity.height > 0;
+
+    SDL_zerop(out);
+    out->caps.method = SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP;
+    out->caps.map_format = SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
+    out->caps.tile_width = tile.width;
+    out->caps.tile_height = tile.height;
+    out->caps.supports_layered_map = map.maxArrayLayers >= 2;
+    out->supportsDynamic = density.fragmentDensityMapDynamic != VK_FALSE;
+    out->supportsDeferred = hasDensityMap2 && density2.fragmentDensityMapDeferred != VK_FALSE;
+    out->caps.supports_dynamic_update = out->supportsDynamic || out->supportsDeferred;
+    out->caps.supports_compute_write = computeWritable;
+    out->caps.supports_offset = offsetSupported;
+    if (offsetSupported) {
+        out->caps.offset_granularity_x = offsetProps.fragmentDensityOffsetGranularity.width;
+        out->caps.offset_granularity_y = offsetProps.fragmentDensityOffsetGranularity.height;
+        out->usesExtOffsetExtension = hasExtOffset;
+    }
+    out->caps.supports_subsampled_attachments = true;
+
     // Density maps express a requested area. Vulkan permits implementations to choose a finer
     // supported area. The map itself is always single-sample, independently of the scene MSAA.
-    const Uint16 areas = (1u << 0) | (1u << 1) | (1u << 4) | (1u << 5) |
-                         (1u << 6) | (1u << 9) | (1u << 10);
-    for (size_t i = 0; i < SDL_arraysize(caps->rateMask); ++i) {
-        caps->rateMask[i] = areas;
+    const Uint16 areas = (1u << SDL_GPU_SHADINGRATE_1X1) |
+                         (1u << SDL_GPU_SHADINGRATE_1X2) |
+                         (1u << SDL_GPU_SHADINGRATE_2X1) |
+                         (1u << SDL_GPU_SHADINGRATE_2X2) |
+                         (1u << SDL_GPU_SHADINGRATE_2X4) |
+                         (1u << SDL_GPU_SHADINGRATE_4X2) |
+                         (1u << SDL_GPU_SHADINGRATE_4X4);
+    for (size_t i = 0; i < SDL_arraysize(out->caps.rate_mask); ++i) {
+        out->caps.rate_mask[i] = areas;
     }
     return true;
 }

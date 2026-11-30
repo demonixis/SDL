@@ -86,6 +86,7 @@ typedef struct RenderPass
     Uint32 max_viewport_width;
     Uint32 max_viewport_height;
     Uint32 view_mask;
+    bool foveated;
 } RenderPass;
 
 typedef struct CommandBufferCommonHeader
@@ -125,6 +126,7 @@ typedef struct GraphicsPipelineCommonHeader
     Uint32 num_fragment_uniform_buffers;
 
     Uint32 view_mask;
+    bool enable_foveation;
 } GraphicsPipelineCommonHeader;
 
 typedef struct ComputePipelineCommonHeader
@@ -644,6 +646,22 @@ static inline Uint32 SDL_GPU_ViewMaskViewCount(Uint32 view_mask)
         view_mask >>= 1;
     }
     return count;
+}
+
+static inline bool SDL_GPU_FoveationSupportsSamples(
+    const SDL_GPUFoveationCapabilities *caps,
+    SDL_GPUSampleCount sample_count)
+{
+    if (!caps ||
+        (caps->method != SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP &&
+         caps->method != SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE) ||
+        caps->tile_width == 0 ||
+        caps->tile_height == 0 ||
+        (Uint32)sample_count >= SDL_arraysize(caps->rate_mask)) {
+        return false;
+    }
+    const Uint16 supported = caps->rate_mask[sample_count];
+    return (supported & 1u) != 0 && (supported & ~1u) != 0;
 }
 
 // Internal Macros
@@ -1224,6 +1242,10 @@ struct SDL_GPUDevice
         SDL_GPUTextureFormat format,
         SDL_GPUSampleCount desiredSampleCount);
 
+    bool (*GetFoveationCapabilities)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUFoveationCapabilities *capabilities);
+
     // Opaque pointer for the Driver
     SDL_GPURenderer *driverData;
 
@@ -1244,6 +1266,7 @@ struct SDL_GPUDevice
     Uint32 max_multiview_views;
     bool supports_multiview_msaa;
     Uint32 max_viewports;
+    SDL_GPUFoveationCapabilities foveation_caps;
 };
 
 #define ASSIGN_DRIVER_FUNC(func, name) \
@@ -1349,7 +1372,8 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(WriteTimestamp, name)                      \
     ASSIGN_DRIVER_FUNC(GetTimestampQueryResultsNS, name)          \
     ASSIGN_DRIVER_FUNC(SupportsTextureFormat, name)         \
-    ASSIGN_DRIVER_FUNC(SupportsSampleCount, name)
+    ASSIGN_DRIVER_FUNC(SupportsSampleCount, name)           \
+    ASSIGN_DRIVER_FUNC(GetFoveationCapabilities, name)
 
 typedef struct SDL_GPUBootstrap
 {

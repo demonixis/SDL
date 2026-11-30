@@ -785,6 +785,36 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
                     1);
                 result->max_viewports = (maxViewports > 0) ? (Uint32)SDL_min(maxViewports, (Sint64)MAX_VIEWPORT_COUNT) : 1;
             }
+            SDL_zero(result->foveation_caps);
+            if (result->GetFoveationCapabilities) {
+                result->GetFoveationCapabilities(result->driverData, &result->foveation_caps);
+            }
+            if (deviceProps != 0) {
+                SDL_SetNumberProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_METHOD_NUMBER,
+                    (Sint64)result->foveation_caps.method);
+                SDL_SetNumberProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_WIDTH_NUMBER,
+                    (Sint64)result->foveation_caps.tile_width);
+                SDL_SetNumberProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_TILE_HEIGHT_NUMBER,
+                    (Sint64)result->foveation_caps.tile_height);
+                SDL_SetBooleanProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN,
+                    result->foveation_caps.supports_dynamic_update);
+                SDL_SetBooleanProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_OFFSET_BOOLEAN,
+                    result->foveation_caps.supports_offset);
+                SDL_SetBooleanProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN,
+                    result->foveation_caps.supports_compute_write);
+            }
         }
     }
     return result;
@@ -845,6 +875,21 @@ SDL_PropertiesID SDL_GetGPUDeviceProperties(SDL_GPUDevice *device)
 {
     CHECK_DEVICE_MAGIC(device, 0);
     return device->GetDeviceProperties(device);
+}
+
+bool SDL_GetGPUFoveationCapabilities(
+    SDL_GPUDevice *device,
+    SDL_GPUFoveationCapabilities *capabilities)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(capabilities == NULL) {
+        SDL_InvalidParamError("capabilities");
+        return false;
+    }
+
+    *capabilities = device->foveation_caps;
+    return true;
 }
 
 void *SDL_GetGPUPipelineCacheData(SDL_GPUDevice *device, size_t *size)
@@ -1012,6 +1057,23 @@ bool SDL_GPUTextureSupportsFormat(
             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
         if ((usage & allowedAttachmentUsage) == 0 ||
             (usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0) {
+            return false;
+        }
+    }
+
+    if (usage & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) {
+        const SDL_GPUFoveationCapabilities *caps = &device->foveation_caps;
+        const SDL_GPUTextureUsageFlags allowedUsage =
+            SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP |
+            (caps->supports_compute_write ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE : 0);
+        if ((caps->method != SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP &&
+             caps->method != SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE) ||
+            format != caps->map_format ||
+            (usage & ~allowedUsage) != 0) {
+            return false;
+        }
+        if (type != SDL_GPU_TEXTURETYPE_2D &&
+            !(type == SDL_GPU_TEXTURETYPE_2D_ARRAY && caps->supports_layered_map)) {
             return false;
         }
     }
@@ -1254,6 +1316,20 @@ SDL_GPUGraphicsPipeline *SDL_CreateGPUGraphicsPipeline(
         }
     }
 
+    if (graphicsPipelineCreateInfo->target_info.enable_foveation) {
+        const SDL_GPUFoveationCapabilities *caps = &device->foveation_caps;
+        if (caps->method == SDL_GPU_FOVEATIONMETHOD_NONE) {
+            SDL_SetError("Foveated rendering is not supported or not enabled on this GPU device");
+            return NULL;
+        }
+        if ((caps->method == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP ||
+             caps->method == SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE) &&
+            !SDL_GPU_FoveationSupportsSamples(caps, graphicsPipelineCreateInfo->multisample_state.sample_count)) {
+            SDL_SetError("Foveated rendering does not support the requested sample count on this GPU device");
+            return NULL;
+        }
+    }
+
     return device->CreateGraphicsPipeline(
         device->driverData,
         graphicsPipelineCreateInfo);
@@ -1339,6 +1415,39 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
     CHECK_PARAM(createinfo == NULL) {
         SDL_InvalidParamError("createinfo");
         return NULL;
+    }
+
+    if (createinfo->usage & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) {
+        const SDL_GPUFoveationCapabilities *caps = &device->foveation_caps;
+        const SDL_GPUTextureUsageFlags allowedUsage =
+            SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP |
+            (caps->supports_compute_write ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE : 0);
+        if (caps->method != SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP &&
+            caps->method != SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE) {
+            SDL_SetError("Texture-backed foveation maps are not supported on this GPU device");
+            return NULL;
+        }
+        if (createinfo->width == 0 || createinfo->height == 0 || createinfo->layer_count_or_depth == 0) {
+            SDL_SetError("Foveation map texture dimensions and layer count must be >= 1");
+            return NULL;
+        }
+        if (createinfo->num_levels != 1 || createinfo->sample_count != SDL_GPU_SAMPLECOUNT_1) {
+            SDL_SetError("Foveation map textures must have num_levels == 1 and sample_count == SDL_GPU_SAMPLECOUNT_1");
+            return NULL;
+        }
+        if (createinfo->format != caps->map_format) {
+            SDL_SetError("Foveation map texture format does not match device foveation map_format");
+            return NULL;
+        }
+        if ((createinfo->usage & ~allowedUsage) != 0) {
+            SDL_SetError("Invalid texture usage flags combined with SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP");
+            return NULL;
+        }
+        if (!((createinfo->type == SDL_GPU_TEXTURETYPE_2D && createinfo->layer_count_or_depth == 1) ||
+              (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY && caps->supports_layered_map))) {
+            SDL_SetError("Invalid texture type or layer count for SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP");
+            return NULL;
+        }
     }
 
     if (device->debug_mode) {
@@ -1472,7 +1581,11 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
                 SDL_assert_release(!"For 2D multisample textures: num_levels must be 1");
                 failed = true;
             }
-            if (!SDL_GPUTextureSupportsFormat(device, createinfo->format, SDL_GPU_TEXTURETYPE_2D, createinfo->usage)) {
+            if (!SDL_GPUTextureSupportsFormat(
+                    device,
+                    createinfo->format,
+                    (createinfo->usage & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) ? createinfo->type : SDL_GPU_TEXTURETYPE_2D,
+                    createinfo->usage)) {
                 SDL_assert_release(!"For 2D textures: the format is unsupported for the given usage");
                 failed = true;
             }
@@ -1490,6 +1603,26 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
             (createinfo->usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0 ||
             createinfo->num_levels != 1) {
             SDL_SetError("Invalid usage or mip level count for transient texture");
+            return NULL;
+        }
+    }
+
+    if (createinfo->usage & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) {
+        const SDL_GPUFoveationCapabilities *caps = &device->foveation_caps;
+        const SDL_GPUTextureUsageFlags allowedUsage =
+            SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP |
+            (caps->supports_compute_write ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE : 0);
+        if ((caps->method != SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP &&
+             caps->method != SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE) ||
+            createinfo->num_levels != 1 ||
+            createinfo->sample_count != SDL_GPU_SAMPLECOUNT_1 ||
+            createinfo->format != caps->map_format ||
+            (createinfo->usage & ~allowedUsage) != 0 ||
+            !((createinfo->type == SDL_GPU_TEXTURETYPE_2D && createinfo->layer_count_or_depth == 1) ||
+              (caps->supports_layered_map &&
+               createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
+               createinfo->layer_count_or_depth >= 1))) {
+            SDL_SetError("Invalid format, type, usage, mip count, sample count, or layers for foveation map texture");
             return NULL;
         }
     }
@@ -1956,6 +2089,9 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
     CommandBufferCommonHeader *commandBufferHeader;
     const Uint32 view_mask = createinfo ? createinfo->view_mask : 0;
     const Uint32 required_layers = SDL_GPU_ViewMaskRequiredLayers(view_mask);
+    SDL_GPUTexture *foveation_map = createinfo ? createinfo->foveation_map : NULL;
+    const SDL_GPUFoveationOffset *foveation_offsets = createinfo ? createinfo->foveation_offsets : NULL;
+    const Uint32 num_foveation_offsets = createinfo ? createinfo->num_foveation_offsets : 0;
 
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
@@ -2057,6 +2193,112 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
                 required_layers > depthHeader->info.layer_count_or_depth - depth_stencil_target_info->layer) {
                 SDL_SetError("Multiview depth-stencil target does not have enough array layers for view_mask");
                 return NULL;
+            }
+        }
+    }
+
+    if (foveation_map == NULL && (foveation_offsets != NULL || num_foveation_offsets > 0)) {
+        SDL_SetError("foveation_offsets requires a non-NULL foveation_map");
+        return NULL;
+    }
+
+    if (foveation_map != NULL) {
+        const SDL_GPUFoveationCapabilities *caps = &COMMAND_BUFFER_DEVICE->foveation_caps;
+        const TextureCommonHeader *mapHeader = (const TextureCommonHeader *)foveation_map;
+        Uint32 targetWidth = SDL_MAX_UINT32;
+        Uint32 targetHeight = SDL_MAX_UINT32;
+        SDL_GPUSampleCount passSampleCount = SDL_GPU_SAMPLECOUNT_1;
+        bool hasTarget = false;
+
+        if (caps->method != SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP &&
+            caps->method != SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE) {
+            SDL_SetError("Foveated render passes with a foveation map are not supported on this GPU device");
+            return NULL;
+        }
+        if ((mapHeader->info.usage & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) == 0) {
+            SDL_SetError("foveation_map must be created with SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP");
+            return NULL;
+        }
+        if (num_color_targets == 0 && depth_stencil_target_info == NULL) {
+            SDL_SetError("Foveated render pass requires at least one color or depth-stencil target");
+            return NULL;
+        }
+
+        for (Uint32 i = 0; i < num_color_targets; i += 1) {
+            if (color_target_infos[i].texture == NULL) {
+                SDL_InvalidParamError("color_target_infos[i].texture");
+                return NULL;
+            }
+            const TextureCommonHeader *texHeader = (const TextureCommonHeader *)color_target_infos[i].texture;
+            const Uint32 w = SDL_max(1u, texHeader->info.width >> color_target_infos[i].mip_level);
+            const Uint32 h = SDL_max(1u, texHeader->info.height >> color_target_infos[i].mip_level);
+            targetWidth = SDL_min(targetWidth, w);
+            targetHeight = SDL_min(targetHeight, h);
+            passSampleCount = texHeader->info.sample_count;
+            hasTarget = true;
+        }
+        if (depth_stencil_target_info != NULL) {
+            if (depth_stencil_target_info->texture == NULL) {
+                SDL_InvalidParamError("depth_stencil_target_info->texture");
+                return NULL;
+            }
+            const TextureCommonHeader *depthHeader = (const TextureCommonHeader *)depth_stencil_target_info->texture;
+            const Uint32 w = SDL_max(1u, depthHeader->info.width >> depth_stencil_target_info->mip_level);
+            const Uint32 h = SDL_max(1u, depthHeader->info.height >> depth_stencil_target_info->mip_level);
+            targetWidth = SDL_min(targetWidth, w);
+            targetHeight = SDL_min(targetHeight, h);
+            if (!hasTarget) {
+                passSampleCount = depthHeader->info.sample_count;
+            }
+            hasTarget = true;
+        }
+
+        if (!hasTarget || !SDL_GPU_FoveationSupportsSamples(caps, passSampleCount)) {
+            SDL_SetError("Foveated rendering does not support the render target sample count on this GPU device");
+            return NULL;
+        }
+
+        const Uint32 minMapWidth = (targetWidth + caps->tile_width - 1) / caps->tile_width;
+        const Uint32 minMapHeight = (targetHeight + caps->tile_height - 1) / caps->tile_height;
+        if (mapHeader->info.width < minMapWidth || mapHeader->info.height < minMapHeight) {
+            SDL_SetError("foveation_map dimensions (%ux%u) are smaller than required (%ux%u) for target %ux%u",
+                         mapHeader->info.width, mapHeader->info.height, minMapWidth, minMapHeight, targetWidth, targetHeight);
+            return NULL;
+        }
+
+        if (mapHeader->info.layer_count_or_depth != 1 &&
+            !(view_mask != 0 && caps->supports_layered_map && mapHeader->info.layer_count_or_depth >= required_layers)) {
+            SDL_SetError("Incompatible foveation_map layer count (%u) for render pass",
+                         mapHeader->info.layer_count_or_depth);
+            return NULL;
+        }
+
+        if (num_foveation_offsets > 0) {
+            if (foveation_offsets == NULL) {
+                SDL_InvalidParamError("foveation_offsets");
+                return NULL;
+            }
+            if (!caps->supports_offset || caps->offset_granularity_x == 0 || caps->offset_granularity_y == 0) {
+                SDL_SetError("Per-view foveation offsets are not supported on this GPU device");
+                return NULL;
+            }
+            if (num_foveation_offsets != 1 && num_foveation_offsets != required_layers) {
+                SDL_SetError("num_foveation_offsets (%u) must be 1 or match the render pass layer count (%u)",
+                             num_foveation_offsets, required_layers);
+                return NULL;
+            }
+            if (num_foveation_offsets > 1 && mapHeader->info.layer_count_or_depth == 1) {
+                SDL_SetError("Per-view foveation_offsets require a layered foveation_map");
+                return NULL;
+            }
+            for (Uint32 i = 0; i < num_foveation_offsets; i += 1) {
+                if ((foveation_offsets[i].x % (Sint32)caps->offset_granularity_x) != 0 ||
+                    (foveation_offsets[i].y % (Sint32)caps->offset_granularity_y) != 0) {
+                    SDL_SetError("foveation_offsets[%u] (%d,%d) is not aligned to offset granularity (%u,%u)",
+                                 i, foveation_offsets[i].x, foveation_offsets[i].y,
+                                 caps->offset_granularity_x, caps->offset_granularity_y);
+                    return NULL;
+                }
             }
         }
     }
@@ -2195,6 +2437,7 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
     if (COMMAND_BUFFER_DEVICE->debug_mode) {
         commandBufferHeader->render_pass.in_progress = true;
         commandBufferHeader->render_pass.view_mask = view_mask;
+        commandBufferHeader->render_pass.foveated = (foveation_map != NULL);
         commandBufferHeader->render_pass.max_viewport_width = SDL_MAX_UINT32;
         commandBufferHeader->render_pass.max_viewport_height = SDL_MAX_UINT32;
 
@@ -2271,6 +2514,10 @@ void SDL_BindGPUGraphicsPipeline(
         GraphicsPipelineCommonHeader *pipelineHeader = (GraphicsPipelineCommonHeader *)graphics_pipeline;
         if (pipelineHeader->view_mask != pass->view_mask) {
             SDL_assert_release(!"Graphics pipeline view_mask does not match the active render pass view_mask!");
+            return;
+        }
+        if (pipelineHeader->enable_foveation != pass->foveated) {
+            SDL_assert_release(!"Graphics pipeline enable_foveation does not match the active render pass foveation state!");
             return;
         }
     }

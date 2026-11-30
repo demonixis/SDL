@@ -1370,3 +1370,4 @@
 #define SDL_BeginGPURenderPassEx SDL_BeginGPURenderPassEx_REAL
 #define SDL_SetGPUViewports SDL_SetGPUViewports_REAL
 #define SDL_SetGPUScissors SDL_SetGPUScissors_REAL
+#define SDL_GetGPUFoveationCapabilities SDL_GetGPUFoveationCapabilities_REAL

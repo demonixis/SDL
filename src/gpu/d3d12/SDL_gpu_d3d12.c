@@ -9628,6 +9628,15 @@ static bool D3D12_SupportsSampleCount(
     return SUCCEEDED(res) && featureData.NumQualityLevels > 0;
 }
 
+static bool D3D12_GetFoveationCapabilities(
+    SDL_GPURenderer *driverData,
+    SDL_GPUFoveationCapabilities *capabilities)
+{
+    (void)driverData;
+    SDL_zerop(capabilities);
+    return true;
+}
+
 static void D3D12_INTERNAL_InitBlitResources(
     D3D12Renderer *renderer)
 {

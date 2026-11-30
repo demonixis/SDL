@@ -1343,3 +1343,4 @@ _SDL_GetGPUTimestampQueryResultsNS
 _SDL_BeginGPURenderPassEx
 _SDL_SetGPUViewports
 _SDL_SetGPUScissors
+_SDL_GetGPUFoveationCapabilities

@@ -5784,6 +5784,15 @@ static bool WEBGPU_SupportsSampleCount(SDL_GPURenderer *driverData, SDL_GPUTextu
     return true;
 }
 
+static bool WEBGPU_GetFoveationCapabilities(
+    SDL_GPURenderer *driverData,
+    SDL_GPUFoveationCapabilities *capabilities)
+{
+    (void)driverData;
+    SDL_zerop(capabilities);
+    return true;
+}
+
 static void WEBGPU_DownloadFromBuffer(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUBufferRegion *source, const SDL_GPUTransferBufferLocation *destination)
 {
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;

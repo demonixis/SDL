@@ -1,6 +1,6 @@
-// SDL builds one graphics subpass with colour, resolve and depth attachments. Keep its ordinary
-// render pass unchanged and append the read-only map to the foveated scene and pipeline passes.
-static VkAttachmentReference2 AF_Reference2(const VkAttachmentReference *ref)
+// SDL builds one graphics subpass with color, resolve and depth attachments. Keep its ordinary
+// render pass unchanged and append the read-only map to foveated scene and pipeline passes.
+static VkAttachmentReference2 VULKAN_INTERNAL_Reference2(const VkAttachmentReference *ref)
 {
     VkAttachmentReference2 out;
     SDL_zero(out);
@@ -10,15 +10,20 @@ static VkAttachmentReference2 AF_Reference2(const VkAttachmentReference *ref)
     return out;
 }
 
-static VkResult AF_CreateScenePass(VulkanRenderer *renderer, const VkRenderPassCreateInfo *source,
-                                   bool foveated, Uint32 viewMask, VkRenderPass *out)
+static VkResult VULKAN_INTERNAL_CreateFoveatedScenePass(
+    VulkanRenderer *renderer,
+    const VkRenderPassCreateInfo *source,
+    bool foveated,
+    Uint32 viewMask,
+    VkRenderPass *out)
 {
     if (!foveated) {
         return renderer->vkCreateRenderPass(renderer->logicalDevice, source, NULL, out);
     }
-    const bool density = renderer->foveation.method == AF_FOVEATION_DENSITY;
-    const VkImageLayout layout = density ? VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT :
-                                          VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
+    const bool density = (renderer->foveationState.caps.method == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP);
+    const VkImageLayout layout = density
+        ? VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT
+        : VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
     VkAttachmentDescription attachments[2 * MAX_COLOR_TARGET_BINDINGS + 2];
     SDL_zero(attachments);
     const Uint32 mapIndex = source->attachmentCount;
@@ -62,25 +67,27 @@ static VkResult AF_CreateScenePass(VulkanRenderer *renderer, const VkRenderPassC
         dst->initialLayout = src->initialLayout;
         dst->finalLayout = src->finalLayout;
     }
-    VkAttachmentReference2 colors[MAX_COLOR_TARGET_BINDINGS], resolves[MAX_COLOR_TARGET_BINDINGS], depth;
+    VkAttachmentReference2 colors[MAX_COLOR_TARGET_BINDINGS];
+    VkAttachmentReference2 resolves[MAX_COLOR_TARGET_BINDINGS];
+    VkAttachmentReference2 depth;
     const VkSubpassDescription *original = source->pSubpasses;
     for (Uint32 i = 0; i < original->colorAttachmentCount; ++i) {
-        colors[i] = AF_Reference2(&original->pColorAttachments[i]);
+        colors[i] = VULKAN_INTERNAL_Reference2(&original->pColorAttachments[i]);
         if (original->pResolveAttachments) {
-            resolves[i] = AF_Reference2(&original->pResolveAttachments[i]);
+            resolves[i] = VULKAN_INTERNAL_Reference2(&original->pResolveAttachments[i]);
         }
     }
     if (original->pDepthStencilAttachment) {
-        depth = AF_Reference2(original->pDepthStencilAttachment);
+        depth = VULKAN_INTERNAL_Reference2(original->pDepthStencilAttachment);
     }
     const VkAttachmentReference rateRef = { mapIndex, layout };
-    VkAttachmentReference2 rate = AF_Reference2(&rateRef);
+    VkAttachmentReference2 rate = VULKAN_INTERNAL_Reference2(&rateRef);
     VkFragmentShadingRateAttachmentInfoKHR vrs;
     SDL_zero(vrs);
     vrs.sType = VK_STRUCTURE_TYPE_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR;
     vrs.pFragmentShadingRateAttachment = &rate;
-    vrs.shadingRateAttachmentTexelSize.width = renderer->foveation.texelWidth;
-    vrs.shadingRateAttachmentTexelSize.height = renderer->foveation.texelHeight;
+    vrs.shadingRateAttachmentTexelSize.width = renderer->foveationState.caps.tile_width;
+    vrs.shadingRateAttachmentTexelSize.height = renderer->foveationState.caps.tile_height;
 
     VkSubpassDescription2 subpass;
     SDL_zero(subpass);
