@@ -1,6 +1,6 @@
 # SDL3 Enhancements (`enhanced` branch)
 
-This fork of [libsdl-org/SDL](https://github.com/libsdl-org/SDL) tracks upstream `main` on the `enhanced` branch and adds focused `SDL_GPU` and OpenXR improvements used by Airfield Simulator.
+This fork of [libsdl-org/SDL](https://github.com/libsdl-org/SDL) tracks upstream `main` on the `enhanced` branch and adds focused `SDL_GPU` and VR/XR improvements designed to be reusable by any SDL3 application.
 
 Only major additions and behavioral changes are listed here; minor fixes and maintenance commits are tracked in the git history.
 
