@@ -6202,6 +6202,15 @@ static XrResult WEBGPU_CreateXRSwapchain(
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
+static SDL_GPUTexture *WEBGPU_GetXRSwapchainFoveationTexture(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTexture *swapchainTexture)
+{
+    (void)driverData;
+    (void)swapchainTexture;
+    return NULL;
+}
+
 static XrResult WEBGPU_CreateXRSession(
     SDL_GPURenderer *driverData,
     const XrSessionCreateInfo *createinfo,

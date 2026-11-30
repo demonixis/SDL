@@ -818,6 +818,10 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
                     deviceProps,
                     SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN,
                     result->foveation_caps.supports_compute_write);
+                SDL_SetBooleanProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_FOVEATION_SUBSAMPLED_BOOLEAN,
+                    result->foveation_caps.supports_subsampled_attachments);
             }
         }
     }
@@ -1238,7 +1242,23 @@ bool SDL_GPUTextureSupportsFormat(
         const SDL_GPUTextureUsageFlags allowedAttachmentUsage =
             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
         if ((usage & allowedAttachmentUsage) == 0 ||
-            (usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0) {
+            (usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT | SDL_GPU_TEXTUREUSAGE_SUBSAMPLED)) != 0) {
+            return false;
+        }
+    }
+
+    if (usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) {
+        const SDL_GPUTextureUsageFlags allowedAttachmentUsage =
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        const SDL_GPUTextureUsageFlags allowedUsage =
+            allowedAttachmentUsage |
+            SDL_GPU_TEXTUREUSAGE_SUBSAMPLED |
+            SDL_GPU_TEXTUREUSAGE_TRANSIENT |
+            SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if (!device->foveation_caps.supports_subsampled_attachments ||
+            (type != SDL_GPU_TEXTURETYPE_2D && type != SDL_GPU_TEXTURETYPE_2D_ARRAY) ||
+            (usage & allowedAttachmentUsage) == 0 ||
+            (usage & ~allowedUsage) != 0) {
             return false;
         }
     }
@@ -1536,6 +1556,36 @@ SDL_GPUSampler *SDL_CreateGPUSampler(
         }
     }
 
+    const bool subsampled = SDL_GetBooleanProperty(
+        createinfo->props,
+        SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_BOOLEAN,
+        false);
+    const bool subsampledCoarse = SDL_GetBooleanProperty(
+        createinfo->props,
+        SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BOOLEAN,
+        false);
+    if (subsampledCoarse && !subsampled) {
+        SDL_SetError("SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BOOLEAN requires SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_BOOLEAN");
+        return NULL;
+    }
+    if (subsampled) {
+        if (!device->foveation_caps.supports_subsampled_attachments) {
+            SDL_SetError("Subsampled samplers are not supported on this GPU device");
+            return NULL;
+        }
+        if (createinfo->min_filter != createinfo->mag_filter ||
+            createinfo->mipmap_mode != SDL_GPU_SAMPLERMIPMAPMODE_NEAREST ||
+            createinfo->min_lod != 0.0f ||
+            createinfo->max_lod != 0.0f ||
+            createinfo->address_mode_u != SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE ||
+            createinfo->address_mode_v != SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE ||
+            createinfo->enable_anisotropy ||
+            createinfo->enable_compare) {
+            SDL_SetError("Subsampled samplers require matching min/mag filters, NEAREST mipmap mode, zero LOD range, CLAMP_TO_EDGE U/V, and no anisotropy or compare");
+            return NULL;
+        }
+    }
+
     return device->CreateSampler(
         device->driverData,
         createinfo);
@@ -1663,8 +1713,8 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
             SDL_assert_release(!"For multisample textures: usage cannot contain COMPUTE_STORAGE_WRITE flag");
             failed = true;
         }
-        if (IsDepthFormat(createinfo->format) && (createinfo->usage & ~(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_TRANSIENT))) {
-            SDL_assert_release(!"For depth textures: usage cannot contain any flags except for DEPTH_STENCIL_TARGET, SAMPLER, and TRANSIENT");
+        if (IsDepthFormat(createinfo->format) && (createinfo->usage & ~(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_TRANSIENT | SDL_GPU_TEXTUREUSAGE_SUBSAMPLED))) {
+            SDL_assert_release(!"For depth textures: usage cannot contain any flags except for DEPTH_STENCIL_TARGET, SAMPLER, TRANSIENT, and SUBSAMPLED");
             failed = true;
         }
         if (createinfo->usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
@@ -1674,12 +1724,22 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
                 SDL_assert_release(!"For transient textures: usage must include COLOR_TARGET or DEPTH_STENCIL_TARGET");
                 failed = true;
             }
-            if ((createinfo->usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0) {
+            if ((createinfo->usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT | SDL_GPU_TEXTUREUSAGE_SUBSAMPLED)) != 0) {
                 SDL_assert_release(!"For transient textures: usage cannot contain sampler or storage flags");
                 failed = true;
             }
             if (createinfo->num_levels != 1) {
                 SDL_assert_release(!"For transient textures: num_levels must be 1");
+                failed = true;
+            }
+        }
+        if (createinfo->usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) {
+            if (createinfo->num_levels != 1) {
+                SDL_assert_release(!"For subsampled textures: num_levels must be 1");
+                failed = true;
+            }
+            if (createinfo->type != SDL_GPU_TEXTURETYPE_2D && createinfo->type != SDL_GPU_TEXTURETYPE_2D_ARRAY) {
+                SDL_assert_release(!"For subsampled textures: type must be TEXTURETYPE_2D or TEXTURETYPE_2D_ARRAY");
                 failed = true;
             }
         }
@@ -1782,9 +1842,27 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
         const SDL_GPUTextureUsageFlags allowedAttachmentUsage =
             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
         if ((createinfo->usage & allowedAttachmentUsage) == 0 ||
-            (createinfo->usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0 ||
+            (createinfo->usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT | SDL_GPU_TEXTUREUSAGE_SUBSAMPLED)) != 0 ||
             createinfo->num_levels != 1) {
             SDL_SetError("Invalid usage or mip level count for transient texture");
+            return NULL;
+        }
+    }
+
+    if (createinfo->usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) {
+        const SDL_GPUTextureUsageFlags allowedAttachmentUsage =
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        const SDL_GPUTextureUsageFlags allowedUsage =
+            allowedAttachmentUsage |
+            SDL_GPU_TEXTUREUSAGE_SUBSAMPLED |
+            SDL_GPU_TEXTUREUSAGE_TRANSIENT |
+            SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if (!device->foveation_caps.supports_subsampled_attachments ||
+            (createinfo->type != SDL_GPU_TEXTURETYPE_2D && createinfo->type != SDL_GPU_TEXTURETYPE_2D_ARRAY) ||
+            createinfo->num_levels != 1 ||
+            (createinfo->usage & allowedAttachmentUsage) == 0 ||
+            (createinfo->usage & ~allowedUsage) != 0) {
+            SDL_SetError("Invalid type, usage, mip count, or device support for subsampled texture");
             return NULL;
         }
     }
@@ -2525,11 +2603,16 @@ static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
             return NULL;
         }
 
-        const Uint32 minMapWidth = (targetWidth + caps->tile_width - 1) / caps->tile_width;
-        const Uint32 minMapHeight = (targetHeight + caps->tile_height - 1) / caps->tile_height;
-        if (mapHeader->info.width < minMapWidth || mapHeader->info.height < minMapHeight) {
-            SDL_SetError("foveation_map dimensions (%ux%u) are smaller than required (%ux%u) for target %ux%u",
-                         mapHeader->info.width, mapHeader->info.height, minMapWidth, minMapHeight, targetWidth, targetHeight);
+        if (caps->method == SDL_GPU_FOVEATIONMETHOD_SHADING_RATE_IMAGE) {
+            const Uint32 minMapWidth = (targetWidth + caps->tile_width - 1) / caps->tile_width;
+            const Uint32 minMapHeight = (targetHeight + caps->tile_height - 1) / caps->tile_height;
+            if (mapHeader->info.width < minMapWidth || mapHeader->info.height < minMapHeight) {
+                SDL_SetError("foveation_map dimensions (%ux%u) are smaller than required (%ux%u) for target %ux%u",
+                             mapHeader->info.width, mapHeader->info.height, minMapWidth, minMapHeight, targetWidth, targetHeight);
+                return NULL;
+            }
+        } else if (mapHeader->info.width == 0 || mapHeader->info.height == 0) {
+            SDL_SetError("foveation_map dimensions must be >= 1");
             return NULL;
         }
 
@@ -3907,6 +3990,15 @@ void SDL_UploadToGPUTexture(
             SDL_assert_release(!"Cannot upload to a transient texture!");
             return;
         }
+        if (((TextureCommonHeader *)destination->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) {
+            SDL_assert_release(!"Cannot upload to a subsampled texture!");
+            return;
+        }
+    }
+    if (destination->texture != NULL &&
+        (((TextureCommonHeader *)destination->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED)) {
+        SDL_SetError("Cannot upload to a subsampled texture");
+        return;
     }
 
     COPYPASS_DEVICE->UploadToTexture(
@@ -3994,10 +4086,20 @@ void SDL_CopyGPUTextureToTexture(
             SDL_assert_release(!"Cannot copy to or from a transient texture!");
             return;
         }
+        if ((srcHeader->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) ||
+            (dstHeader->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED)) {
+            SDL_assert_release(!"Cannot copy to or from a subsampled texture!");
+            return;
+        }
         if (srcHeader->info.format != dstHeader->info.format) {
             SDL_assert_release(!"Source and destination textures must have the same format!");
             return;
         }
+    }
+    if ((source->texture != NULL && (((TextureCommonHeader *)source->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED)) ||
+        (destination->texture != NULL && (((TextureCommonHeader *)destination->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED))) {
+        SDL_SetError("Cannot copy to or from a subsampled texture");
+        return;
     }
 
     COPYPASS_DEVICE->CopyTextureToTexture(
@@ -4078,10 +4180,19 @@ void SDL_DownloadFromGPUTexture(
             SDL_assert_release(!"Cannot download from a transient texture!");
             return;
         }
+        if (((TextureCommonHeader *)source->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) {
+            SDL_assert_release(!"Cannot download from a subsampled texture!");
+            return;
+        }
         if (destination->transfer_buffer == NULL) {
             SDL_assert_release(!"Destination transfer buffer cannot be NULL!");
             return;
         }
+    }
+    if (source->texture != NULL &&
+        (((TextureCommonHeader *)source->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED)) {
+        SDL_SetError("Cannot download from a subsampled texture");
+        return;
     }
 
     COPYPASS_DEVICE->DownloadFromTexture(
@@ -4951,4 +5062,22 @@ XrResult SDL_CreateGPUXRSwapchain(
     CHECK_DEVICE_MAGIC(device, XR_ERROR_HANDLE_INVALID);
 
     return device->CreateXRSwapchain(device->driverData, session, createinfo, format, swapchain, textures);
+}
+
+SDL_GPUTexture *SDL_GetGPUXRSwapchainFoveationTexture(
+    SDL_GPUDevice *device,
+    SDL_GPUTexture *swapchain_texture)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    CHECK_PARAM(swapchain_texture == NULL) {
+        SDL_InvalidParamError("swapchain_texture");
+        return NULL;
+    }
+
+    if (device->GetXRSwapchainFoveationTexture == NULL) {
+        return NULL;
+    }
+
+    return device->GetXRSwapchainFoveationTexture(device->driverData, swapchain_texture);
 }

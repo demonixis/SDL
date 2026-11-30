@@ -10754,6 +10754,15 @@ static XrResult D3D12_CreateXRSession(
 #endif
 }
 
+static SDL_GPUTexture *D3D12_GetXRSwapchainFoveationTexture(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTexture *swapchainTexture)
+{
+    (void)driverData;
+    (void)swapchainTexture;
+    return NULL;
+}
+
 static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
 {
     SDL_GPUDevice *result;

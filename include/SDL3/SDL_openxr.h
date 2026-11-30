@@ -133,6 +133,17 @@ extern SDL_DECLSPEC SDL_GPUTextureFormat * SDLCALL SDL_GetGPUXRSwapchainFormats(
  * Applications are still allowed to call `xrEnumerateSwapchainImages` on the
  * returned XrSwapchain if they need to get the exact size of the array.
  *
+ * Multi-layer swapchains (`arraySize > 1`, such as 2-layer stereo color or
+ * depth swapchains for single-pass multiview rendering) are wrapped as
+ * `SDL_GPU_TEXTURETYPE_2D_ARRAY` textures. On Vulkan, chaining
+ * `XrSwapchainCreateInfoFoveationFB` with
+ * `XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB` (from
+ * `XR_FB_foveation_vulkan`) automatically enumerates and wraps the runtime's
+ * per-image fragment density maps, retrievable via
+ * SDL_GetGPUXRSwapchainFoveationTexture(). Chaining
+ * `XrVulkanSwapchainCreateInfoMETA` with `VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT`
+ * marks the wrapped textures with `SDL_GPU_TEXTUREUSAGE_SUBSAMPLED`.
+ *
  * \param device a GPU context.
  * \param session an OpenXR session created for the given device.
  * \param createinfo the create info for the OpenXR swapchain, sans the
@@ -148,6 +159,7 @@ extern SDL_DECLSPEC SDL_GPUTextureFormat * SDLCALL SDL_GetGPUXRSwapchainFormats(
  * \sa SDL_CreateGPUDeviceWithProperties
  * \sa SDL_CreateGPUXRSession
  * \sa SDL_GetGPUXRSwapchainFormats
+ * \sa SDL_GetGPUXRSwapchainFoveationTexture
  * \sa SDL_DestroyGPUXRSwapchain
  */
 extern SDL_DECLSPEC XrResult SDLCALL SDL_CreateGPUXRSwapchain(
@@ -157,6 +169,38 @@ extern SDL_DECLSPEC XrResult SDLCALL SDL_CreateGPUXRSwapchain(
     SDL_GPUTextureFormat format,
     XrSwapchain *swapchain,
     SDL_GPUTexture ***textures);
+
+/**
+ * Returns the runtime-managed foveation map texture associated with an OpenXR
+ * swapchain texture, if any.
+ *
+ * When a swapchain is created via SDL_CreateGPUXRSwapchain() with
+ * `XR_FB_foveation_vulkan` (`XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB`),
+ * each swapchain image has a corresponding runtime-owned fragment density map
+ * texture that can be passed directly as
+ * `SDL_GPURenderPassCreateInfo::foveation_map`.
+ *
+ * The returned texture is owned by the swapchain and must not be passed to
+ * SDL_ReleaseGPUTexture(); it is released automatically by
+ * SDL_DestroyGPUXRSwapchain().
+ *
+ * \param device a GPU context.
+ * \param swapchain_texture a swapchain image texture previously returned by
+ *                          SDL_CreateGPUXRSwapchain().
+ * \returns the associated foveation map texture, or NULL if none exists for
+ *          this swapchain image.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.6.0.
+ *
+ * \sa SDL_CreateGPUXRSwapchain
+ * \sa SDL_DestroyGPUXRSwapchain
+ * \sa SDL_BeginGPURenderPassEx
+ */
+extern SDL_DECLSPEC SDL_GPUTexture * SDLCALL SDL_GetGPUXRSwapchainFoveationTexture(
+    SDL_GPUDevice *device,
+    SDL_GPUTexture *swapchain_texture);
 
 /**
  * Destroys and OpenXR swapchain previously returned by

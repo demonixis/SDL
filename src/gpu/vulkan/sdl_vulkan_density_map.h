@@ -6,7 +6,12 @@ typedef struct VulkanFoveationState
     SDL_GPUFoveationCapabilities caps;
     bool supportsDynamic;
     bool supportsDeferred;
+    bool supportsNonSubsampledImages;
     bool usesExtOffsetExtension;
+    Uint32 maxTileWidth;
+    Uint32 maxTileHeight;
+    Uint32 maxSubsampledArrayLayers;
+    Uint32 maxSubsampledSamplers;
 } VulkanFoveationState;
 #endif
 
@@ -56,13 +61,17 @@ static bool VULKAN_INTERNAL_QueryDensityMap(
     }
     getFeatures(device, &features);
 
-    if (!density.fragmentDensityMap || !density.fragmentDensityMapNonSubsampledImages) {
+    if (!density.fragmentDensityMap) {
         return false;
     }
 
     VkPhysicalDeviceFragmentDensityMapPropertiesEXT limits;
     SDL_zero(limits);
     limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT;
+
+    VkPhysicalDeviceFragmentDensityMap2PropertiesEXT density2Props;
+    SDL_zero(density2Props);
+    density2Props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_PROPERTIES_EXT;
 
     VkPhysicalDeviceFragmentDensityMapOffsetPropertiesEXT offsetProps;
     SDL_zero(offsetProps);
@@ -74,6 +83,10 @@ static bool VULKAN_INTERNAL_QueryDensityMap(
     void **propNext = &properties.pNext;
     *propNext = &limits;
     propNext = &limits.pNext;
+    if (hasDensityMap2) {
+        *propNext = &density2Props;
+        propNext = &density2Props.pNext;
+    }
     if (canQueryOffset && offsetFeatures.fragmentDensityMapOffset) {
         *propNext = &offsetProps;
         propNext = &offsetProps.pNext;
@@ -139,6 +152,13 @@ static bool VULKAN_INTERNAL_QueryDensityMap(
     out->caps.max_layers = out->caps.supports_layered_map ? (Uint8)SDL_min(map.maxArrayLayers, 32u) : 1u;
     out->supportsDynamic = density.fragmentDensityMapDynamic != VK_FALSE;
     out->supportsDeferred = hasDensityMap2 && density2.fragmentDensityMapDeferred != VK_FALSE;
+    out->supportsNonSubsampledImages = density.fragmentDensityMapNonSubsampledImages != VK_FALSE;
+    out->maxTileWidth = limits.maxFragmentDensityTexelSize.width;
+    out->maxTileHeight = limits.maxFragmentDensityTexelSize.height;
+    out->maxSubsampledArrayLayers = hasDensityMap2 ? density2Props.maxSubsampledArrayLayers : 0;
+    out->maxSubsampledSamplers = (hasDensityMap2 && density2Props.maxDescriptorSetSubsampledSamplers > 0)
+        ? density2Props.maxDescriptorSetSubsampledSamplers
+        : 1u;
     out->caps.supports_dynamic_update = out->supportsDynamic || out->supportsDeferred;
     out->caps.supports_compute_write = computeWritable;
     out->caps.supports_offset = offsetSupported;

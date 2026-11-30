@@ -127,6 +127,7 @@ typedef struct GraphicsPipelineCommonHeader
 
     Uint32 view_mask;
     bool enable_foveation;
+    Uint32 fragment_subsampled_sampler_mask;
 } GraphicsPipelineCommonHeader;
 
 typedef struct ComputePipelineCommonHeader
@@ -137,6 +138,7 @@ typedef struct ComputePipelineCommonHeader
     Uint32 numReadWriteStorageTextures;
     Uint32 numReadWriteStorageBuffers;
     Uint32 numUniformBuffers;
+    Uint32 subsampled_sampler_mask;
 } ComputePipelineCommonHeader;
 
 typedef struct RasterizationRateMapCommonHeader
@@ -795,6 +797,10 @@ struct SDL_GPUDevice
         XrSwapchain *swapchain,
         SDL_GPUTexture ***textures);
 
+    SDL_GPUTexture *(*GetXRSwapchainFoveationTexture)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUTexture *swapchainTexture);
+
     // Debug Naming
 
     void (*SetBufferName)(
@@ -1325,6 +1331,7 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(CreateXRSession, name)               \
     ASSIGN_DRIVER_FUNC(GetXRSwapchainFormats, name)         \
     ASSIGN_DRIVER_FUNC(CreateXRSwapchain, name)             \
+    ASSIGN_DRIVER_FUNC(GetXRSwapchainFoveationTexture, name) \
     ASSIGN_DRIVER_FUNC(SetBufferName, name)                 \
     ASSIGN_DRIVER_FUNC(SetTextureName, name)                \
     ASSIGN_DRIVER_FUNC(InsertDebugLabel, name)              \

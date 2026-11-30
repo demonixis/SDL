@@ -643,6 +643,7 @@ struct VulkanTexture
     VkImageView fullView; // used for samplers, storage reads, and foveation maps
     bool foveationMap;
     bool supportsFoveationOffset;
+    bool subsampled;
     VkFormat imageFormat;
     VulkanLayeredAttachmentView *layeredAttachmentViews;
     Uint32 layeredAttachmentViewCount;
@@ -680,6 +681,7 @@ struct VulkanTextureContainer
     char *debugName;
     bool canBeCycled;
     bool externallyManaged; // true for XR swapchain images
+    VulkanTextureContainer *xrFoveationTexture; // runtime-managed FDM texture for XR_FB_foveation_vulkan
 };
 
 typedef Uint32 VulkanBufferUsageModeFlags;
@@ -813,6 +815,9 @@ typedef struct DescriptorSetLayoutHashTableKey
     Uint32 samplerCount;
     Uint32 storageBufferCount;
     Uint32 storageTextureCount;
+    Uint32 subsampledSamplerMask;
+    Uint32 subsampledNearestMask;
+    Uint32 subsampledCoarseMask;
     // Category 2: write resources
     Uint32 writeStorageBufferCount;
     Uint32 writeStorageTextureCount;
@@ -849,6 +854,9 @@ typedef struct GraphicsPipelineResourceLayoutHashTableKey
     Uint32 fragmentStorageTextureCount;
     Uint32 fragmentStorageBufferCount;
     Uint32 fragmentUniformBufferCount;
+    Uint32 fragmentSubsampledSamplerMask;
+    Uint32 fragmentSubsampledNearestMask;
+    Uint32 fragmentSubsampledCoarseMask;
 } GraphicsPipelineResourceLayoutHashTableKey;
 
 typedef struct VulkanGraphicsPipelineResourceLayout
@@ -898,6 +906,9 @@ typedef struct ComputePipelineResourceLayoutHashTableKey
     Uint32 readWriteStorageTextureCount;
     Uint32 readWriteStorageBufferCount;
     Uint32 uniformBufferCount;
+    Uint32 subsampledSamplerMask;
+    Uint32 subsampledNearestMask;
+    Uint32 subsampledCoarseMask;
 } ComputePipelineResourceLayoutHashTableKey;
 
 typedef struct VulkanComputePipelineResourceLayout
@@ -1198,7 +1209,12 @@ typedef struct VulkanFoveationState
     SDL_GPUFoveationCapabilities caps;
     bool supportsDynamic;
     bool supportsDeferred;
+    bool supportsNonSubsampledImages;
     bool usesExtOffsetExtension;
+    Uint32 maxTileWidth;
+    Uint32 maxTileHeight;
+    Uint32 maxSubsampledArrayLayers;
+    Uint32 maxSubsampledSamplers;
 } VulkanFoveationState;
 #endif
 
@@ -1248,6 +1264,7 @@ struct VulkanRenderer
     bool supportsMultiview;
     bool supportsMultiviewMSAA;
     VulkanFoveationState foveationState;
+    VkSampler subsampledSamplers[4]; // Immutable subsampled samplers: bit0=coarse, bit1=nearest
     AF_GpuFoveation foveation;
     PFN_vkCreateRenderPass2 createFoveatedRenderPass2;
     PFN_vkCmdBeginRenderPass2 cmdBeginRenderPass2;
@@ -3694,6 +3711,9 @@ static Uint32 SDLCALL VULKAN_INTERNAL_GraphicsPipelineResourceLayoutHashFunction
     result = result * hashFactor + hashTableKey->fragmentStorageBufferCount;
     result = result * hashFactor + hashTableKey->fragmentStorageTextureCount;
     result = result * hashFactor + hashTableKey->fragmentUniformBufferCount;
+    result = result * hashFactor + hashTableKey->fragmentSubsampledSamplerMask;
+    result = result * hashFactor + hashTableKey->fragmentSubsampledNearestMask;
+    result = result * hashFactor + hashTableKey->fragmentSubsampledCoarseMask;
     return result;
 }
 static bool SDLCALL VULKAN_INTERNAL_GraphicsPipelineResourceLayoutHashKeyMatch(void *userdata, const void *aKey, const void *bKey)
@@ -3723,6 +3743,9 @@ static Uint32 SDLCALL VULKAN_INTERNAL_ComputePipelineResourceLayoutHashFunction(
     result = result * hashFactor + hashTableKey->readWriteStorageTextureCount;
     result = result * hashFactor + hashTableKey->readWriteStorageBufferCount;
     result = result * hashFactor + hashTableKey->uniformBufferCount;
+    result = result * hashFactor + hashTableKey->subsampledSamplerMask;
+    result = result * hashFactor + hashTableKey->subsampledNearestMask;
+    result = result * hashFactor + hashTableKey->subsampledCoarseMask;
     return result;
 }
 
@@ -3753,6 +3776,9 @@ static Uint32 SDLCALL VULKAN_INTERNAL_DescriptorSetLayoutHashFunction(void *user
     result = result * hashFactor + hashTableKey->samplerCount;
     result = result * hashFactor + hashTableKey->storageTextureCount;
     result = result * hashFactor + hashTableKey->storageBufferCount;
+    result = result * hashFactor + hashTableKey->subsampledSamplerMask;
+    result = result * hashFactor + hashTableKey->subsampledNearestMask;
+    result = result * hashFactor + hashTableKey->subsampledCoarseMask;
     result = result * hashFactor + hashTableKey->writeStorageTextureCount;
     result = result * hashFactor + hashTableKey->writeStorageBufferCount;
     result = result * hashFactor + hashTableKey->uniformBufferCount;
@@ -4103,6 +4129,80 @@ static bool VULKAN_INTERNAL_AllocateDescriptorsFromPool(
     return true;
 }
 
+static VkSampler VULKAN_INTERNAL_GetImmutableSubsampledSampler(
+    VulkanRenderer *renderer,
+    bool nearest,
+    bool coarse)
+{
+    const Uint32 idx = (nearest ? 2u : 0u) | (coarse ? 1u : 0u);
+    if (renderer->subsampledSamplers[idx] != VK_NULL_HANDLE) {
+        return renderer->subsampledSamplers[idx];
+    }
+
+    VkSamplerCreateInfo samplerInfo;
+    SDL_zero(samplerInfo);
+    samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerInfo.flags = VK_SAMPLER_CREATE_SUBSAMPLED_BIT_EXT |
+        (coarse ? VK_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BIT_EXT : 0);
+    samplerInfo.magFilter = nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    samplerInfo.minFilter = samplerInfo.magFilter;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.mipLodBias = 0.0f;
+    samplerInfo.anisotropyEnable = VK_FALSE;
+    samplerInfo.maxAnisotropy = 1.0f;
+    samplerInfo.compareEnable = VK_FALSE;
+    samplerInfo.compareOp = VK_COMPARE_OP_NEVER;
+    samplerInfo.minLod = 0.0f;
+    samplerInfo.maxLod = 0.0f;
+    samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    samplerInfo.unnormalizedCoordinates = VK_FALSE;
+
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkResult res = renderer->vkCreateSampler(renderer->logicalDevice, &samplerInfo, NULL, &sampler);
+    if (res != VK_SUCCESS) {
+        CHECK_VULKAN_ERROR_AND_RETURN(res, vkCreateSampler, VK_NULL_HANDLE);
+    }
+
+    renderer->subsampledSamplers[idx] = sampler;
+    return sampler;
+}
+
+static bool VULKAN_INTERNAL_ValidateSubsampledSamplerMasks(
+    VulkanRenderer *renderer,
+    Uint32 samplerCount,
+    Uint32 subsampledMask,
+    Uint32 nearestMask,
+    Uint32 coarseMask)
+{
+    if (subsampledMask == 0 && nearestMask == 0 && coarseMask == 0) {
+        return true;
+    }
+    if (!renderer->foveationState.caps.supports_subsampled_attachments) {
+        SDL_SetError("Subsampled samplers are not supported on this Vulkan device");
+        return false;
+    }
+    if ((nearestMask & ~subsampledMask) != 0 || (coarseMask & ~subsampledMask) != 0) {
+        SDL_SetError("Subsampled nearest/coarse masks must be a subset of the subsampled sampler mask");
+        return false;
+    }
+    const Uint32 validSlotsMask = (samplerCount >= 32u) ? 0xFFFFFFFFu : ((1u << samplerCount) - 1u);
+    if ((subsampledMask & ~validSlotsMask) != 0) {
+        SDL_SetError("Subsampled sampler mask references slot >= shader sampler count (%u)", samplerCount);
+        return false;
+    }
+    const Uint32 count = SDL_GPU_ViewMaskViewCount(subsampledMask);
+    if (renderer->foveationState.maxSubsampledSamplers > 0 &&
+        count > renderer->foveationState.maxSubsampledSamplers) {
+        SDL_SetError("Pipeline requests %u subsampled samplers, but device supports at most %u",
+                     count, renderer->foveationState.maxSubsampledSamplers);
+        return false;
+    }
+    return true;
+}
+
 // NOTE: these categories should be mutually exclusive
 static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
     VulkanRenderer *renderer,
@@ -4111,6 +4211,9 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
     Uint32 samplerCount,
     Uint32 storageTextureCount,
     Uint32 storageBufferCount,
+    Uint32 subsampledSamplerMask,
+    Uint32 subsampledNearestMask,
+    Uint32 subsampledCoarseMask,
     // Category 2: write resources
     Uint32 writeStorageTextureCount,
     Uint32 writeStorageBufferCount,
@@ -4125,6 +4228,9 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
     key.samplerCount = samplerCount;
     key.storageTextureCount = storageTextureCount;
     key.storageBufferCount = storageBufferCount;
+    key.subsampledSamplerMask = subsampledSamplerMask;
+    key.subsampledNearestMask = subsampledNearestMask;
+    key.subsampledCoarseMask = subsampledCoarseMask;
     key.writeStorageTextureCount = writeStorageTextureCount;
     key.writeStorageBufferCount = writeStorageBufferCount;
     key.uniformBufferCount = uniformBufferCount;
@@ -4146,6 +4252,8 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
         MAX_STORAGE_BUFFERS_PER_STAGE +
         MAX_COMPUTE_WRITE_TEXTURES +
         MAX_COMPUTE_WRITE_BUFFERS];
+    VkSampler immutableSamplers[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+    SDL_zeroa(immutableSamplers);
 
     VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCreateInfo;
     descriptorSetLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -4158,7 +4266,19 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
         descriptorSetLayoutBindings[i].descriptorCount = 1;
         descriptorSetLayoutBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorSetLayoutBindings[i].stageFlags = shaderStage;
-        descriptorSetLayoutBindings[i].pImmutableSamplers = NULL;
+        if ((subsampledSamplerMask & (1u << i)) != 0) {
+            immutableSamplers[i] = VULKAN_INTERNAL_GetImmutableSubsampledSampler(
+                renderer,
+                (subsampledNearestMask & (1u << i)) != 0,
+                (subsampledCoarseMask & (1u << i)) != 0);
+            if (immutableSamplers[i] == VK_NULL_HANDLE) {
+                SDL_UnlockMutex(renderer->descriptorSetLayoutFetchLock);
+                return NULL;
+            }
+            descriptorSetLayoutBindings[i].pImmutableSamplers = &immutableSamplers[i];
+        } else {
+            descriptorSetLayoutBindings[i].pImmutableSamplers = NULL;
+        }
     }
 
     for (Uint32 i = samplerCount; i < samplerCount + storageTextureCount; i += 1) {
@@ -4250,7 +4370,10 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
 static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipelineResourceLayout(
     VulkanRenderer *renderer,
     VulkanShader *vertexShader,
-    VulkanShader *fragmentShader)
+    VulkanShader *fragmentShader,
+    Uint32 fragmentSubsampledSamplerMask,
+    Uint32 fragmentSubsampledNearestMask,
+    Uint32 fragmentSubsampledCoarseMask)
 {
     GraphicsPipelineResourceLayoutHashTableKey key;
     SDL_zero(key);
@@ -4264,6 +4387,9 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     key.fragmentStorageTextureCount = fragmentShader->numStorageTextures;
     key.fragmentStorageBufferCount = fragmentShader->numStorageBuffers;
     key.fragmentUniformBufferCount = fragmentShader->numUniformBuffers;
+    key.fragmentSubsampledSamplerMask = fragmentSubsampledSamplerMask;
+    key.fragmentSubsampledNearestMask = fragmentSubsampledNearestMask;
+    key.fragmentSubsampledCoarseMask = fragmentSubsampledCoarseMask;
 
     SDL_LockMutex(renderer->graphicsPipelineLayoutFetchLock);
 
@@ -4289,11 +4415,17 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
         vertexShader->numStorageBuffers,
         0,
         0,
+        0,
+        0,
+        0,
         0);
 
     pipelineResourceLayout->descriptorSetLayouts[1] = VULKAN_INTERNAL_FetchDescriptorSetLayout(
         renderer,
         VK_SHADER_STAGE_VERTEX_BIT,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4307,6 +4439,9 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
         fragmentShader->numSamplers,
         fragmentShader->numStorageTextures,
         fragmentShader->numStorageBuffers,
+        fragmentSubsampledSamplerMask,
+        fragmentSubsampledNearestMask,
+        fragmentSubsampledCoarseMask,
         0,
         0,
         0);
@@ -4319,7 +4454,19 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
         0,
         0,
         0,
+        0,
+        0,
+        0,
         fragmentShader->numUniformBuffers);
+
+    if (!pipelineResourceLayout->descriptorSetLayouts[0] ||
+        !pipelineResourceLayout->descriptorSetLayouts[1] ||
+        !pipelineResourceLayout->descriptorSetLayouts[2] ||
+        !pipelineResourceLayout->descriptorSetLayouts[3]) {
+        SDL_free(pipelineResourceLayout);
+        SDL_UnlockMutex(renderer->graphicsPipelineLayoutFetchLock);
+        return NULL;
+    }
 
     descriptorSetLayouts[0] = pipelineResourceLayout->descriptorSetLayouts[0]->descriptorSetLayout;
     descriptorSetLayouts[1] = pipelineResourceLayout->descriptorSetLayouts[1]->descriptorSetLayout;
@@ -4372,7 +4519,10 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
 
 static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipelineResourceLayout(
     VulkanRenderer *renderer,
-    const SDL_GPUComputePipelineCreateInfo *createinfo)
+    const SDL_GPUComputePipelineCreateInfo *createinfo,
+    Uint32 subsampledSamplerMask,
+    Uint32 subsampledNearestMask,
+    Uint32 subsampledCoarseMask)
 {
     ComputePipelineResourceLayoutHashTableKey key;
     SDL_zero(key);
@@ -4384,6 +4534,9 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     key.readWriteStorageTextureCount = createinfo->num_readwrite_storage_textures;
     key.readWriteStorageBufferCount = createinfo->num_readwrite_storage_buffers;
     key.uniformBufferCount = createinfo->num_uniform_buffers;
+    key.subsampledSamplerMask = subsampledSamplerMask;
+    key.subsampledNearestMask = subsampledNearestMask;
+    key.subsampledCoarseMask = subsampledCoarseMask;
 
     SDL_LockMutex(renderer->computePipelineLayoutFetchLock);
 
@@ -4407,6 +4560,9 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
         createinfo->num_samplers,
         createinfo->num_readonly_storage_textures,
         createinfo->num_readonly_storage_buffers,
+        subsampledSamplerMask,
+        subsampledNearestMask,
+        subsampledCoarseMask,
         0,
         0,
         0);
@@ -4414,6 +4570,9 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     pipelineResourceLayout->descriptorSetLayouts[1] = VULKAN_INTERNAL_FetchDescriptorSetLayout(
         renderer,
         VK_SHADER_STAGE_COMPUTE_BIT,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4429,7 +4588,18 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
         0,
         0,
         0,
+        0,
+        0,
+        0,
         createinfo->num_uniform_buffers);
+
+    if (!pipelineResourceLayout->descriptorSetLayouts[0] ||
+        !pipelineResourceLayout->descriptorSetLayouts[1] ||
+        !pipelineResourceLayout->descriptorSetLayouts[2]) {
+        SDL_free(pipelineResourceLayout);
+        SDL_UnlockMutex(renderer->computePipelineLayoutFetchLock);
+        return NULL;
+    }
 
     descriptorSetLayouts[0] = pipelineResourceLayout->descriptorSetLayouts[0]->descriptorSetLayout;
     descriptorSetLayouts[1] = pipelineResourceLayout->descriptorSetLayouts[1]->descriptorSetLayout;
@@ -5379,6 +5549,13 @@ static void VULKAN_DestroyDevice(
     SDL_DestroyHashTable(renderer->computePipelineResourceLayoutHashTable);
     SDL_DestroyHashTable(renderer->descriptorSetLayoutHashTable);
 
+    for (Uint32 i = 0; i < SDL_arraysize(renderer->subsampledSamplers); i += 1) {
+        if (renderer->subsampledSamplers[i] != VK_NULL_HANDLE) {
+            renderer->vkDestroySampler(renderer->logicalDevice, renderer->subsampledSamplers[i], NULL);
+            renderer->subsampledSamplers[i] = VK_NULL_HANDLE;
+        }
+    }
+
     for (Uint32 i = 0; i < VK_MAX_MEMORY_TYPES; i += 1) {
         allocator = &renderer->memoryAllocator->subAllocators[i];
 
@@ -6230,13 +6407,29 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     VkImageViewCreateInfo imageViewCreateInfo;
     Uint8 bindResult;
     const bool transient = (createinfo->usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) != 0;
+    const bool subsampled = (createinfo->usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) != 0;
     VkImageUsageFlags vkUsageFlags = transient
         ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
-        : (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        : (subsampled ? 0u : (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
     Uint32 layerCount = (createinfo->type == SDL_GPU_TEXTURETYPE_3D) ? 1 : createinfo->layer_count_or_depth;
     Uint32 depth = (createinfo->type == SDL_GPU_TEXTURETYPE_3D) ? createinfo->layer_count_or_depth : 1;
 
+    if (subsampled) {
+        if (!renderer->foveationState.caps.supports_subsampled_attachments) {
+            SDL_SetError("Subsampled fragment density map attachments are not supported on this Vulkan device");
+            return NULL;
+        }
+        if (renderer->foveationState.maxSubsampledArrayLayers > 0 &&
+            layerCount > renderer->foveationState.maxSubsampledArrayLayers) {
+            SDL_SetError("Subsampled texture layer count (%u) exceeds device limit (%u)",
+                         layerCount, renderer->foveationState.maxSubsampledArrayLayers);
+            return NULL;
+        }
+        imageCreateFlags |= VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT;
+    }
+
     VulkanTexture *texture = SDL_calloc(1, sizeof(VulkanTexture));
+    texture->subsampled = subsampled;
     texture->imageFormat = SDLToVK_TextureFormat[createinfo->format];
     texture->swizzle = SwizzleForSDLFormat(createinfo->format);
     texture->depth = depth;
@@ -6361,6 +6554,26 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     imageCreateInfo.pQueueFamilyIndices = NULL;
     imageCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
+    if (subsampled) {
+        VkImageFormatProperties supported;
+        const VkResult query = renderer->vkGetPhysicalDeviceImageFormatProperties(
+            renderer->physicalDevice,
+            imageCreateInfo.format,
+            imageCreateInfo.imageType,
+            imageCreateInfo.tiling,
+            imageCreateInfo.usage,
+            imageCreateInfo.flags,
+            &supported);
+        if (query != VK_SUCCESS || imageCreateInfo.arrayLayers > supported.maxArrayLayers ||
+            !(supported.sampleCounts & imageCreateInfo.samples) ||
+            imageCreateInfo.extent.width > supported.maxExtent.width ||
+            imageCreateInfo.extent.height > supported.maxExtent.height) {
+            SDL_free(texture);
+            SDL_SetError("Vulkan does not support the requested subsampled texture format, size, layers, or sample count");
+            return NULL;
+        }
+    }
+
     if (texture->foveationMap) {
         VkImageFormatProperties supported;
         const VkResult query = renderer->vkGetPhysicalDeviceImageFormatProperties(renderer->physicalDevice,
@@ -6398,11 +6611,11 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateImage, NULL);
     }
 
-    // Immutable density/rate maps and transient attachments have no transfer-source usage and cannot be relocated by defrag.
+    // Foveation maps, transient attachments, and subsampled attachments have no transfer-source usage and cannot be relocated by defrag.
     bindResult = VULKAN_INTERNAL_BindMemoryForImage(
         renderer,
         texture->image,
-        texture->foveationMap || transient,
+        texture->foveationMap || transient || subsampled,
         transient,
         &texture->usedRegion);
 
@@ -7254,16 +7467,46 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
 
     // Pipeline Layout
 
+    const Uint32 fragmentSubsampledSamplerMask = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_SAMPLER_MASK_NUMBER,
+        0);
+    const Uint32 fragmentSubsampledNearestMask = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_NEAREST_MASK_NUMBER,
+        0);
+    const Uint32 fragmentSubsampledCoarseMask = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_COARSE_MASK_NUMBER,
+        0);
+    if (!VULKAN_INTERNAL_ValidateSubsampledSamplerMasks(
+            renderer,
+            graphicsPipeline->fragmentShader->numSamplers,
+            fragmentSubsampledSamplerMask,
+            fragmentSubsampledNearestMask,
+            fragmentSubsampledCoarseMask)) {
+        SDL_stack_free(vertexInputBindingDescriptions);
+        SDL_stack_free(vertexInputAttributeDescriptions);
+        SDL_stack_free(colorBlendAttachmentStates);
+        renderer->vkDestroyRenderPass(renderer->logicalDevice, transientRenderPass, NULL);
+        SDL_free(graphicsPipeline);
+        return NULL;
+    }
+
     graphicsPipeline->resourceLayout =
         VULKAN_INTERNAL_FetchGraphicsPipelineResourceLayout(
             renderer,
             graphicsPipeline->vertexShader,
-            graphicsPipeline->fragmentShader);
+            graphicsPipeline->fragmentShader,
+            fragmentSubsampledSamplerMask,
+            fragmentSubsampledNearestMask,
+            fragmentSubsampledCoarseMask);
 
     if (graphicsPipeline->resourceLayout == NULL) {
         SDL_stack_free(vertexInputBindingDescriptions);
         SDL_stack_free(vertexInputAttributeDescriptions);
         SDL_stack_free(colorBlendAttachmentStates);
+        renderer->vkDestroyRenderPass(renderer->logicalDevice, transientRenderPass, NULL);
         SDL_free(graphicsPipeline);
         SET_STRING_ERROR_AND_RETURN("Failed to initialize pipeline resource layout!", NULL);
     }
@@ -7346,6 +7589,7 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
     graphicsPipeline->header.num_fragment_uniform_buffers = graphicsPipeline->resourceLayout->fragmentUniformBufferCount;
     graphicsPipeline->header.view_mask = viewMask;
     graphicsPipeline->header.enable_foveation = foveated;
+    graphicsPipeline->header.fragment_subsampled_sampler_mask = fragmentSubsampledSamplerMask;
 
     return (SDL_GPUGraphicsPipeline *)graphicsPipeline;
 }
@@ -7414,9 +7658,38 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
     pipelineShaderStageCreateInfo.pName = createinfo->entrypoint;
     pipelineShaderStageCreateInfo.pSpecializationInfo = NULL;
 
+    const Uint32 computeSubsampledSamplerMask = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_SAMPLER_MASK_NUMBER,
+        0);
+    const Uint32 computeSubsampledNearestMask = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_NEAREST_MASK_NUMBER,
+        0);
+    const Uint32 computeSubsampledCoarseMask = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_COARSE_MASK_NUMBER,
+        0);
+    if (!VULKAN_INTERNAL_ValidateSubsampledSamplerMasks(
+            renderer,
+            createinfo->num_samplers,
+            computeSubsampledSamplerMask,
+            computeSubsampledNearestMask,
+            computeSubsampledCoarseMask)) {
+        renderer->vkDestroyShaderModule(
+            renderer->logicalDevice,
+            vulkanComputePipeline->shaderModule,
+            NULL);
+        SDL_free(vulkanComputePipeline);
+        return NULL;
+    }
+
     vulkanComputePipeline->resourceLayout = VULKAN_INTERNAL_FetchComputePipelineResourceLayout(
         renderer,
-        createinfo);
+        createinfo,
+        computeSubsampledSamplerMask,
+        computeSubsampledNearestMask,
+        computeSubsampledCoarseMask);
 
     if (vulkanComputePipeline->resourceLayout == NULL) {
         renderer->vkDestroyShaderModule(
@@ -7471,6 +7744,7 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
     vulkanComputePipeline->header.numReadWriteStorageTextures = vulkanComputePipeline->resourceLayout->numReadWriteStorageTextures;
     vulkanComputePipeline->header.numReadWriteStorageBuffers = vulkanComputePipeline->resourceLayout->numReadWriteStorageBuffers;
     vulkanComputePipeline->header.numUniformBuffers = vulkanComputePipeline->resourceLayout->numUniformBuffers;
+    vulkanComputePipeline->header.subsampled_sampler_mask = computeSubsampledSamplerMask;
 
     return (SDL_GPUComputePipeline *)vulkanComputePipeline;
 }
@@ -7487,6 +7761,12 @@ static SDL_GPUSampler *VULKAN_CreateSampler(
     vkSamplerCreateInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     vkSamplerCreateInfo.pNext = NULL;
     vkSamplerCreateInfo.flags = 0;
+    if (SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_BOOLEAN, false)) {
+        vkSamplerCreateInfo.flags |= VK_SAMPLER_CREATE_SUBSAMPLED_BIT_EXT;
+        if (SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BOOLEAN, false)) {
+            vkSamplerCreateInfo.flags |= VK_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BIT_EXT;
+        }
+    }
     vkSamplerCreateInfo.magFilter = SDLToVK_Filter[createinfo->mag_filter];
     vkSamplerCreateInfo.minFilter = SDLToVK_Filter[createinfo->min_filter];
     vkSamplerCreateInfo.mipmapMode = SDLToVK_SamplerMipmapMode[createinfo->mipmap_mode];
@@ -8737,6 +9017,34 @@ static bool VULKAN_INTERNAL_BeginRenderPass(
     const Uint32 requiredLayers = SDL_GPU_ViewMaskRequiredLayers(viewMask);
     VulkanTexture *foveationTexture = NULL;
 
+    for (i = 0; i < numColorTargets; i += 1) {
+        VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)colorTargetInfos[i].texture;
+
+        w = SDL_max(1u, textureContainer->header.info.width >> colorTargetInfos[i].mip_level);
+        h = SDL_max(1u, textureContainer->header.info.height >> colorTargetInfos[i].mip_level);
+
+        if (w < framebufferWidth) {
+            framebufferWidth = w;
+        }
+        if (h < framebufferHeight) {
+            framebufferHeight = h;
+        }
+    }
+
+    if (depthStencilTargetInfo != NULL) {
+        VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)depthStencilTargetInfo->texture;
+
+        w = SDL_max(1u, textureContainer->header.info.width >> depthStencilTargetInfo->mip_level);
+        h = SDL_max(1u, textureContainer->header.info.height >> depthStencilTargetInfo->mip_level);
+
+        if (w < framebufferWidth) {
+            framebufferWidth = w;
+        }
+        if (h < framebufferHeight) {
+            framebufferHeight = h;
+        }
+    }
+
     if (foveationMap != NULL) {
         VulkanTextureContainer *mapContainer = (VulkanTextureContainer *)foveationMap;
         if (!mapContainer->activeTexture || !mapContainer->activeTexture->foveationMap) {
@@ -8744,6 +9052,47 @@ static bool VULKAN_INTERNAL_BeginRenderPass(
             return false;
         }
         foveationTexture = mapContainer->activeTexture;
+
+        if (renderer->foveationState.caps.method == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP) {
+            const Uint32 maxTileW = renderer->foveationState.maxTileWidth > 0
+                ? renderer->foveationState.maxTileWidth
+                : renderer->foveationState.caps.tile_width;
+            const Uint32 maxTileH = renderer->foveationState.maxTileHeight > 0
+                ? renderer->foveationState.maxTileHeight
+                : renderer->foveationState.caps.tile_height;
+            const Uint32 minMapW = (framebufferWidth + maxTileW - 1u) / maxTileW;
+            const Uint32 minMapH = (framebufferHeight + maxTileH - 1u) / maxTileH;
+            if (mapContainer->header.info.width < minMapW || mapContainer->header.info.height < minMapH) {
+                SDL_SetError("Fragment density map dimensions (%ux%u) are smaller than required (%ux%u) for framebuffer %ux%u",
+                             mapContainer->header.info.width, mapContainer->header.info.height,
+                             minMapW, minMapH, framebufferWidth, framebufferHeight);
+                return false;
+            }
+            if (!renderer->foveationState.supportsNonSubsampledImages) {
+                for (i = 0; i < numColorTargets; i += 1) {
+                    VulkanTextureContainer *colorContainer = (VulkanTextureContainer *)colorTargetInfos[i].texture;
+                    if (!colorContainer->activeTexture->subsampled) {
+                        SDL_SetError("Color target %u must be created with SDL_GPU_TEXTUREUSAGE_SUBSAMPLED when fragmentDensityMapNonSubsampledImages is unsupported", i);
+                        return false;
+                    }
+                    if (colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE ||
+                        colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
+                        VulkanTextureContainer *resolveContainer = (VulkanTextureContainer *)colorTargetInfos[i].resolve_texture;
+                        if (!resolveContainer->activeTexture->subsampled) {
+                            SDL_SetError("Resolve target %u must be created with SDL_GPU_TEXTUREUSAGE_SUBSAMPLED when fragmentDensityMapNonSubsampledImages is unsupported", i);
+                            return false;
+                        }
+                    }
+                }
+                if (depthStencilTargetInfo != NULL) {
+                    VulkanTextureContainer *depthContainer = (VulkanTextureContainer *)depthStencilTargetInfo->texture;
+                    if (!depthContainer->activeTexture->subsampled) {
+                        SDL_SetError("Depth-stencil target must be created with SDL_GPU_TEXTUREUSAGE_SUBSAMPLED when fragmentDensityMapNonSubsampledImages is unsupported");
+                        return false;
+                    }
+                }
+            }
+        }
 
         if (numFoveationOffsets > 0) {
             if (!renderer->foveationState.caps.supports_offset ||
@@ -8817,40 +9166,6 @@ static bool VULKAN_INTERNAL_BeginRenderPass(
         : 1;
     vulkanCommandBuffer->renderPassStarted = false;
     vulkanCommandBuffer->renderPassUsesRenderPass2 = false;
-
-    for (i = 0; i < numColorTargets; i += 1) {
-        VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)colorTargetInfos[i].texture;
-
-        w = textureContainer->header.info.width >> colorTargetInfos[i].mip_level;
-        h = textureContainer->header.info.height >> colorTargetInfos[i].mip_level;
-
-        // The framebuffer cannot be larger than the smallest attachment.
-
-        if (w < framebufferWidth) {
-            framebufferWidth = w;
-        }
-
-        if (h < framebufferHeight) {
-            framebufferHeight = h;
-        }
-    }
-
-    if (depthStencilTargetInfo != NULL) {
-        VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)depthStencilTargetInfo->texture;
-
-        w = textureContainer->header.info.width >> depthStencilTargetInfo->mip_level;
-        h = textureContainer->header.info.height >> depthStencilTargetInfo->mip_level;
-
-        // The framebuffer cannot be larger than the smallest attachment.
-
-        if (w < framebufferWidth) {
-            framebufferWidth = w;
-        }
-
-        if (h < framebufferHeight) {
-            framebufferHeight = h;
-        }
-    }
 
     for (i = 0; i < numColorTargets; i += 1) {
         VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)colorTargetInfos[i].texture;
@@ -12705,6 +13020,13 @@ static bool VULKAN_SupportsTextureFormat(
     if (usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
         vulkanUsage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
     }
+    if (usage & SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) {
+        if (!renderer->foveationState.caps.supports_subsampled_attachments ||
+            (type != SDL_GPU_TEXTURETYPE_2D && type != SDL_GPU_TEXTURETYPE_2D_ARRAY)) {
+            return false;
+        }
+        createFlags |= VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT;
+    }
     if (usage & SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP) {
         const SDL_GPUFoveationCapabilities *fovCaps = &renderer->foveationState.caps;
         if ((fovCaps->method != SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP &&
@@ -12719,7 +13041,7 @@ static bool VULKAN_SupportsTextureFormat(
     }
 
     if (type == SDL_GPU_TEXTURETYPE_CUBE || type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) {
-        createFlags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        createFlags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     }
 
     vulkanResult = renderer->vkGetPhysicalDeviceImageFormatProperties(
@@ -14182,7 +14504,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     const SDL_GPUFoveationMethod fovMethod = renderer->foveationState.caps.method;
     if (fovMethod == SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP) {
         VULKAN_INTERNAL_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
-        if (renderer->foveationState.supportsDeferred) {
+        if (renderer->supports.EXT_fragment_density_map2) {
             VULKAN_INTERNAL_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_EXT_FRAGMENT_DENSITY_MAP_2_EXTENSION_NAME);
         }
         if (renderer->foveationState.caps.supports_offset) {
@@ -14296,7 +14618,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         densityFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT;
         densityFeatures.fragmentDensityMap = VK_TRUE;
         densityFeatures.fragmentDensityMapDynamic = renderer->foveationState.supportsDynamic ? VK_TRUE : VK_FALSE;
-        densityFeatures.fragmentDensityMapNonSubsampledImages = VK_TRUE;
+        densityFeatures.fragmentDensityMapNonSubsampledImages = renderer->foveationState.supportsNonSubsampledImages ? VK_TRUE : VK_FALSE;
         densityFeatures.pNext = (void *)deviceCreateInfo.pNext;
         deviceCreateInfo.pNext = &densityFeatures;
 
@@ -14656,20 +14978,144 @@ static bool VULKAN_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
 }
 
 #ifdef HAVE_GPU_OPENXR
+static void VULKAN_INTERNAL_FreeXRTextureContainer(VulkanRenderer *renderer, VulkanTextureContainer *container)
+{
+    if (!container) {
+        return;
+    }
+    if (container->xrFoveationTexture) {
+        VULKAN_INTERNAL_FreeXRTextureContainer(renderer, container->xrFoveationTexture);
+        container->xrFoveationTexture = NULL;
+    }
+    if (container->activeTexture) {
+        VULKAN_INTERNAL_DestroyTexture(renderer, container->activeTexture);
+    }
+    SDL_free(container->textures);
+    SDL_free(container->debugName);
+    SDL_free(container);
+}
+
 static void VULKAN_INTERNAL_FreeXRTextures(VulkanRenderer *renderer, VulkanTextureContainer **containers)
 {
     if (containers) {
         for (Uint32 i = 0; containers[i]; i++) {
-            VulkanTextureContainer *container = containers[i];
-            if (container->activeTexture) {
-                VULKAN_INTERNAL_DestroyTexture(renderer, container->activeTexture);
-            }
-            SDL_free(container->textures);
-            SDL_free(container->debugName);
-            SDL_free(container);
+            VULKAN_INTERNAL_FreeXRTextureContainer(renderer, containers[i]);
         }
         SDL_free(containers);
     }
+}
+
+static void VULKAN_INTERNAL_ParseXRSwapchainNextChain(
+    const void *next,
+    bool *outHasFoveationFDM,
+    bool *outIsSubsampled,
+    bool *outSupportsFdmOffset)
+{
+    *outHasFoveationFDM = false;
+    *outIsSubsampled = false;
+    *outSupportsFdmOffset = false;
+
+    const XrBaseInStructure *node = (const XrBaseInStructure *)next;
+    while (node != NULL) {
+        if (node->type == XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB) {
+            const XrSwapchainCreateInfoFoveationFB *fov = (const XrSwapchainCreateInfoFoveationFB *)node;
+            if ((fov->flags & XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB) != 0) {
+                *outHasFoveationFDM = true;
+            }
+        } else if (node->type == XR_TYPE_VULKAN_SWAPCHAIN_CREATE_INFO_META) {
+            const XrVulkanSwapchainCreateInfoMETA *meta = (const XrVulkanSwapchainCreateInfoMETA *)node;
+            if ((meta->additionalCreateFlags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT) != 0) {
+                *outIsSubsampled = true;
+            }
+            if ((meta->additionalCreateFlags & VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT) != 0) {
+                *outSupportsFdmOffset = true;
+            }
+        }
+        node = node->next;
+    }
+}
+
+static VulkanTextureContainer *VULKAN_INTERNAL_WrapExternalFoveationImage(
+    VulkanRenderer *renderer,
+    VkImage vkImage,
+    Uint32 width,
+    Uint32 height,
+    Uint32 layerCount,
+    bool supportsFdmOffset)
+{
+    VulkanTextureContainer *container = SDL_calloc(1, sizeof(*container));
+    VulkanTexture *texture = SDL_calloc(1, sizeof(*texture));
+    if (!container || !texture) {
+        SDL_free(texture);
+        SDL_free(container);
+        return NULL;
+    }
+
+    texture->container = container;
+    texture->image = vkImage;
+    texture->externallyManaged = true;
+    texture->foveationMap = true;
+    texture->supportsFoveationOffset = supportsFdmOffset;
+    texture->imageFormat = VK_FORMAT_R8G8_UNORM;
+    SDL_zero(texture->swizzle);
+    texture->aspectFlags = VK_IMAGE_ASPECT_COLOR_BIT;
+    texture->depth = 1;
+    texture->levelCount = 1;
+    texture->layerCount = layerCount;
+    texture->type = (layerCount > 1) ? SDL_GPU_TEXTURETYPE_2D_ARRAY : SDL_GPU_TEXTURETYPE_2D;
+    texture->usage = SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP;
+    SDL_SetAtomicInt(&texture->referenceCount, 0);
+
+    VkImageViewCreateInfo viewInfo;
+    SDL_zero(viewInfo);
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    if (renderer->foveationState.supportsDynamic) {
+        viewInfo.flags |= VK_IMAGE_VIEW_CREATE_FRAGMENT_DENSITY_MAP_DYNAMIC_BIT_EXT;
+    } else if (renderer->foveationState.supportsDeferred) {
+        viewInfo.flags |= VK_IMAGE_VIEW_CREATE_FRAGMENT_DENSITY_MAP_DEFERRED_BIT_EXT;
+    }
+    viewInfo.image = vkImage;
+    viewInfo.viewType = (layerCount > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = VK_FORMAT_R8G8_UNORM;
+    viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    viewInfo.subresourceRange.baseMipLevel = 0;
+    viewInfo.subresourceRange.levelCount = 1;
+    viewInfo.subresourceRange.baseArrayLayer = 0;
+    viewInfo.subresourceRange.layerCount = layerCount;
+
+    VkResult vulkanResult = renderer->vkCreateImageView(
+        renderer->logicalDevice,
+        &viewInfo,
+        NULL,
+        &texture->fullView);
+    if (vulkanResult != VK_SUCCESS) {
+        SDL_free(texture);
+        SDL_free(container);
+        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateImageView, NULL);
+    }
+
+    container->header.info.type = texture->type;
+    container->header.info.format = SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
+    container->header.info.usage = SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP;
+    container->header.info.width = width;
+    container->header.info.height = height;
+    container->header.info.layer_count_or_depth = layerCount;
+    container->header.info.num_levels = 1;
+    container->header.info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    container->externallyManaged = true;
+    container->canBeCycled = false;
+    container->activeTexture = texture;
+    container->textureCapacity = 1;
+    container->textureCount = 1;
+    container->textures = SDL_malloc(sizeof(VulkanTexture *));
+    if (!container->textures) {
+        VULKAN_INTERNAL_DestroyTexture(renderer, texture);
+        SDL_free(container);
+        return NULL;
+    }
+    container->textures[0] = texture;
+    return container;
 }
 #endif
 
@@ -14766,16 +15212,78 @@ static XrResult VULKAN_CreateXRSwapchain(
 
     XrSwapchainCreateInfo createInfo = *oldCreateInfo;
     XrSwapchainImageVulkan2KHR *swapchainImages = NULL;
+    XrSwapchainImageFoveationVulkanFB *foveationImages = NULL;
     VulkanTextureContainer **textureContainers = NULL;
     *swapchain = XR_NULL_HANDLE;
     *textures = NULL;
     const bool isDepth = IsDepthFormat(format);
     const XrSwapchainUsageFlags attachment = isDepth ? XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     if (!(createInfo.usageFlags & attachment) ||
-        createInfo.sampleCount != 1 || createInfo.faceCount != 1) {
-        SDL_SetError("SDL Vulkan XR swapchains require single-sample 2D attachment targets");
+        createInfo.faceCount != 1 ||
+        createInfo.arraySize == 0 ||
+        createInfo.mipCount == 0) {
+        SDL_SetError("SDL Vulkan XR swapchains require 2D or 2D-array attachment targets");
         return XR_ERROR_FEATURE_UNSUPPORTED;
     }
+
+    SDL_GPUSampleCount sampleCount = SDL_GPU_SAMPLECOUNT_1;
+    switch (createInfo.sampleCount) {
+    case 1:
+        sampleCount = SDL_GPU_SAMPLECOUNT_1;
+        break;
+    case 2:
+        sampleCount = SDL_GPU_SAMPLECOUNT_2;
+        break;
+    case 4:
+        sampleCount = SDL_GPU_SAMPLECOUNT_4;
+        break;
+    case 8:
+        sampleCount = SDL_GPU_SAMPLECOUNT_8;
+        break;
+    default:
+        SDL_SetError("Unsupported OpenXR swapchain sampleCount (%u)", createInfo.sampleCount);
+        return XR_ERROR_FEATURE_UNSUPPORTED;
+    }
+    if (sampleCount > SDL_GPU_SAMPLECOUNT_1 &&
+        createInfo.arraySize > 1 &&
+        !renderer->supportsMultiviewMSAA) {
+        SDL_SetError("Multisampled multi-layer OpenXR swapchains require multiview MSAA support");
+        return XR_ERROR_FEATURE_UNSUPPORTED;
+    }
+
+    bool hasFoveationFDM = false;
+    bool isSubsampled = false;
+    bool supportsFdmOffset = false;
+    VULKAN_INTERNAL_ParseXRSwapchainNextChain(
+        createInfo.next,
+        &hasFoveationFDM,
+        &isSubsampled,
+        &supportsFdmOffset);
+
+    if (hasFoveationFDM) {
+        if (isDepth) {
+            SDL_SetError("XR_FB_foveation_vulkan fragment density map swapchains must be color attachments");
+            return XR_ERROR_FEATURE_UNSUPPORTED;
+        }
+        if (renderer->foveationState.caps.method != SDL_GPU_FOVEATIONMETHOD_FRAGMENT_DENSITY_MAP) {
+            SDL_SetError("XR_FB_foveation_vulkan swapchains require VK_EXT_fragment_density_map support on this device");
+            return XR_ERROR_FEATURE_UNSUPPORTED;
+        }
+        if (!renderer->foveationState.supportsNonSubsampledImages) {
+            isSubsampled = true;
+        }
+    }
+    if (isSubsampled) {
+        if (!renderer->foveationState.caps.supports_subsampled_attachments) {
+            SDL_SetError("Subsampled OpenXR swapchains require VK_EXT_fragment_density_map support");
+            return XR_ERROR_FEATURE_UNSUPPORTED;
+        }
+        if (createInfo.mipCount != 1) {
+            SDL_SetError("Subsampled OpenXR swapchains must have mipCount == 1");
+            return XR_ERROR_FEATURE_UNSUPPORTED;
+        }
+    }
+
     createInfo.format = SDLToVK_TextureFormat[format];
 
     result = renderer->xr->xrCreateSwapchain(session, &createInfo, swapchain);
@@ -14791,7 +15299,18 @@ static XrResult VULKAN_CreateXRSwapchain(
 
     swapchainImages = SDL_calloc(swapchainImageCount, sizeof(*swapchainImages));
     if (!swapchainImages) goto out_of_memory;
-    for (i = 0; i < swapchainImageCount; i++) swapchainImages[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+    if (hasFoveationFDM) {
+        foveationImages = SDL_calloc(swapchainImageCount, sizeof(*foveationImages));
+        if (!foveationImages) goto out_of_memory;
+    }
+    for (i = 0; i < swapchainImageCount; i++) {
+        swapchainImages[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+        if (foveationImages) {
+            foveationImages[i].type = XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB;
+            foveationImages[i].next = NULL;
+            swapchainImages[i].next = &foveationImages[i];
+        }
+    }
 
     result = renderer->xr->xrEnumerateSwapchainImages(*swapchain, swapchainImageCount, &swapchainImageCount, (XrSwapchainImageBaseHeader *)swapchainImages);
     if (result != XR_SUCCESS) goto fail;
@@ -14819,7 +15338,10 @@ static XrResult VULKAN_CreateXRSwapchain(
         texture->swizzle = SwizzleForSDLFormat(format);
         texture->depth = 1;
         // Only SDL attachment access is exposed. The runtime handles its own sampled layout transitions.
-        texture->usage = isDepth ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        texture->usage = (isDepth ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) |
+            (isSubsampled ? SDL_GPU_TEXTUREUSAGE_SUBSAMPLED : 0);
+        texture->subsampled = isSubsampled;
+        texture->supportsFoveationOffset = supportsFdmOffset;
         SDL_SetAtomicInt(&texture->referenceCount, 0);
         texture->image = vkImage;
         texture->externallyManaged = true;
@@ -14868,7 +15390,7 @@ static XrResult VULKAN_CreateXRSwapchain(
         container->header.info.format = format;
         container->header.info.layer_count_or_depth = createInfo.arraySize;
         container->header.info.num_levels = createInfo.mipCount;
-        container->header.info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        container->header.info.sample_count = sampleCount;
         container->header.info.usage = texture->usage;
 
         container->externallyManaged = true;
@@ -14880,9 +15402,27 @@ static XrResult VULKAN_CreateXRSwapchain(
             container->textureCapacity * sizeof(VulkanTexture *));
         if (!container->textures) goto out_of_memory;
         container->textures[0] = container->activeTexture;
+
+        if (foveationImages != NULL &&
+            foveationImages[idx].image != VK_NULL_HANDLE &&
+            foveationImages[idx].width > 0 &&
+            foveationImages[idx].height > 0) {
+            container->xrFoveationTexture = VULKAN_INTERNAL_WrapExternalFoveationImage(
+                renderer,
+                foveationImages[idx].image,
+                foveationImages[idx].width,
+                foveationImages[idx].height,
+                createInfo.arraySize,
+                supportsFdmOffset);
+            if (!container->xrFoveationTexture) {
+                result = XR_ERROR_RUNTIME_FAILURE;
+                goto fail;
+            }
+        }
     }
 
     *textures = (SDL_GPUTexture **)textureContainers;
+    SDL_free(foveationImages);
     SDL_free(swapchainImages);
     return XR_SUCCESS;
 
@@ -14890,6 +15430,7 @@ out_of_memory:
     result = XR_ERROR_OUT_OF_MEMORY;
 fail:
     VULKAN_INTERNAL_FreeXRTextures(renderer, textureContainers);
+    SDL_free(foveationImages);
     SDL_free(swapchainImages);
     renderer->xr->xrDestroySwapchain(*swapchain);
     *swapchain = XR_NULL_HANDLE;
@@ -14898,6 +15439,15 @@ fail:
     SDL_SetError("SDL not built with OpenXR support");
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 #endif
+}
+
+static SDL_GPUTexture *VULKAN_GetXRSwapchainFoveationTexture(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTexture *swapchainTexture)
+{
+    (void)driverData;
+    VulkanTextureContainer *container = (VulkanTextureContainer *)swapchainTexture;
+    return (SDL_GPUTexture *)container->xrFoveationTexture;
 }
 
 static XrResult VULKAN_CreateXRSession(

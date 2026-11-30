@@ -5544,6 +5544,15 @@ static XrResult METAL_CreateXRSwapchain(
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
+static SDL_GPUTexture *METAL_GetXRSwapchainFoveationTexture(
+    SDL_GPURenderer *driverData,
+    SDL_GPUTexture *swapchainTexture)
+{
+    (void)driverData;
+    (void)swapchainTexture;
+    return NULL;
+}
+
 static XrResult METAL_CreateXRSession(
     SDL_GPURenderer *driverData,
     const XrSessionCreateInfo *createinfo,

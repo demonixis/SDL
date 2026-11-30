@@ -1009,6 +1009,17 @@ typedef enum SDL_GPUTextureFormat
  * `SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE` when
  * `SDL_GPUFoveationCapabilities::supports_compute_write` is true.
  *
+ * `SDL_GPU_TEXTUREUSAGE_SUBSAMPLED` indicates that a 2D or 2D-array attachment
+ * texture uses subsampled fragment density map storage
+ * (`VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT`). Requires
+ * `SDL_GPUFoveationCapabilities::supports_subsampled_attachments`. Subsampled
+ * textures must include `SDL_GPU_TEXTUREUSAGE_COLOR_TARGET` or
+ * `SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET`, may be combined with
+ * `SDL_GPU_TEXTUREUSAGE_TRANSIENT` or `SDL_GPU_TEXTUREUSAGE_SAMPLER` (when not
+ * transient), cannot be combined with storage usage flags, must have a single
+ * mip level, cannot be used with copy/upload/download/mipmap operations, and
+ * must be sampled using a subsampled sampler slot when read in shaders.
+ *
  * \since This datatype is available since SDL 3.2.0.
  *
  * \sa SDL_CreateGPUTexture
@@ -1024,6 +1035,7 @@ typedef Uint32 SDL_GPUTextureUsageFlags;
 #define SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE (1u << 6) /**< Texture supports reads and writes in the same compute shader. This is NOT equivalent to READ | WRITE. */
 #define SDL_GPU_TEXTUREUSAGE_TRANSIENT                               (1u << 7) /**< Texture is a transient in-pass attachment eligible for memoryless or lazily-allocated tile memory. */
 #define SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP                           (1u << 8) /**< Texture is a foveation density or shading-rate map attachment for foveated render passes. */
+#define SDL_GPU_TEXTUREUSAGE_SUBSAMPLED                              (1u << 9) /**< Texture uses subsampled fragment density map attachment storage. */
 
 /**
  * Specifies the type of a texture.
@@ -2995,6 +3007,10 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * `SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP` can be combined with
  * `SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE`.
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_FOVEATION_SUBSAMPLED_BOOLEAN`: True if subsampled
+ * fragment density map attachments (`SDL_GPU_TEXTUREUSAGE_SUBSAMPLED`) and
+ * immutable subsampled samplers are supported.
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -3026,6 +3042,7 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN        "SDL.gpu.device.cap.foveation_dynamic"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_OFFSET_BOOLEAN         "SDL.gpu.device.cap.foveation_offset"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN  "SDL.gpu.device.cap.foveation_compute_write"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_SUBSAMPLED_BOOLEAN     "SDL.gpu.device.cap.foveation_subsampled"
 
 /**
  * Queries the foveated rendering capabilities of a GPU device.
@@ -3478,6 +3495,16 @@ extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUPipelineCacheData(SDL_GPUDevice *de
  *
  * - `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING`: a name that can be
  *   displayed in debugging tools.
+ * - `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_SAMPLER_MASK_NUMBER`:
+ *   bitmask of compute sampler binding slots that use immutable subsampled
+ *   samplers (`VK_SAMPLER_CREATE_SUBSAMPLED_BIT_EXT`) to sample
+ *   `SDL_GPU_TEXTUREUSAGE_SUBSAMPLED` textures.
+ * - `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_NEAREST_MASK_NUMBER`:
+ *   subset of subsampled sampler slots using nearest filtering instead of
+ *   linear filtering.
+ * - `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_COARSE_MASK_NUMBER`:
+ *   subset of subsampled sampler slots enabling coarse reconstruction
+ *   (`VK_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BIT_EXT`).
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the compute pipeline to
@@ -3494,7 +3521,10 @@ extern SDL_DECLSPEC SDL_GPUComputePipeline * SDLCALL SDL_CreateGPUComputePipelin
     SDL_GPUDevice *device,
     const SDL_GPUComputePipelineCreateInfo *createinfo);
 
-#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING "SDL.gpu.computepipeline.create.name"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING                   "SDL.gpu.computepipeline.create.name"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_SAMPLER_MASK_NUMBER "SDL.gpu.computepipeline.create.subsampled_sampler_mask"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_NEAREST_MASK_NUMBER "SDL.gpu.computepipeline.create.subsampled_nearest_mask"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_COARSE_MASK_NUMBER  "SDL.gpu.computepipeline.create.subsampled_coarse_mask"
 
 /**
  * Creates a pipeline object to be used in a graphics workflow.
@@ -3504,6 +3534,16 @@ extern SDL_DECLSPEC SDL_GPUComputePipeline * SDLCALL SDL_CreateGPUComputePipelin
  *
  * - `SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING`: a name that can be
  *   displayed in debugging tools.
+ * - `SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_SAMPLER_MASK_NUMBER`:
+ *   bitmask of fragment sampler binding slots that use immutable subsampled
+ *   samplers (`VK_SAMPLER_CREATE_SUBSAMPLED_BIT_EXT`) to sample
+ *   `SDL_GPU_TEXTUREUSAGE_SUBSAMPLED` textures.
+ * - `SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_NEAREST_MASK_NUMBER`:
+ *   subset of fragment subsampled sampler slots using nearest filtering
+ *   instead of linear filtering.
+ * - `SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_COARSE_MASK_NUMBER`:
+ *   subset of fragment subsampled sampler slots enabling coarse reconstruction
+ *   (`VK_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BIT_EXT`).
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the graphics pipeline to
@@ -3521,7 +3561,10 @@ extern SDL_DECLSPEC SDL_GPUGraphicsPipeline * SDLCALL SDL_CreateGPUGraphicsPipel
     SDL_GPUDevice *device,
     const SDL_GPUGraphicsPipelineCreateInfo *createinfo);
 
-#define SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING "SDL.gpu.graphicspipeline.create.name"
+#define SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING                            "SDL.gpu.graphicspipeline.create.name"
+#define SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_SAMPLER_MASK_NUMBER "SDL.gpu.graphicspipeline.create.fragment_subsampled_sampler_mask"
+#define SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_NEAREST_MASK_NUMBER "SDL.gpu.graphicspipeline.create.fragment_subsampled_nearest_mask"
+#define SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_COARSE_MASK_NUMBER  "SDL.gpu.graphicspipeline.create.fragment_subsampled_coarse_mask"
 
 /**
  * Creates a sampler object to be used when binding textures in a graphics
@@ -3532,6 +3575,15 @@ extern SDL_DECLSPEC SDL_GPUGraphicsPipeline * SDLCALL SDL_CreateGPUGraphicsPipel
  *
  * - `SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING`: a name that can be displayed
  *   in debugging tools.
+ * - `SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_BOOLEAN`: true to create a
+ *   subsampled sampler (`VK_SAMPLER_CREATE_SUBSAMPLED_BIT_EXT`) when
+ *   `SDL_GPUFoveationCapabilities::supports_subsampled_attachments` is true.
+ *   Requires `min_filter == mag_filter`, `mipmap_mode == NEAREST`,
+ *   `min_lod == 0`, `max_lod == 0`, `address_mode_u/v == CLAMP_TO_EDGE`,
+ *   `enable_anisotropy == false`, and `enable_compare == false`.
+ * - `SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BOOLEAN`:
+ *   true (together with `SUBSAMPLED`) to enable
+ *   `VK_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BIT_EXT`.
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the sampler to create.
@@ -3548,7 +3600,9 @@ extern SDL_DECLSPEC SDL_GPUSampler * SDLCALL SDL_CreateGPUSampler(
     SDL_GPUDevice *device,
     const SDL_GPUSamplerCreateInfo *createinfo);
 
-#define SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING "SDL.gpu.sampler.create.name"
+#define SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING                             "SDL.gpu.sampler.create.name"
+#define SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_BOOLEAN                      "SDL.gpu.sampler.create.subsampled"
+#define SDL_PROP_GPU_SAMPLER_CREATE_SUBSAMPLED_COARSE_RECONSTRUCTION_BOOLEAN "SDL.gpu.sampler.create.subsampled_coarse_reconstruction"
 
 /**
  * Creates a shader to be used when creating a graphics pipeline.
