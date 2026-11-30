@@ -921,6 +921,15 @@ SDL_GPURasterizationRateMap *SDL_CreateGPURasterizationRateMap(
         return NULL;
     }
 
+    if (createinfo->props != 0 &&
+        SDL_GetPointerProperty(createinfo->props, SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_METAL_MAP_POINTER, NULL) != NULL) {
+        if (SDL_strcmp(device->backend, "metal") != 0) {
+            SDL_SetError("SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_METAL_MAP_POINTER is only supported on the Metal backend");
+            return NULL;
+        }
+        return device->CreateRasterizationRateMap(device->driverData, createinfo);
+    }
+
     if (createinfo->screen_width == 0 || createinfo->screen_height == 0) {
         SDL_SetError("Rasterization rate map screen_width and screen_height must be >= 1");
         return NULL;
@@ -1895,6 +1904,13 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
         createinfo->sample_count > SDL_GPU_SAMPLECOUNT_1 &&
         !device->supports_multiview_msaa && !AF_SupportsMultiviewMSAA(device)) {
         SDL_SetError("Multisampled 2D array textures are not supported by this GPU device");
+        return NULL;
+    }
+
+    if (createinfo->props != 0 &&
+        SDL_GetPointerProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_METAL_TEXTURE_POINTER, NULL) != NULL &&
+        SDL_strcmp(device->backend, "metal") != 0) {
+        SDL_SetError("SDL_PROP_GPU_TEXTURE_CREATE_METAL_TEXTURE_POINTER is only supported on the Metal backend");
         return NULL;
     }
 

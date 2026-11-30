@@ -818,9 +818,10 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     SDL_DestroyMutex(renderer->windowLock);
     SDL_DestroyMutex(renderer->layeredViewLock);
 
-    // Release the command queue
+    // Release the command queue and device
     renderer->timestampCounterSet = nil;
     renderer->queue = nil;
+    renderer->device = nil;
 
     // Release properties
     SDL_DestroyProperties(renderer->props);
@@ -1655,6 +1656,34 @@ static SDL_GPURasterizationRateMap *METAL_CreateRasterizationRateMap(
         }
 
         if (@available(macOS 10.15.4, iOS 13.0, tvOS 16.0, *)) {
+            void *externalMapPtr = (createinfo->props != 0)
+                ? SDL_GetPointerProperty(
+                      createinfo->props,
+                      SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_METAL_MAP_POINTER,
+                      NULL)
+                : NULL;
+            if (externalMapPtr != NULL) {
+                id<MTLRasterizationRateMap> mtlMap = (__bridge id<MTLRasterizationRateMap>)externalMapPtr;
+                if (mtlMap.device != renderer->device) {
+                    SET_STRING_ERROR_AND_RETURN("Imported MTLRasterizationRateMap belongs to a different MTLDevice", NULL);
+                }
+                if (mtlMap.screenSize.width == 0 || mtlMap.screenSize.height == 0 || mtlMap.layerCount == 0) {
+                    SET_STRING_ERROR_AND_RETURN("Imported MTLRasterizationRateMap has invalid dimensions or layer count", NULL);
+                }
+
+                MetalRasterizationRateMap *map =
+                    (MetalRasterizationRateMap *)SDL_calloc(1, sizeof(MetalRasterizationRateMap));
+                if (map == NULL) {
+                    return NULL;
+                }
+
+                map->header.screen_width = (Uint32)mtlMap.screenSize.width;
+                map->header.screen_height = (Uint32)mtlMap.screenSize.height;
+                map->header.num_layers = (Uint32)mtlMap.layerCount;
+                map->handle = mtlMap;
+                return (SDL_GPURasterizationRateMap *)map;
+            }
+
             MTLRasterizationRateMapDescriptor *descriptor =
                 [MTLRasterizationRateMapDescriptor
                     rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(
@@ -1822,6 +1851,133 @@ static bool METAL_MapRasterizationRateCoordinates(
     }
 }
 
+// This function assumes that it's called from within an autorelease pool
+static MetalTextureContainer *METAL_INTERNAL_CreateExternalTextureContainer(
+    MetalRenderer *renderer,
+    id<MTLTexture> externalTexture,
+    const SDL_GPUTextureCreateInfo *createinfo)
+{
+    if (externalTexture == nil) {
+        SET_STRING_ERROR_AND_RETURN("Imported MTLTexture cannot be NULL", NULL);
+    }
+
+    if (externalTexture.device != renderer->device) {
+        SET_STRING_ERROR_AND_RETURN("Imported MTLTexture belongs to a different MTLDevice", NULL);
+    }
+
+    MTLPixelFormat expectedFormat = SDLToMetal_TextureFormat(createinfo->format);
+    if (expectedFormat == MTLPixelFormatInvalid) {
+        SET_STRING_ERROR_AND_RETURN("Unsupported texture format for imported MTLTexture", NULL);
+    }
+    if (externalTexture.pixelFormat != expectedFormat) {
+        SET_STRING_ERROR_AND_RETURN("Imported MTLTexture pixelFormat does not match createinfo->format", NULL);
+    }
+
+    bool isMSAA = (createinfo->sample_count > SDL_GPU_SAMPLECOUNT_1);
+    MTLTextureType expectedType = SDLToMetal_TextureType(createinfo->type, isMSAA);
+    if (externalTexture.textureType != expectedType) {
+        SET_STRING_ERROR_AND_RETURN("Imported MTLTexture textureType does not match createinfo->type and sample_count", NULL);
+    }
+
+    NSUInteger expectedSamples = SDLToMetal_SampleCount[createinfo->sample_count];
+    if (externalTexture.sampleCount != expectedSamples) {
+        SET_STRING_ERROR_AND_RETURN("Imported MTLTexture sampleCount does not match createinfo->sample_count", NULL);
+    }
+
+    if (externalTexture.width != createinfo->width ||
+        externalTexture.height != createinfo->height ||
+        externalTexture.mipmapLevelCount != createinfo->num_levels) {
+        SET_STRING_ERROR_AND_RETURN("Imported MTLTexture dimensions or mipmapLevelCount do not match createinfo", NULL);
+    }
+
+    bool layersMatch = false;
+    switch (createinfo->type) {
+    case SDL_GPU_TEXTURETYPE_2D:
+        layersMatch = (createinfo->layer_count_or_depth == 1);
+        break;
+    case SDL_GPU_TEXTURETYPE_2D_ARRAY:
+        layersMatch = (externalTexture.arrayLength == createinfo->layer_count_or_depth);
+        break;
+    case SDL_GPU_TEXTURETYPE_3D:
+        layersMatch = (externalTexture.depth == createinfo->layer_count_or_depth);
+        break;
+    case SDL_GPU_TEXTURETYPE_CUBE:
+        layersMatch = (createinfo->layer_count_or_depth == 6);
+        break;
+    case SDL_GPU_TEXTURETYPE_CUBE_ARRAY:
+        layersMatch = (externalTexture.arrayLength * 6 == createinfo->layer_count_or_depth);
+        break;
+    default:
+        layersMatch = false;
+        break;
+    }
+    if (!layersMatch) {
+        SET_STRING_ERROR_AND_RETURN("Imported MTLTexture layer or depth count does not match createinfo", NULL);
+    }
+
+    if (externalTexture.usage != MTLTextureUsageUnknown) {
+        if ((createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) &&
+            !(externalTexture.usage & MTLTextureUsageRenderTarget)) {
+            SET_STRING_ERROR_AND_RETURN("Imported MTLTexture is missing MTLTextureUsageRenderTarget", NULL);
+        }
+        if ((createinfo->usage & (SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ)) &&
+            !(externalTexture.usage & MTLTextureUsageShaderRead)) {
+            SET_STRING_ERROR_AND_RETURN("Imported MTLTexture is missing MTLTextureUsageShaderRead", NULL);
+        }
+        if ((createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) &&
+            !(externalTexture.usage & MTLTextureUsageShaderWrite)) {
+            SET_STRING_ERROR_AND_RETURN("Imported MTLTexture is missing MTLTextureUsageShaderWrite", NULL);
+        }
+    }
+
+    MetalTexture *texture = SDL_calloc(1, sizeof(MetalTexture));
+    if (texture == NULL) {
+        return NULL;
+    }
+    texture->handle = externalTexture;
+    SDL_SetAtomicInt(&texture->referenceCount, 0);
+
+    MetalTextureContainer *container = SDL_calloc(1, sizeof(MetalTextureContainer));
+    if (container == NULL) {
+        texture->handle = nil;
+        SDL_free(texture);
+        return NULL;
+    }
+
+    container->canBeCycled = 0;
+    container->header.info = *createinfo;
+    container->header.info.props = SDL_CreateProperties();
+    if (createinfo->props) {
+        SDL_CopyProperties(createinfo->props, container->header.info.props);
+    }
+
+    container->activeTexture = texture;
+    container->textureCapacity = 1;
+    container->textureCount = 1;
+    container->textures = SDL_calloc(container->textureCapacity, sizeof(MetalTexture *));
+    if (container->textures == NULL) {
+        SDL_DestroyProperties(container->header.info.props);
+        texture->handle = nil;
+        SDL_free(texture);
+        SDL_free(container);
+        return NULL;
+    }
+    container->textures[0] = texture;
+    container->debugName = NULL;
+
+    if (createinfo->props != 0 && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING)) {
+        const char *debugName = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, NULL);
+        if (debugName != NULL) {
+            container->debugName = SDL_strdup(debugName);
+            if (renderer->debugMode) {
+                texture->handle.label = @(debugName);
+            }
+        }
+    }
+
+    return container;
+}
+
 static SDL_GPUTexture *METAL_CreateTexture(
     SDL_GPURenderer *driverData,
     const SDL_GPUTextureCreateInfo *createinfo)
@@ -1830,6 +1986,20 @@ static SDL_GPUTexture *METAL_CreateTexture(
         MetalRenderer *renderer = (MetalRenderer *)driverData;
         MetalTextureContainer *container;
         MetalTexture *texture;
+
+        void *externalTexturePtr = (createinfo->props != 0)
+            ? SDL_GetPointerProperty(
+                  createinfo->props,
+                  SDL_PROP_GPU_TEXTURE_CREATE_METAL_TEXTURE_POINTER,
+                  NULL)
+            : NULL;
+        if (externalTexturePtr != NULL) {
+            id<MTLTexture> externalTexture = (__bridge id<MTLTexture>)externalTexturePtr;
+            return (SDL_GPUTexture *)METAL_INTERNAL_CreateExternalTextureContainer(
+                renderer,
+                externalTexture,
+                createinfo);
+        }
 
         texture = METAL_INTERNAL_CreateTexture(
             renderer,
@@ -5653,9 +5823,16 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             SDL_setenv_unsafe("MTL_DEBUG_LAYER", "1", 0);
         }
 
-        // Create the Metal device and command queue
+        // Create or adopt the Metal device and command queue
+        void *externalDevicePtr = SDL_GetPointerProperty(
+            props,
+            SDL_PROP_GPU_DEVICE_CREATE_METAL_DEVICE_POINTER,
+            NULL);
+        if (externalDevicePtr != NULL) {
+            device = (__bridge id<MTLDevice>)externalDevicePtr;
+        }
 #ifdef SDL_PLATFORM_MACOS
-        if (preferLowPower) {
+        if (device == NULL && preferLowPower) {
             NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
             for (id<MTLDevice> candidate in devices) {
                 if (candidate.isLowPower) {
@@ -5829,6 +6006,14 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
             true);
+        SDL_SetPointerProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER,
+            (__bridge void *)renderer->device);
+        SDL_SetPointerProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_METAL_COMMAND_QUEUE_POINTER,
+            (__bridge void *)renderer->queue);
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");

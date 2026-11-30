@@ -2402,7 +2402,8 @@ typedef struct SDL_GPURasterizationRateMapCreateInfo
     SDL_PropertiesID props;                          /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
 } SDL_GPURasterizationRateMapCreateInfo;
 
-#define SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_NAME_STRING "SDL.gpu.rasterizationratemap.create.name"
+#define SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_NAME_STRING       "SDL.gpu.rasterizationratemap.create.name"
+#define SDL_PROP_GPU_RASTERIZATIONRATEMAP_CREATE_METAL_MAP_POINTER "SDL.gpu.rasterizationratemap.create.metal.map"
 
 /**
  * A structure specifying the parameters of a render pass begun with
@@ -2719,14 +2720,19 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDevice(
  *   `SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER`. Ignored if less
  *   than or equal to 0 or if the data pointer is NULL.
  *
- * With the Metal backend: -
- * `SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN`: By default,
- * macOS support requires what Apple calls "MTLGPUFamilyMac2" hardware or
- * newer. However, an application can set this property to true to enable
- * support for "MTLGPUFamilyMac1" hardware, if (and only if) the application
- * does not write to sRGB textures. (For history's sake: MacFamily1 also does
- * not support indirect command buffers, MSAA depth resolve, and stencil
- * resolve/feedback, but these are not exposed features in SDL_GPU.)
+ * With the Metal backend:
+ * - `SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN`: By default,
+ *   macOS support requires what Apple calls "MTLGPUFamilyMac2" hardware or
+ *   newer. However, an application can set this property to true to enable
+ *   support for "MTLGPUFamilyMac1" hardware, if (and only if) the application
+ *   does not write to sRGB textures. (For history's sake: MacFamily1 also does
+ *   not support indirect command buffers, MSAA depth resolve, and stencil
+ *   resolve/feedback, but these are not exposed features in SDL_GPU.)
+ * - `SDL_PROP_GPU_DEVICE_CREATE_METAL_DEVICE_POINTER`: an optional existing
+ *   `id<MTLDevice>` (passed via `(__bridge void *)`) for SDL_GPU to use
+ *   instead of selecting a system default device (for example, a device owned
+ *   by a platform compositor or framework). SDL retains the device for the
+ *   lifetime of the `SDL_GPUDevice`.
  *
  * \param props the properties to use.
  * \returns a GPU context on success or NULL on failure; call SDL_GetError()
@@ -2767,6 +2773,7 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDeviceWithProperties(
 #define SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER                  "SDL.gpu.device.create.pipeline_cache.data"
 #define SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_SIZE_NUMBER                   "SDL.gpu.device.create.pipeline_cache.size"
 #define SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN               "SDL.gpu.device.create.metal.allowmacfamily1"
+#define SDL_PROP_GPU_DEVICE_CREATE_METAL_DEVICE_POINTER                         "SDL.gpu.device.create.metal.device"
 
 #define SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN                            "SDL.gpu.device.create.xr.enable"
 #define SDL_PROP_GPU_DEVICE_CREATE_XR_INSTANCE_POINTER                          "SDL.gpu.device.create.xr.instance_out"
@@ -3046,6 +3053,14 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * `SDL_PROP_GPU_BUFFER_CREATE_PERSISTENT_MAP_BOOLEAN`,
  * SDL_GetGPUBufferMappedPointer(), and SDL_FlushGPUBufferRange().
  *
+ * `SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER`: (Metal only) an unretained
+ * pointer to the underlying `id<MTLDevice>`, valid for the lifetime of the
+ * `SDL_GPUDevice`.
+ *
+ * `SDL_PROP_GPU_DEVICE_METAL_COMMAND_QUEUE_POINTER`: (Metal only) an
+ * unretained pointer to the underlying `id<MTLCommandQueue>`, valid for the
+ * lifetime of the `SDL_GPUDevice`.
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -3079,6 +3094,8 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN    "SDL.gpu.device.cap.foveation_compute_write"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_SUBSAMPLED_BOOLEAN       "SDL.gpu.device.cap.foveation_subsampled"
 #define SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN  "SDL.gpu.device.cap.persistent_mapped_buffers"
+#define SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER                   "SDL.gpu.device.metal.device"
+#define SDL_PROP_GPU_DEVICE_METAL_COMMAND_QUEUE_POINTER            "SDL.gpu.device.metal.command_queue"
 
 /**
  * Queries the foveated rendering capabilities of a GPU device.
@@ -3925,6 +3942,14 @@ extern SDL_DECLSPEC SDL_GPUShader * SDLCALL SDL_CreateGPUShader(
  *   clear the texture to a stencil of this Uint8 value. Defaults to zero.
  * - `SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING`: a name that can be displayed
  *   in debugging tools.
+ * - `SDL_PROP_GPU_TEXTURE_CREATE_METAL_TEXTURE_POINTER`: (Metal only) an
+ *   existing `id<MTLTexture>` (passed via `(__bridge void *)`) belonging to
+ *   the same `MTLDevice` as `device` to wrap as an `SDL_GPUTexture`. The
+ *   texture's pixel format, type, dimensions, layer/depth count, mip count,
+ *   sample count, and Metal usage bits must match `createinfo`. SDL retains
+ *   the imported `MTLTexture` until the `SDL_GPUTexture` is released (and all
+ *   in-flight work referencing it finishes); the caller keeps its own
+ *   ownership. Wrapped textures are never cycled.
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the texture to create.
@@ -3957,6 +3982,7 @@ extern SDL_DECLSPEC SDL_GPUTexture * SDLCALL SDL_CreateGPUTexture(
 #define SDL_PROP_GPU_TEXTURE_CREATE_D3D12_CLEAR_DEPTH_FLOAT     "SDL.gpu.texture.create.d3d12.clear.depth"
 #define SDL_PROP_GPU_TEXTURE_CREATE_D3D12_CLEAR_STENCIL_NUMBER  "SDL.gpu.texture.create.d3d12.clear.stencil"
 #define SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING                 "SDL.gpu.texture.create.name"
+#define SDL_PROP_GPU_TEXTURE_CREATE_METAL_TEXTURE_POINTER       "SDL.gpu.texture.create.metal.texture"
 
 /**
  * Creates a buffer object to be used in graphics or compute workflows.
