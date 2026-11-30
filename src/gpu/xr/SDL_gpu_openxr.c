@@ -67,6 +67,11 @@ static bool SDL_OPENXR_INTERNAL_ValidationLayerAvailable(void)
     }
 
     XrApiLayerProperties *apiLayerProperties = SDL_stack_alloc(XrApiLayerProperties, apiLayerCount);
+    if (!apiLayerProperties) return false;
+    for (Uint32 i = 0; i < apiLayerCount; i++) {
+        SDL_zero(apiLayerProperties[i]);
+        apiLayerProperties[i].type = XR_TYPE_API_LAYER_PROPERTIES;
+    }
     if (XR_FAILED(xrEnumerateApiLayerProperties(apiLayerCount, &apiLayerCount, apiLayerProperties))) {
         SDL_stack_free(apiLayerProperties);
         return false;
@@ -101,7 +106,7 @@ XrResult SDL_OPENXR_INTERNAL_GPUInitOpenXR(
     // Android requires loader initialization before any other XR calls
     if (!SDL_OPENXR_INTERNAL_InitializeAndroidLoader()) {
         SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to initialize Android OpenXR loader");
-        return XR_ERROR_INITIALIZATION_FAILED;
+        return false;
     }
 #endif
 
@@ -176,8 +181,12 @@ XrResult SDL_OPENXR_INTERNAL_GPUInitOpenXR(
     SDL_strlcpy(xrInstanceCreateInfo.applicationInfo.engineName, engineName, XR_MAX_APPLICATION_NAME_SIZE);
     xrInstanceCreateInfo.applicationInfo.engineVersion = engineVersion;
 
-    if ((xrResult = xrCreateInstance(&xrInstanceCreateInfo, instance)) != XR_SUCCESS) {
-        SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to create OpenXR instance");
+    xrResult = xrCreateInstance(&xrInstanceCreateInfo, instance);
+#ifdef SDL_PLATFORM_ANDROID
+    if (env && activity) (*env)->DeleteLocalRef(env, (jobject)activity);
+#endif
+    if (xrResult != XR_SUCCESS) {
+        SDL_SetError("OpenXR instance creation failed (%d)", (int)xrResult);
         SDL_stack_free(apiLayerNames);
         SDL_stack_free(extensionNames);
         return false;
@@ -189,9 +198,11 @@ XrResult SDL_OPENXR_INTERNAL_GPUInitOpenXR(
     *xr = SDL_OPENXR_LoadInstanceSymbols(*instance);
     if (!*xr) {
         SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to load required OpenXR instance symbols");
-        /* NOTE: we can't actually destroy the created OpenXR instance here,
-                as we only get that function pointer by loading the instance symbols...
-                let's just hope that doesn't happen. */
+        PFN_xrDestroyInstance destroy = NULL;
+        if (XR_SUCCEEDED(xrGetInstanceProcAddr(*instance, "xrDestroyInstance", (PFN_xrVoidFunction *)&destroy)) && destroy) {
+            destroy(*instance);
+        }
+        *instance = XR_NULL_HANDLE;
         return false;
     }
 
@@ -200,9 +211,11 @@ XrResult SDL_OPENXR_INTERNAL_GPUInitOpenXR(
     systemGetInfo.type = XR_TYPE_SYSTEM_GET_INFO;
     systemGetInfo.formFactor = (XrFormFactor)SDL_GetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_FORM_FACTOR_NUMBER, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY);
     if ((xrResult = (*xr)->xrGetSystem(*instance, &systemGetInfo, systemId)) != XR_SUCCESS) {
-        SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to get OpenXR system");
+        SDL_SetError("OpenXR headset discovery failed (%d)", (int)xrResult);
         (*xr)->xrDestroyInstance(*instance);
         SDL_free(*xr);
+        *xr = NULL;
+        *instance = XR_NULL_HANDLE;
         return false;
     }
 

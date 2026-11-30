@@ -14,4 +14,4 @@ Only major additions and behavioral changes are listed here; minor fixes and mai
 
 ## OpenXR and Stereo Rendering
 
-*(Populated as patches are committed.)*
+- **OpenXR Vulkan device and swapchain lifecycle** (`src/gpu/vulkan/SDL_gpu_vulkan.c`, `src/gpu/xr/SDL_gpu_openxr.c`, `src/gpu/xr/SDL_openxrdyn.c`): Single OpenXR instance creation during device init, runtime minimum Vulkan API version negotiation, non-transitioning swapchain image wrapping, and safe teardown after session loss without re-enumerating swapchain images.

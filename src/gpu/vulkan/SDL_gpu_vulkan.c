@@ -5093,6 +5093,13 @@ static void VULKAN_DestroyDevice(
     renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
     renderer->vkDestroyInstance(renderer->instance, NULL);
 
+#ifdef HAVE_GPU_OPENXR
+    if (renderer->xr) {
+        renderer->xr->xrDestroyInstance(renderer->xrInstance);
+        SDL_free(renderer->xr);
+        SDL_OpenXR_UnloadLibrary();
+    }
+#endif
     SDL_DestroyProperties(renderer->props);
 
     SDL_free(renderer);
@@ -11966,9 +11973,7 @@ static Uint8 VULKAN_INTERNAL_CreateInstance(VulkanRenderer *renderer, VulkanFeat
     appInfo.applicationVersion = 0;
     appInfo.pEngineName = "SDLGPU";
     appInfo.engineVersion = SDL_VERSION;
-    appInfo.apiVersion = features->usesCustomVulkanOptions
-                             ? features->desiredApiVersion
-                             : VK_MAKE_VERSION(1, 0, 0);
+    appInfo.apiVersion = SDL_max(features->desiredApiVersion, renderer->minimumVkVersion);
 
     createFlags = 0;
 
@@ -12269,7 +12274,10 @@ static Uint8 VULKAN_INTERNAL_IsDeviceSuitable(
 {
     Uint32 queueFamilyCount, queueFamilyRank, queueFamilyBest;
     VkQueueFamilyProperties *queueProps;
-    bool supportsPresent;
+    bool requiresWindowPresent = true;
+#ifdef HAVE_GPU_OPENXR
+    requiresWindowPresent = renderer->xrInstance == XR_NULL_HANDLE;
+#endif
     VkPhysicalDeviceFeatures deviceFeatures;
     Uint32 i;
 
@@ -12319,12 +12327,8 @@ static Uint8 VULKAN_INTERNAL_IsDeviceSuitable(
     queueFamilyBest = 0;
     *queueFamilyIndex = SDL_MAX_UINT32;
     for (i = 0; i < queueFamilyCount; i += 1) {
-        supportsPresent = SDL_Vulkan_GetPresentationSupport(
-            renderer->instance,
-            physicalDevice,
-            i);
-        if (!supportsPresent ||
-            !(queueProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+        if (!(queueProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+            (requiresWindowPresent && !SDL_Vulkan_GetPresentationSupport(renderer->instance, physicalDevice, i))) {
             // Not a graphics family, ignore.
             continue;
         }
@@ -12430,7 +12434,10 @@ static Uint8 VULKAN_INTERNAL_DeterminePhysicalDevice(VulkanRenderer *renderer, V
                 renderer->physicalDevice,
                 &xrPhysicalDeviceExtensions,
                 &queueFamilyIndex)) {
-            SDL_LogError(SDL_LOG_CATEGORY_GPU, "The physical device chosen by the OpenXR runtime is not suitable");
+            VkPhysicalDeviceProperties properties;
+            renderer->vkGetPhysicalDeviceProperties(renderer->physicalDevice, &properties);
+            SDL_SetError("The runtime-selected Vulkan GPU '%s' lacks an SDL-required feature, extension or graphics queue", properties.deviceName);
+            SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", SDL_GetError());
             return 0;
         }
 
@@ -12764,12 +12771,7 @@ static void VULKAN_INTERNAL_LoadEntryPoints(void)
     // Required for MoltenVK support
     SDL_setenv_unsafe("MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE", "1", 1);
 
-    // Load Vulkan entry points
-    if (!SDL_Vulkan_LoadLibrary(NULL)) {
-        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan: SDL_Vulkan_LoadLibrary failed!");
-        return;
-    }
-
+    // PrepareDriver and CreateDevice already hold the Vulkan loader.
 #ifdef HAVE_GCC_DIAGNOSTIC_PRAGMA
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -12831,6 +12833,8 @@ static bool VULKAN_INTERNAL_PrepareVulkan(
 
     if (!VULKAN_INTERNAL_DeterminePhysicalDevice(renderer, features)) {
         SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan: Failed to determine a suitable physical device");
+        renderer->vkDestroyInstance(renderer->instance, NULL);
+        renderer->instance = VK_NULL_HANDLE;
         return false;
     }
     return true;
@@ -12848,6 +12852,7 @@ static bool VULKAN_INTERNAL_SearchForOpenXrGpuExtension(XrExtensionProperties *f
         return false;
 
     XrExtensionProperties *extension_properties = (XrExtensionProperties *)SDL_calloc(extension_count, sizeof(XrExtensionProperties));
+    if (!extension_properties) return false;
     for (i = 0; i < extension_count; i++)
         extension_properties[i].type = XR_TYPE_EXTENSION_PROPERTIES;
 
@@ -12919,77 +12924,12 @@ static bool VULKAN_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
     }
 
 #ifdef HAVE_GPU_OPENXR
-    XrResult xrResult;
-    XrInstancePfns *instancePfns = NULL;
-    XrInstance xrInstance = XR_NULL_HANDLE;
-    XrSystemId xrSystemId = XR_NULL_HANDLE;
-    bool xr = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN, false);
-
-#ifdef SDL_PLATFORM_ANDROID
-    /* On Android/Quest, don't test XR in PrepareDriver. The Quest OpenXR runtime
-     * can't handle having its instance created and destroyed during preparation
-     * and then recreated during device creation. Just return true for XR mode
-     * and let CreateDevice do the real work. */
-    if (xr) {
+    // XR selects the adapter when CreateDevice creates the actual instance.
+    if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN, false)) {
         SDL_Vulkan_UnloadLibrary();
         return true;
     }
 #endif
-
-    if (xr) {
-        if (!SDL_OpenXR_LoadLibrary()) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan: Failed to load OpenXR: %s", SDL_GetError());
-            SDL_Vulkan_UnloadLibrary();
-            return false;
-        }
-
-        XrExtensionProperties gpuExtension;
-        if (!VULKAN_INTERNAL_SearchForOpenXrGpuExtension(&gpuExtension)) {
-            SDL_SetError("Failed to find a suitable OpenXR GPU extension.");
-            SDL_Vulkan_UnloadLibrary();
-            SDL_OpenXR_UnloadLibrary();
-            return false;
-        }
-
-        const char *extensionName = gpuExtension.extensionName;
-        if ((xrResult = xrCreateInstance(&(XrInstanceCreateInfo){
-                 .type = XR_TYPE_INSTANCE_CREATE_INFO,
-                 .applicationInfo = {
-                     .apiVersion = SDL_GetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_VERSION_NUMBER, XR_API_VERSION_1_0),
-                     .applicationName = "SDL",
-                 },
-                 .enabledExtensionCount = 1,
-                 .enabledExtensionNames = &extensionName,
-             },
-                 &xrInstance)) != XR_SUCCESS) {
-            SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to create OpenXR instance");
-            SDL_Vulkan_UnloadLibrary();
-            SDL_OpenXR_UnloadLibrary();
-            return false;
-        }
-
-        instancePfns = SDL_OPENXR_LoadInstanceSymbols(xrInstance);
-        if (!instancePfns) {
-            SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to load needed OpenXR instance symbols");
-            SDL_Vulkan_UnloadLibrary();
-            SDL_OpenXR_UnloadLibrary();
-            return false;
-        }
-
-        if ((xrResult = instancePfns->xrGetSystem(xrInstance, &(XrSystemGetInfo){
-                                                                  .type = XR_TYPE_SYSTEM_GET_INFO,
-                                                                  .formFactor = (XrFormFactor)SDL_GetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_FORM_FACTOR_NUMBER, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY),
-                                                              },
-                 &xrSystemId)) != XR_SUCCESS) {
-            SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to get OpenXR system");
-            instancePfns->xrDestroyInstance(xrInstance);
-            SDL_Vulkan_UnloadLibrary();
-            SDL_OpenXR_UnloadLibrary();
-            SDL_free(instancePfns);
-            return false;
-        }
-    }
-#endif // HAVE_GPU_OPENXR
 
     renderer = (VulkanRenderer *)SDL_calloc(1, sizeof(*renderer));
     if (renderer) {
@@ -12999,42 +12939,10 @@ static bool VULKAN_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
         renderer->preferLowPower = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, false);
 
         renderer->minimumVkVersion = VK_API_VERSION_1_0;
-#ifdef HAVE_GPU_OPENXR
-        renderer->xrInstance = xrInstance;
-        renderer->xrSystemId = xrSystemId;
-
-        if (xr) {
-            XrVersion minimumVkVersionXr;
-            xrResult = VULKAN_INTERNAL_GetXrMinimumVulkanApiVersion(&minimumVkVersionXr, xrInstance, xrSystemId);
-            if (xrResult != XR_SUCCESS) {
-                SDL_SetError("Failed to get the minimum supported Vulkan API version.");
-                instancePfns->xrDestroyInstance(xrInstance);
-                SDL_Vulkan_UnloadLibrary();
-                SDL_OpenXR_UnloadLibrary();
-                SDL_free(instancePfns);
-                SDL_free(renderer);
-                return false;
-            }
-            renderer->minimumVkVersion = VK_MAKE_API_VERSION(
-                0,
-                XR_VERSION_MAJOR(minimumVkVersionXr),
-                XR_VERSION_MINOR(minimumVkVersionXr),
-                XR_VERSION_PATCH(minimumVkVersionXr));
-        }
-#endif // HAVE_GPU_OPENXR
-
         result = VULKAN_INTERNAL_PrepareVulkan(renderer, &features, props);
         if (result) {
             renderer->vkDestroyInstance(renderer->instance, NULL);
         }
-
-#ifdef HAVE_GPU_OPENXR
-        if (instancePfns) {
-            instancePfns->xrDestroyInstance(xrInstance);
-            SDL_free(instancePfns);
-            SDL_OpenXR_UnloadLibrary();
-        }
-#endif // HAVE_GPU_OPENXR
 
         SDL_free(renderer);
     }
@@ -13043,40 +12951,33 @@ static bool VULKAN_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
     return result;
 }
 
+#ifdef HAVE_GPU_OPENXR
+static void VULKAN_INTERNAL_FreeXRTextures(VulkanRenderer *renderer, VulkanTextureContainer **containers)
+{
+    if (containers) {
+        for (Uint32 i = 0; containers[i]; i++) {
+            VulkanTextureContainer *container = containers[i];
+            if (container->activeTexture) {
+                VULKAN_INTERNAL_DestroyTexture(renderer, container->activeTexture);
+            }
+            SDL_free(container->textures);
+            SDL_free(container->debugName);
+            SDL_free(container);
+        }
+        SDL_free(containers);
+    }
+}
+#endif
+
 static XrResult VULKAN_DestroyXRSwapchain(
     SDL_GPURenderer *driverData,
     XrSwapchain swapchain,
     SDL_GPUTexture **swapchainImages)
 {
 #ifdef HAVE_GPU_OPENXR
-    XrResult result;
     VulkanRenderer *renderer = (VulkanRenderer *)driverData;
-
     VULKAN_Wait(driverData);
-
-    Uint32 swapchainCount;
-    result = renderer->xr->xrEnumerateSwapchainImages(swapchain, 0, &swapchainCount, NULL);
-    if (result != XR_SUCCESS) {
-        return result;
-    }
-
-    // We always want to destroy the swapchain images, so don't early return if xrDestroySwapchain fails for some reason
-    for (Uint32 i = 0; i < swapchainCount; i++) {
-        VulkanTextureContainer *container = (VulkanTextureContainer *)swapchainImages[i];
-
-        if (!container->externallyManaged) {
-            SDL_SetError("Invalid GPU Texture handle.");
-            return XR_ERROR_HANDLE_INVALID;
-        }
-
-        VULKAN_INTERNAL_DestroyTexture(renderer, container->activeTexture);
-
-        // Free the container now that it's unused
-        SDL_free(container);
-    }
-
-    SDL_free(swapchainImages);
-
+    VULKAN_INTERNAL_FreeXRTextures(renderer, (VulkanTextureContainer **)swapchainImages);
     return renderer->xr->xrDestroySwapchain(swapchain);
 #else
     SDL_SetError("SDL not built with OpenXR support");
@@ -13128,12 +13029,16 @@ static SDL_GPUTextureFormat* VULKAN_GetXRSwapchainFormats(
     }
 
     SDL_GPUTextureFormat *retval = (SDL_GPUTextureFormat *)SDL_calloc((size_t)num_found_formats + 1, sizeof(SDL_GPUTextureFormat));
+    if (!retval) {
+        SDL_stack_free(sdl_formats);
+        return NULL;
+    }
     SDL_memcpy(retval, sdl_formats, sizeof(SDL_GPUTextureFormat) * num_found_formats); // Copy the translated formats
     retval[num_found_formats] = SDL_GPU_TEXTUREFORMAT_INVALID; // Add a termination for good measure
 
     *num_formats = num_found_formats;
 
-    SDL_stack_free(supported_formats);
+    SDL_stack_free(sdl_formats);
 
     return retval;
 #else
@@ -13156,6 +13061,15 @@ static XrResult VULKAN_CreateXRSwapchain(
     VulkanRenderer *renderer = (VulkanRenderer *)driverData;
 
     XrSwapchainCreateInfo createInfo = *oldCreateInfo;
+    XrSwapchainImageVulkan2KHR *swapchainImages = NULL;
+    VulkanTextureContainer **textureContainers = NULL;
+    *swapchain = XR_NULL_HANDLE;
+    *textures = NULL;
+    if (!(createInfo.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) || IsDepthFormat(format) ||
+        createInfo.sampleCount != 1 || createInfo.faceCount != 1) {
+        SDL_SetError("SDL Vulkan XR swapchains require single-sample 2D color targets");
+        return XR_ERROR_FEATURE_UNSUPPORTED;
+    }
     createInfo.format = SDLToVK_TextureFormat[format];
 
     result = renderer->xr->xrCreateSwapchain(session, &createInfo, swapchain);
@@ -13163,23 +13077,37 @@ static XrResult VULKAN_CreateXRSwapchain(
 
     Uint32 swapchainImageCount;
     result = renderer->xr->xrEnumerateSwapchainImages(*swapchain, 0, &swapchainImageCount, NULL);
-    if (result != XR_SUCCESS) return result;
+    if (result != XR_SUCCESS) goto fail;
+    if (!swapchainImageCount) {
+        result = XR_ERROR_RUNTIME_FAILURE;
+        goto fail;
+    }
 
-    XrSwapchainImageVulkan2KHR *swapchainImages = (XrSwapchainImageVulkan2KHR *)SDL_calloc(swapchainImageCount, sizeof(XrSwapchainImageVulkan2KHR));
+    swapchainImages = SDL_calloc(swapchainImageCount, sizeof(*swapchainImages));
+    if (!swapchainImages) goto out_of_memory;
     for (i = 0; i < swapchainImageCount; i++) swapchainImages[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
 
     result = renderer->xr->xrEnumerateSwapchainImages(*swapchain, swapchainImageCount, &swapchainImageCount, (XrSwapchainImageBaseHeader *)swapchainImages);
-    if (result != XR_SUCCESS) {
-        SDL_free(swapchainImages);
-        return result;
-    }
+    if (result != XR_SUCCESS) goto fail;
 
-    VulkanTextureContainer **textureContainers = (VulkanTextureContainer **)SDL_calloc(swapchainImageCount, sizeof(VulkanTextureContainer *));
+    // The sentinel lets destruction release all wrappers even if the session is lost.
+    textureContainers = SDL_calloc((size_t)swapchainImageCount + 1, sizeof(*textureContainers));
+    if (!textureContainers) goto out_of_memory;
 
     for (Uint32 idx = 0; idx < swapchainImageCount; idx++) {
         VkImage vkImage = swapchainImages[idx].image;
 
-        VulkanTexture *texture = SDL_calloc(1, sizeof(VulkanTexture));
+        VulkanTextureContainer *container = SDL_calloc(1, sizeof(*container));
+        if (!container) goto out_of_memory;
+        textureContainers[idx] = container;
+
+        VulkanTexture *texture = SDL_calloc(1, sizeof(*texture));
+        if (!texture) goto out_of_memory;
+        container->activeTexture = texture;
+        texture->container = container;
+        texture->levelCount = createInfo.mipCount;
+        texture->layerCount = createInfo.arraySize;
+        texture->type = createInfo.arraySize == 1 ? SDL_GPU_TEXTURETYPE_2D : SDL_GPU_TEXTURETYPE_2D_ARRAY;
 
         texture->swizzle = SwizzleForSDLFormat(format);
         texture->depth = 1;
@@ -13189,10 +13117,9 @@ static XrResult VULKAN_CreateXRSwapchain(
         texture->externallyManaged = true;
         texture->aspectFlags = VK_IMAGE_ASPECT_COLOR_BIT;
 
+        texture->subresources = SDL_calloc(createInfo.arraySize, createInfo.mipCount * sizeof(VulkanTextureSubresource));
+        if (!texture->subresources) goto out_of_memory;
         texture->subresourceCount = createInfo.arraySize * createInfo.mipCount;
-        texture->subresources = SDL_calloc(
-            texture->subresourceCount,
-            sizeof(VulkanTextureSubresource));
 
         for (i = 0; i < createInfo.arraySize; i += 1) {
             for (j = 0; j < createInfo.mipCount; j += 1) {
@@ -13201,22 +13128,19 @@ static XrResult VULKAN_CreateXRSwapchain(
                     i,
                     createInfo.mipCount);
 
-                if (createInfo.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) {
-                    texture->subresources[subresourceIndex].renderTargetViews = SDL_malloc(sizeof(VkImageView));
-
-                    if (!VULKAN_INTERNAL_CreateRenderTargetView(
-                            renderer,
-                            texture,
-                            i,
-                            j,
-                            SDLToVK_TextureFormat[format],
-                            texture->swizzle,
-                            &texture->subresources[subresourceIndex].renderTargetViews[0])) {
-                        VULKAN_INTERNAL_DestroyTexture(renderer, texture);
-                        SDL_SetError("Failed to create render target view");
-                        return XR_ERROR_RUNTIME_FAILURE;
-                    }
+                VkImageView view;
+                if (!VULKAN_INTERNAL_CreateRenderTargetView(renderer, texture, i, j,
+                        SDLToVK_TextureFormat[format], texture->swizzle, &view)) {
+                    result = XR_ERROR_RUNTIME_FAILURE;
+                    goto fail;
                 }
+                VkImageView *views = SDL_malloc(sizeof(*views));
+                if (!views) {
+                    renderer->vkDestroyImageView(renderer->logicalDevice, view, NULL);
+                    goto out_of_memory;
+                }
+                views[0] = view;
+                texture->subresources[subresourceIndex].renderTargetViews = views;
 
                 texture->subresources[subresourceIndex].parent = texture;
                 texture->subresources[subresourceIndex].layer = i;
@@ -13224,19 +13148,9 @@ static XrResult VULKAN_CreateXRSwapchain(
             }
         }
 
-        // Transition to the default barrier state
-        VulkanCommandBuffer *barrierCommandBuffer = (VulkanCommandBuffer *)VULKAN_AcquireCommandBuffer((SDL_GPURenderer *)renderer);
-        VULKAN_INTERNAL_TextureTransitionToDefaultUsage(
-            renderer,
-            barrierCommandBuffer,
-            VULKAN_TEXTURE_USAGE_MODE_UNINITIALIZED,
-            texture);
-        VULKAN_INTERNAL_TrackTexture(barrierCommandBuffer, texture);
-        VULKAN_Submit((SDL_GPUCommandBuffer *)barrierCommandBuffer);
-
-        textureContainers[idx] = SDL_malloc(sizeof(VulkanTextureContainer));
-        VulkanTextureContainer *container = textureContainers[idx];
-        SDL_zero(container->header.info);
+        // xrWaitSwapchainImage provides COLOR_ATTACHMENT_OPTIMAL, SDL's default
+        // for this target. Until that wait the runtime still owns the image.
+        container->header.info.type = texture->type;
         container->header.info.width = createInfo.width;
         container->header.info.height = createInfo.height;
         container->header.info.format = format;
@@ -13252,14 +13166,22 @@ static XrResult VULKAN_CreateXRSwapchain(
         container->textureCount = 1;
         container->textures = SDL_malloc(
             container->textureCapacity * sizeof(VulkanTexture *));
+        if (!container->textures) goto out_of_memory;
         container->textures[0] = container->activeTexture;
-        container->debugName = NULL;
     }
 
     *textures = (SDL_GPUTexture **)textureContainers;
-
     SDL_free(swapchainImages);
     return XR_SUCCESS;
+
+out_of_memory:
+    result = XR_ERROR_OUT_OF_MEMORY;
+fail:
+    VULKAN_INTERNAL_FreeXRTextures(renderer, textureContainers);
+    SDL_free(swapchainImages);
+    renderer->xr->xrDestroySwapchain(*swapchain);
+    *swapchain = XR_NULL_HANDLE;
+    return result;
 #else
     SDL_SetError("SDL not built with OpenXR support");
     return XR_ERROR_FUNCTION_UNSUPPORTED;
@@ -13351,14 +13273,13 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         }
 
         if (!SDL_OpenXR_LoadLibrary()) {
-            SDL_assert(!"This should have failed in PrepareDevice first!");
             SDL_free(renderer);
             SDL_Vulkan_UnloadLibrary();
             return NULL;
         }
 
         if (!VULKAN_INTERNAL_SearchForOpenXrGpuExtension(&gpuExtension)) {
-            SDL_LogDebug(SDL_LOG_CATEGORY_GPU, "Failed to find a compatible OpenXR vulkan extension");
+            SDL_SetError("The OpenXR runtime does not provide XR_KHR_vulkan_enable2");
             SDL_OpenXR_UnloadLibrary();
             SDL_free(renderer);
             SDL_Vulkan_UnloadLibrary();
@@ -13395,7 +13316,7 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
 #endif // HAVE_GPU_OPENXR
 
     if (!VULKAN_INTERNAL_PrepareVulkan(renderer, &features, props)) {
-        SET_STRING_ERROR("Failed to initialize Vulkan!");
+        if (!*SDL_GetError()) SDL_SetError("Failed to initialize Vulkan");
 #ifdef HAVE_GPU_OPENXR
         if (xr) {
             renderer->xr->xrDestroyInstance(*xrInstance);
@@ -13510,6 +13431,15 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
 
     if (!VULKAN_INTERNAL_CreateLogicalDevice(renderer, &features)) {
         SET_STRING_ERROR("Failed to create logical device!");
+        renderer->vkDestroyInstance(renderer->instance, NULL);
+#ifdef HAVE_GPU_OPENXR
+        if (renderer->xr) {
+            renderer->xr->xrDestroyInstance(renderer->xrInstance);
+            SDL_free(renderer->xr);
+            SDL_OpenXR_UnloadLibrary();
+        }
+#endif
+        SDL_DestroyProperties(renderer->props);
         SDL_free(renderer);
         SDL_Vulkan_UnloadLibrary();
         return NULL;

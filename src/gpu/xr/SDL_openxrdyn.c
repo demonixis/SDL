@@ -66,6 +66,7 @@ static openxrdynlib openxr_loader = { NULL };
 static void *OPENXR_GetSym(const char *fnname, bool *failed)
 {
     void *fn = SDL_LoadFunction(openxr_loader.lib, fnname);
+    if (!fn) *failed = true;
 
 #if DEBUG_DYNAMIC_OPENXR
     if (fn) {
@@ -157,6 +158,7 @@ static bool OPENXR_InitializeAndroidLoader(void)
     };
 
     result = initializeLoader((XrLoaderInitInfoBaseHeaderKHR *)&loaderInitInfo);
+    (*env)->DeleteLocalRef(env, activity);
     if (XR_FAILED(result)) {
         SDL_SetError("xrInitializeLoaderKHR failed with result %d", (int)result);
         return false;
@@ -385,6 +387,7 @@ XrInstancePfns *SDL_OPENXR_LoadInstanceSymbols(XrInstance instance)
     XrResult result;
 
     XrInstancePfns *pfns = SDL_calloc(1, sizeof(XrInstancePfns));
+    if (!pfns) return NULL;
 
 #define SDL_OPENXR_INSTANCE_SYM(name)                                                   \
     result = xrGetInstanceProcAddr(instance, #name, (PFN_xrVoidFunction *)&pfns->name); \
