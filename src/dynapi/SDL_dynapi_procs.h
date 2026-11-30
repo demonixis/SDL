@@ -1375,3 +1375,6 @@ SDL_DYNAPI_PROC(void,SDL_ResetGPUTimestampQueryPool,(SDL_GPUCommandBuffer *a,SDL
 SDL_DYNAPI_PROC(void,SDL_SetGPUNextPassTimestamps,(SDL_GPUCommandBuffer *a,SDL_GPUTimestampQueryPool *b,Uint32 c,Uint32 d),(a,b,c,d),)
 SDL_DYNAPI_PROC(void,SDL_WriteGPUTimestamp,(SDL_GPUCommandBuffer *a,SDL_GPUTimestampQueryPool *b,Uint32 c),(a,b,c),)
 SDL_DYNAPI_PROC(bool,SDL_GetGPUTimestampQueryResultsNS,(SDL_GPUDevice *a,SDL_GPUTimestampQueryPool *b,Uint32 c,Uint32 d,Uint64 *e),(a,b,c,d,e),return)
+SDL_DYNAPI_PROC(SDL_GPURenderPass*,SDL_BeginGPURenderPassEx,(SDL_GPUCommandBuffer *a,const SDL_GPURenderPassCreateInfo *b),(a,b),return)
+SDL_DYNAPI_PROC(void,SDL_SetGPUViewports,(SDL_GPURenderPass *a,const SDL_GPUViewport *b,Uint32 c),(a,b,c),)
+SDL_DYNAPI_PROC(void,SDL_SetGPUScissors,(SDL_GPURenderPass *a,const SDL_Rect *b,Uint32 c),(a,b,c),)

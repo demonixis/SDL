@@ -3750,6 +3750,11 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     D3D12Shader *vertShader = (D3D12Shader *)createinfo->vertex_shader;
     D3D12Shader *fragShader = (D3D12Shader *)createinfo->fragment_shader;
 
+    if (createinfo->target_info.view_mask != 0) {
+        SDL_SetError("Single-pass multiview is not yet supported on the D3D12 backend");
+        return NULL;
+    }
+
     if (renderer->debug_mode) {
         if (vertShader->stage != SDL_GPU_SHADERSTAGE_VERTEX) {
             SDL_assert_release(!"CreateGraphicsPipeline was passed a fragment shader for the vertex stage");
@@ -3849,6 +3854,7 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     pipeline->header.num_fragment_storage_textures = fragShader->numStorageTextures;
     pipeline->header.num_fragment_storage_buffers = fragShader->numStorageBuffers;
     pipeline->header.num_fragment_uniform_buffers = fragShader->numUniformBuffers;
+    pipeline->header.view_mask = 0;
 
     SDL_SetAtomicInt(&pipeline->referenceCount, 0);
 
@@ -4731,6 +4737,27 @@ static void D3D12_SetViewport(
     ID3D12GraphicsCommandList_RSSetViewports(d3d12CommandBuffer->graphicsCommandList, 1, &d3d12Viewport);
 }
 
+static void D3D12_SetViewports(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUViewport *viewports,
+    Uint32 numViewports)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12_VIEWPORT d3d12Viewports[MAX_VIEWPORT_COUNT];
+    const Uint32 count = SDL_min(numViewports, (Uint32)MAX_VIEWPORT_COUNT);
+
+    for (Uint32 i = 0; i < count; i += 1) {
+        d3d12Viewports[i].TopLeftX = viewports[i].x;
+        d3d12Viewports[i].TopLeftY = viewports[i].y;
+        d3d12Viewports[i].Width = viewports[i].w;
+        d3d12Viewports[i].Height = viewports[i].h;
+        d3d12Viewports[i].MinDepth = viewports[i].min_depth;
+        d3d12Viewports[i].MaxDepth = viewports[i].max_depth;
+    }
+
+    ID3D12GraphicsCommandList_RSSetViewports(d3d12CommandBuffer->graphicsCommandList, count, d3d12Viewports);
+}
+
 static void D3D12_SetScissor(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_Rect *scissor)
@@ -4742,6 +4769,25 @@ static void D3D12_SetScissor(
     scissorRect.right = scissor->x + scissor->w;
     scissorRect.bottom = scissor->y + scissor->h;
     ID3D12GraphicsCommandList_RSSetScissorRects(d3d12CommandBuffer->graphicsCommandList, 1, &scissorRect);
+}
+
+static void D3D12_SetScissors(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_Rect *scissors,
+    Uint32 numScissors)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12_RECT scissorRects[MAX_VIEWPORT_COUNT];
+    const Uint32 count = SDL_min(numScissors, (Uint32)MAX_VIEWPORT_COUNT);
+
+    for (Uint32 i = 0; i < count; i += 1) {
+        scissorRects[i].left = scissors[i].x;
+        scissorRects[i].top = scissors[i].y;
+        scissorRects[i].right = scissors[i].x + scissors[i].w;
+        scissorRects[i].bottom = scissors[i].y + scissors[i].h;
+    }
+
+    ID3D12GraphicsCommandList_RSSetScissorRects(d3d12CommandBuffer->graphicsCommandList, count, scissorRects);
 }
 
 static void D3D12_SetBlendConstants(
@@ -5095,6 +5141,23 @@ static void D3D12_BeginRenderPass(
     D3D12_SetBlendConstants(
         commandBuffer,
         blendConstants);
+}
+
+static bool D3D12_BeginRenderPassEx(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPURenderPassCreateInfo *createinfo)
+{
+    if (createinfo->view_mask != 0) {
+        SDL_SetError("Single-pass multiview is not yet supported on the D3D12 backend");
+        return false;
+    }
+
+    D3D12_BeginRenderPass(
+        commandBuffer,
+        createinfo->color_target_infos,
+        createinfo->num_color_targets,
+        createinfo->depth_stencil_target_info);
+    return true;
 }
 
 static void D3D12_INTERNAL_TrackUniformBuffer(
@@ -10588,6 +10651,18 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
             renderer->timestampFrequency > 0);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER,
+            0);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN,
+            false);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
+            MAX_VIEWPORT_COUNT);
     }
 
     // Create indirect command signatures

@@ -1340,3 +1340,6 @@ _SDL_ResetGPUTimestampQueryPool
 _SDL_SetGPUNextPassTimestamps
 _SDL_WriteGPUTimestamp
 _SDL_GetGPUTimestampQueryResultsNS
+_SDL_BeginGPURenderPassEx
+_SDL_SetGPUViewports
+_SDL_SetGPUScissors

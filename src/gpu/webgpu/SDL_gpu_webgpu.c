@@ -1459,6 +1459,18 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
         false);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER,
+        0);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN,
+        false);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
+        1);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -4862,9 +4874,33 @@ static void WEBGPU_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SD
     SDL_free(depthStencilAttachment);
 }
 
+static bool WEBGPU_BeginRenderPassEx(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPURenderPassCreateInfo *createinfo)
+{
+    if (createinfo->view_mask != 0) {
+        SDL_SetError("Single-pass multiview is not supported by the WebGPU backend");
+        return false;
+    }
+
+    WEBGPU_BeginRenderPass(
+        commandBuffer,
+        createinfo->color_target_infos,
+        createinfo->num_color_targets,
+        createinfo->depth_stencil_target_info);
+    return true;
+}
+
 static void WEBGPU_SetViewport(SDL_GPUCommandBuffer *renderPass, const SDL_GPUViewport *viewport)
 {
     wgpuRenderPassEncoderSetViewport(((WebGPUCommandBuffer *)renderPass)->renderPassEncoder, viewport->x, viewport->y, viewport->w, viewport->h, viewport->min_depth, viewport->max_depth);
+}
+
+static void WEBGPU_SetViewports(SDL_GPUCommandBuffer *renderPass, const SDL_GPUViewport *viewports, Uint32 numViewports)
+{
+    if (numViewports > 0) {
+        WEBGPU_SetViewport(renderPass, &viewports[0]);
+    }
 }
 
 static void WEBGPU_PushVertexUniformData(SDL_GPUCommandBuffer *commandBuffer, Uint32 slotIndex, const void *data, Uint32 length)
@@ -4958,6 +4994,13 @@ static void WEBGPU_SetScissor(SDL_GPUCommandBuffer *commandBuffer, const SDL_Rec
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "Attempting to use a scissor of size (%u, %u) with a "
                                            "smaller render target of size (%u, %u)! This is disallowed by the WebGPU spec.",
                      scissor->w, scissor->h, ((WebGPUCommandBuffer *)commandBuffer)->smallestColorTargetW, ((WebGPUCommandBuffer *)commandBuffer)->smallestColorTargetH);
+    }
+}
+
+static void WEBGPU_SetScissors(SDL_GPUCommandBuffer *commandBuffer, const SDL_Rect *scissors, Uint32 numScissors)
+{
+    if (numScissors > 0) {
+        WEBGPU_SetScissor(commandBuffer, &scissors[0]);
     }
 }
 

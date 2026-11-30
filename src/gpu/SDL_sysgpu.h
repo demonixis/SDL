@@ -38,6 +38,7 @@
 #define MAX_VERTEX_BUFFERS             16
 #define MAX_VERTEX_ATTRIBUTES          16
 #define MAX_COLOR_TARGET_BINDINGS      8
+#define MAX_VIEWPORT_COUNT             16
 #define MAX_PRESENT_COUNT              16
 #define MAX_FRAMES_IN_FLIGHT           3
 
@@ -84,6 +85,7 @@ typedef struct RenderPass
     // Store this for SDL_gpu.c's debug layer
     Uint32 max_viewport_width;
     Uint32 max_viewport_height;
+    Uint32 view_mask;
 } RenderPass;
 
 typedef struct CommandBufferCommonHeader
@@ -121,6 +123,8 @@ typedef struct GraphicsPipelineCommonHeader
     Uint32 num_fragment_storage_textures;
     Uint32 num_fragment_storage_buffers;
     Uint32 num_fragment_uniform_buffers;
+
+    Uint32 view_mask;
 } GraphicsPipelineCommonHeader;
 
 typedef struct ComputePipelineCommonHeader
@@ -619,6 +623,29 @@ static inline Uint32 BytesPerRow(
     return blocksPerRow * SDL_GPUTextureFormatTexelBlockSize(format);
 }
 
+static inline Uint32 SDL_GPU_ViewMaskRequiredLayers(Uint32 view_mask)
+{
+    if (view_mask == 0) {
+        return 1;
+    }
+    Uint32 layers = 0;
+    while (view_mask != 0) {
+        view_mask >>= 1;
+        layers += 1;
+    }
+    return layers;
+}
+
+static inline Uint32 SDL_GPU_ViewMaskViewCount(Uint32 view_mask)
+{
+    Uint32 count = 0;
+    while (view_mask != 0) {
+        count += (view_mask & 1u);
+        view_mask >>= 1;
+    }
+    return count;
+}
+
 // Internal Macros
 
 #define EXPAND_ARRAY_IF_NEEDED(arr, elementType, newCount, capacity, newCapacity) \
@@ -804,6 +831,10 @@ struct SDL_GPUDevice
         Uint32 numColorTargets,
         const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo);
 
+    bool (*BeginRenderPassEx)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        const SDL_GPURenderPassCreateInfo *createinfo);
+
     void (*BindGraphicsPipeline)(
         SDL_GPUCommandBuffer *commandBuffer,
         SDL_GPUGraphicsPipeline *graphicsPipeline);
@@ -812,9 +843,19 @@ struct SDL_GPUDevice
         SDL_GPUCommandBuffer *commandBuffer,
         const SDL_GPUViewport *viewport);
 
+    void (*SetViewports)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        const SDL_GPUViewport *viewports,
+        Uint32 numViewports);
+
     void (*SetScissor)(
         SDL_GPUCommandBuffer *commandBuffer,
         const SDL_Rect *scissor);
+
+    void (*SetScissors)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        const SDL_Rect *scissors,
+        Uint32 numScissors);
 
     void (*SetBlendConstants)(
         SDL_GPUCommandBuffer *commandBuffer,
@@ -1200,6 +1241,9 @@ struct SDL_GPUDevice
     bool supports_draw_indirect_count;
     bool supports_timestamp_queries;
     bool supports_standalone_timestamps;
+    Uint32 max_multiview_views;
+    bool supports_multiview_msaa;
+    Uint32 max_viewports;
 };
 
 #define ASSIGN_DRIVER_FUNC(func, name) \
@@ -1232,9 +1276,12 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(ReleaseComputePipeline, name)        \
     ASSIGN_DRIVER_FUNC(ReleaseGraphicsPipeline, name)       \
     ASSIGN_DRIVER_FUNC(BeginRenderPass, name)               \
+    ASSIGN_DRIVER_FUNC(BeginRenderPassEx, name)             \
     ASSIGN_DRIVER_FUNC(BindGraphicsPipeline, name)          \
     ASSIGN_DRIVER_FUNC(SetViewport, name)                   \
+    ASSIGN_DRIVER_FUNC(SetViewports, name)                  \
     ASSIGN_DRIVER_FUNC(SetScissor, name)                    \
+    ASSIGN_DRIVER_FUNC(SetScissors, name)                   \
     ASSIGN_DRIVER_FUNC(SetBlendConstants, name)             \
     ASSIGN_DRIVER_FUNC(SetStencilReference, name)           \
     ASSIGN_DRIVER_FUNC(BindVertexBuffers, name)             \

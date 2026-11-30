@@ -84,7 +84,7 @@ static SDL_GPURenderPass *AF_VulkanBeginFoveated(SDL_GPUCommandBuffer *commands,
                                          SDL_BeginGPURenderPass(commands, colors, count, depth);
     if (!pass) {
         cmd->foveationMap = NULL;
-    } else if (!cmd->multiviewStarted) {
+    } else if (!cmd->renderPassStarted) {
         SDL_EndGPURenderPass(pass);
         return NULL;
     }

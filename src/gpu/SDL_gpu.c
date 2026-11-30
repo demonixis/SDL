@@ -769,6 +769,22 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
                 deviceProps,
                 SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
                 false);
+            {
+                Sint64 maxMultiviewViews = SDL_GetNumberProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER,
+                    0);
+                result->max_multiview_views = (maxMultiviewViews > 0) ? (Uint32)SDL_min(maxMultiviewViews, (Sint64)32) : 0;
+                result->supports_multiview_msaa = SDL_GetBooleanProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN,
+                    false);
+                Sint64 maxViewports = SDL_GetNumberProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
+                    1);
+                result->max_viewports = (maxViewports > 0) ? (Uint32)SDL_min(maxViewports, (Sint64)MAX_VIEWPORT_COUNT) : 1;
+            }
         }
     }
     return result;
@@ -1220,6 +1236,24 @@ SDL_GPUGraphicsPipeline *SDL_CreateGPUGraphicsPipeline(
         }
     }
 
+    if (graphicsPipelineCreateInfo->target_info.view_mask != 0) {
+        const Uint32 requiredLayers = SDL_GPU_ViewMaskRequiredLayers(graphicsPipelineCreateInfo->target_info.view_mask);
+        if (device->max_multiview_views == 0) {
+            SDL_SetError("Single-pass multiview is not supported by this GPU device");
+            return NULL;
+        }
+        if (requiredLayers > device->max_multiview_views) {
+            SDL_SetError("Graphics pipeline view_mask requires %u views, but device supports at most %u",
+                         requiredLayers, device->max_multiview_views);
+            return NULL;
+        }
+        if (graphicsPipelineCreateInfo->multisample_state.sample_count > SDL_GPU_SAMPLECOUNT_1 &&
+            !device->supports_multiview_msaa) {
+            SDL_SetError("Multisampled single-pass multiview is not supported by this GPU device");
+            return NULL;
+        }
+    }
+
     return device->CreateGraphicsPipeline(
         device->driverData,
         graphicsPipelineCreateInfo);
@@ -1428,8 +1462,9 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
         } else {
             if (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY) {
                 // Array Texture Validation
-                if (createinfo->sample_count > SDL_GPU_SAMPLECOUNT_1 && !AF_SupportsMultiviewMSAA(device)) {
-                    SDL_assert_release(!"Multisampled arrays require Vulkan multiview array support");
+                if (createinfo->sample_count > SDL_GPU_SAMPLECOUNT_1 &&
+                    !device->supports_multiview_msaa && !AF_SupportsMultiviewMSAA(device)) {
+                    SDL_assert_release(!"Multisampled 2D array textures require multiview MSAA support");
                     failed = true;
                 }
             }
@@ -1457,6 +1492,13 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
             SDL_SetError("Invalid usage or mip level count for transient texture");
             return NULL;
         }
+    }
+
+    if (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
+        createinfo->sample_count > SDL_GPU_SAMPLECOUNT_1 &&
+        !device->supports_multiview_msaa && !AF_SupportsMultiviewMSAA(device)) {
+        SDL_SetError("Multisampled 2D array textures are not supported by this GPU device");
+        return NULL;
     }
 
     return device->CreateTexture(
@@ -1768,6 +1810,7 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
     if (device->debug_mode) {
         commandBufferHeader->render_pass.in_progress = false;
         commandBufferHeader->render_pass.graphics_pipeline = NULL;
+        commandBufferHeader->render_pass.view_mask = 0;
         commandBufferHeader->compute_pass.in_progress = false;
         commandBufferHeader->compute_pass.compute_pipeline = NULL;
         commandBufferHeader->copy_pass.in_progress = false;
@@ -1903,13 +1946,16 @@ void SDL_PushGPUComputeUniformData(
 
 // Render Pass
 
-SDL_GPURenderPass *SDL_BeginGPURenderPass(
+static SDL_GPURenderPass *SDL_BeginGPURenderPassInternal(
     SDL_GPUCommandBuffer *command_buffer,
     const SDL_GPUColorTargetInfo *color_target_infos,
     Uint32 num_color_targets,
-    const SDL_GPUDepthStencilTargetInfo *depth_stencil_target_info)
+    const SDL_GPUDepthStencilTargetInfo *depth_stencil_target_info,
+    const SDL_GPURenderPassCreateInfo *createinfo)
 {
     CommandBufferCommonHeader *commandBufferHeader;
+    const Uint32 view_mask = createinfo ? createinfo->view_mask : 0;
+    const Uint32 required_layers = SDL_GPU_ViewMaskRequiredLayers(view_mask);
 
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
@@ -1923,6 +1969,96 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
     CHECK_PARAM(num_color_targets > MAX_COLOR_TARGET_BINDINGS) {
         SDL_SetError("num_color_targets exceeds MAX_COLOR_TARGET_BINDINGS");
         return NULL;
+    }
+
+    if (view_mask != 0) {
+        if (COMMAND_BUFFER_DEVICE->max_multiview_views == 0) {
+            SDL_SetError("Single-pass multiview is not supported by this GPU device");
+            return NULL;
+        }
+        if (required_layers > COMMAND_BUFFER_DEVICE->max_multiview_views) {
+            SDL_SetError("Render pass view_mask requires %u views, but device supports at most %u",
+                         required_layers, COMMAND_BUFFER_DEVICE->max_multiview_views);
+            return NULL;
+        }
+        if (num_color_targets == 0 && depth_stencil_target_info == NULL) {
+            SDL_SetError("Multiview render pass requires at least one color or depth-stencil target");
+            return NULL;
+        }
+        for (Uint32 i = 0; i < num_color_targets; i += 1) {
+            if (color_target_infos[i].texture == NULL) {
+                SDL_InvalidParamError("color_target_infos[i].texture");
+                return NULL;
+            }
+            TextureCommonHeader *textureHeader = (TextureCommonHeader *)color_target_infos[i].texture;
+            if (textureHeader->info.type == SDL_GPU_TEXTURETYPE_3D) {
+                SDL_SetError("Multiview color target cannot be a 3D texture");
+                return NULL;
+            }
+            if (!(textureHeader->info.usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)) {
+                SDL_SetError("Multiview color target must have COLOR_TARGET usage");
+                return NULL;
+            }
+            if (textureHeader->info.sample_count > SDL_GPU_SAMPLECOUNT_1 &&
+                !COMMAND_BUFFER_DEVICE->supports_multiview_msaa) {
+                SDL_SetError("Multisampled single-pass multiview is not supported by this GPU device");
+                return NULL;
+            }
+            if (color_target_infos[i].mip_level >= textureHeader->info.num_levels ||
+                color_target_infos[i].layer_or_depth_plane > textureHeader->info.layer_count_or_depth ||
+                required_layers > textureHeader->info.layer_count_or_depth - color_target_infos[i].layer_or_depth_plane) {
+                SDL_SetError("Multiview color target does not have enough array layers for view_mask");
+                return NULL;
+            }
+            if (color_target_infos[i].store_op == SDL_GPU_STOREOP_RESOLVE ||
+                color_target_infos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
+                if (color_target_infos[i].resolve_texture == NULL) {
+                    SDL_InvalidParamError("color_target_infos[i].resolve_texture");
+                    return NULL;
+                }
+                TextureCommonHeader *resolveHeader = (TextureCommonHeader *)color_target_infos[i].resolve_texture;
+                if (resolveHeader->info.type == SDL_GPU_TEXTURETYPE_3D) {
+                    SDL_SetError("Multiview resolve target cannot be a 3D texture");
+                    return NULL;
+                }
+                if (!(resolveHeader->info.usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)) {
+                    SDL_SetError("Multiview resolve target must have COLOR_TARGET usage");
+                    return NULL;
+                }
+                if (color_target_infos[i].resolve_mip_level >= resolveHeader->info.num_levels ||
+                    color_target_infos[i].resolve_layer > resolveHeader->info.layer_count_or_depth ||
+                    required_layers > resolveHeader->info.layer_count_or_depth - color_target_infos[i].resolve_layer) {
+                    SDL_SetError("Multiview resolve target does not have enough array layers for view_mask");
+                    return NULL;
+                }
+            }
+        }
+        if (depth_stencil_target_info != NULL) {
+            if (depth_stencil_target_info->texture == NULL) {
+                SDL_InvalidParamError("depth_stencil_target_info->texture");
+                return NULL;
+            }
+            TextureCommonHeader *depthHeader = (TextureCommonHeader *)depth_stencil_target_info->texture;
+            if (depthHeader->info.type == SDL_GPU_TEXTURETYPE_3D) {
+                SDL_SetError("Multiview depth-stencil target cannot be a 3D texture");
+                return NULL;
+            }
+            if (!(depthHeader->info.usage & SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+                SDL_SetError("Multiview depth-stencil target must have DEPTH_STENCIL_TARGET usage");
+                return NULL;
+            }
+            if (depthHeader->info.sample_count > SDL_GPU_SAMPLECOUNT_1 &&
+                !COMMAND_BUFFER_DEVICE->supports_multiview_msaa) {
+                SDL_SetError("Multisampled single-pass multiview is not supported by this GPU device");
+                return NULL;
+            }
+            if (depth_stencil_target_info->mip_level >= depthHeader->info.num_levels ||
+                depth_stencil_target_info->layer > depthHeader->info.layer_count_or_depth ||
+                required_layers > depthHeader->info.layer_count_or_depth - depth_stencil_target_info->layer) {
+                SDL_SetError("Multiview depth-stencil target does not have enough array layers for view_mask");
+                return NULL;
+            }
+        }
     }
 
     if (COMMAND_BUFFER_DEVICE->debug_mode) {
@@ -2042,16 +2178,23 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
         }
     }
 
-    COMMAND_BUFFER_DEVICE->BeginRenderPass(
-        command_buffer,
-        color_target_infos,
-        num_color_targets,
-        depth_stencil_target_info);
+    if (createinfo != NULL) {
+        if (!COMMAND_BUFFER_DEVICE->BeginRenderPassEx(command_buffer, createinfo)) {
+            return NULL;
+        }
+    } else {
+        COMMAND_BUFFER_DEVICE->BeginRenderPass(
+            command_buffer,
+            color_target_infos,
+            num_color_targets,
+            depth_stencil_target_info);
+    }
 
     commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
     if (COMMAND_BUFFER_DEVICE->debug_mode) {
         commandBufferHeader->render_pass.in_progress = true;
+        commandBufferHeader->render_pass.view_mask = view_mask;
         commandBufferHeader->render_pass.max_viewport_width = SDL_MAX_UINT32;
         commandBufferHeader->render_pass.max_viewport_height = SDL_MAX_UINT32;
 
@@ -2077,6 +2220,37 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
     return (SDL_GPURenderPass *)&(commandBufferHeader->render_pass);
 }
 
+SDL_GPURenderPass *SDL_BeginGPURenderPass(
+    SDL_GPUCommandBuffer *command_buffer,
+    const SDL_GPUColorTargetInfo *color_target_infos,
+    Uint32 num_color_targets,
+    const SDL_GPUDepthStencilTargetInfo *depth_stencil_target_info)
+{
+    return SDL_BeginGPURenderPassInternal(
+        command_buffer,
+        color_target_infos,
+        num_color_targets,
+        depth_stencil_target_info,
+        NULL);
+}
+
+SDL_GPURenderPass *SDL_BeginGPURenderPassEx(
+    SDL_GPUCommandBuffer *command_buffer,
+    const SDL_GPURenderPassCreateInfo *createinfo)
+{
+    CHECK_PARAM(createinfo == NULL) {
+        SDL_InvalidParamError("createinfo");
+        return NULL;
+    }
+
+    return SDL_BeginGPURenderPassInternal(
+        command_buffer,
+        createinfo->color_target_infos,
+        createinfo->num_color_targets,
+        createinfo->depth_stencil_target_info,
+        createinfo);
+}
+
 void SDL_BindGPUGraphicsPipeline(
     SDL_GPURenderPass *render_pass,
     SDL_GPUGraphicsPipeline *graphics_pipeline)
@@ -2088,6 +2262,17 @@ void SDL_BindGPUGraphicsPipeline(
     CHECK_PARAM(graphics_pipeline == NULL) {
         SDL_InvalidParamError("graphics_pipeline");
         return;
+    }
+
+    if (RENDERPASS_DEVICE->debug_mode) {
+        CHECK_RENDERPASS
+
+        RenderPass *pass = (RenderPass *)render_pass;
+        GraphicsPipelineCommonHeader *pipelineHeader = (GraphicsPipelineCommonHeader *)graphics_pipeline;
+        if (pipelineHeader->view_mask != pass->view_mask) {
+            SDL_assert_release(!"Graphics pipeline view_mask does not match the active render pass view_mask!");
+            return;
+        }
     }
 
     RENDERPASS_DEVICE->BindGraphicsPipeline(
@@ -2129,6 +2314,43 @@ void SDL_SetGPUViewport(
         viewport);
 }
 
+void SDL_SetGPUViewports(
+    SDL_GPURenderPass *render_pass,
+    const SDL_GPUViewport *viewports,
+    Uint32 num_viewports)
+{
+    CHECK_PARAM(render_pass == NULL) {
+        SDL_InvalidParamError("render_pass");
+        return;
+    }
+    CHECK_PARAM(viewports == NULL) {
+        SDL_InvalidParamError("viewports");
+        return;
+    }
+    CHECK_PARAM(num_viewports == 0 || num_viewports > RENDERPASS_DEVICE->max_viewports) {
+        SDL_InvalidParamError("num_viewports");
+        return;
+    }
+
+    if (RENDERPASS_DEVICE->debug_mode) {
+        CHECK_RENDERPASS
+
+        RenderPass *pass = (RenderPass *)render_pass;
+        for (Uint32 i = 0; i < num_viewports; i += 1) {
+            if (((viewports[i].x + viewports[i].w) > pass->max_viewport_width) ||
+                ((viewports[i].y + viewports[i].h) > pass->max_viewport_height)) {
+                SDL_assert_release(!"Viewport size exceeds current render target dimensions");
+                return;
+            }
+        }
+    }
+
+    RENDERPASS_DEVICE->SetViewports(
+        RENDERPASS_COMMAND_BUFFER,
+        viewports,
+        num_viewports);
+}
+
 void SDL_SetGPUScissor(
     SDL_GPURenderPass *render_pass,
     const SDL_Rect *scissor)
@@ -2156,6 +2378,43 @@ void SDL_SetGPUScissor(
     RENDERPASS_DEVICE->SetScissor(
         RENDERPASS_COMMAND_BUFFER,
         scissor);
+}
+
+void SDL_SetGPUScissors(
+    SDL_GPURenderPass *render_pass,
+    const SDL_Rect *scissors,
+    Uint32 num_scissors)
+{
+    CHECK_PARAM(render_pass == NULL) {
+        SDL_InvalidParamError("render_pass");
+        return;
+    }
+    CHECK_PARAM(scissors == NULL) {
+        SDL_InvalidParamError("scissors");
+        return;
+    }
+    CHECK_PARAM(num_scissors == 0 || num_scissors > RENDERPASS_DEVICE->max_viewports) {
+        SDL_InvalidParamError("num_scissors");
+        return;
+    }
+
+    if (RENDERPASS_DEVICE->debug_mode) {
+        CHECK_RENDERPASS
+
+        RenderPass *pass = (RenderPass *)render_pass;
+        for (Uint32 i = 0; i < num_scissors; i += 1) {
+            if (((Uint32)(scissors[i].x + scissors[i].w) > pass->max_viewport_width) ||
+                ((Uint32)(scissors[i].y + scissors[i].h) > pass->max_viewport_height)) {
+                SDL_assert_release(!"Scissor rectangle size exceeds current render target dimensions");
+                return;
+            }
+        }
+    }
+
+    RENDERPASS_DEVICE->SetScissors(
+        RENDERPASS_COMMAND_BUFFER,
+        scissors,
+        num_scissors);
 }
 
 void SDL_SetGPUBlendConstants(
@@ -2721,6 +2980,7 @@ void SDL_EndGPURenderPass(
 
     if (RENDERPASS_DEVICE->debug_mode) {
         commandBufferCommonHeader->render_pass.in_progress = false;
+        commandBufferCommonHeader->render_pass.view_mask = 0;
         for (Uint32 i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1)
         {
             commandBufferCommonHeader->render_pass.color_targets[i] = NULL;

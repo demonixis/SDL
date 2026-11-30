@@ -2032,6 +2032,7 @@ typedef struct SDL_GPUGraphicsPipelineTargetInfo
     Uint8 padding1;
     Uint8 padding2;
     Uint8 padding3;
+    Uint32 view_mask;                                                /**< Bitmask of views rendered by this pipeline in a single-pass multiview render pass, or 0 for standard single-view rendering. */
 } SDL_GPUGraphicsPipelineTargetInfo;
 
 /**
@@ -2202,6 +2203,31 @@ typedef struct SDL_GPUDepthStencilTargetInfo
     Uint8 mip_level;                       /**< The mip level to use as the depth stencil target. */
     Uint8 layer;                           /**< The layer index to use as the depth stencil target. */
 } SDL_GPUDepthStencilTargetInfo;
+
+/**
+ * A structure specifying the parameters of a render pass begun with
+ * SDL_BeginGPURenderPassEx.
+ *
+ * When `view_mask` is non-zero, the render pass executes in single-pass
+ * multiview mode across the views selected by set bits of `view_mask`. Every
+ * color, resolve, and depth-stencil attachment must be a non-3D texture with
+ * enough array layers starting at its specified base layer to cover the
+ * highest set bit in `view_mask`.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_BeginGPURenderPassEx
+ * \sa SDL_GPUColorTargetInfo
+ * \sa SDL_GPUDepthStencilTargetInfo
+ */
+typedef struct SDL_GPURenderPassCreateInfo
+{
+    const SDL_GPUColorTargetInfo *color_target_infos;                /**< An array of texture subresources with corresponding clear values and load/store ops. */
+    Uint32 num_color_targets;                                        /**< The number of color targets in the color_target_infos array. */
+    const SDL_GPUDepthStencilTargetInfo *depth_stencil_target_info;  /**< A texture subresource with corresponding clear value and load/store ops, may be NULL. */
+    Uint32 view_mask;                                                /**< Bitmask of views to render in a single-pass multiview render pass, or 0 for standard single-view rendering. */
+    SDL_PropertiesID props;                                          /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
+} SDL_GPURenderPassCreateInfo;
 
 /**
  * A structure containing parameters for a blit command.
@@ -2744,6 +2770,18 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * GPUs; false on tile-based Metal GPUs where only pass-boundary timestamps
  * via SDL_SetGPUNextPassTimestamps() are available).
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER`: Maximum number of
+ * views supported in a single-pass multiview render pass via
+ * SDL_BeginGPURenderPassEx() (0 when single-pass multiview is unsupported).
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN`: True if multisampled 2D
+ * array textures can be used as render targets in single-pass multiview render
+ * passes.
+ *
+ * `SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER`: Maximum number of viewports
+ * and scissor rectangles that can be bound simultaneously via
+ * SDL_SetGPUViewports() and SDL_SetGPUScissors() (at least 1).
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -2765,6 +2803,9 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN "SDL.gpu.device.cap.command_buffer_timing"
 #define SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN     "SDL.gpu.device.cap.timestamp_queries"
 #define SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN "SDL.gpu.device.cap.standalone_timestamps"
+#define SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER    "SDL.gpu.device.cap.multiview_max_views"
+#define SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN        "SDL.gpu.device.cap.multiview_msaa"
+#define SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER          "SDL.gpu.device.cap.max_viewports"
 
 /**
  * Retrieves serialized binary pipeline cache data from a GPU device.
@@ -3918,6 +3959,40 @@ extern SDL_DECLSPEC SDL_GPURenderPass * SDLCALL SDL_BeginGPURenderPass(
     const SDL_GPUDepthStencilTargetInfo *depth_stencil_target_info);
 
 /**
+ * Begins a render pass on a command buffer with extended parameters such as
+ * single-pass multiview rendering.
+ *
+ * When `createinfo->view_mask` is 0, this behaves identically to
+ * SDL_BeginGPURenderPass(). When `createinfo->view_mask` is non-zero, each
+ * draw call and clear executes across all views whose bit is set in
+ * `view_mask`, targeting consecutive array layers of each color, resolve, and
+ * depth-stencil attachment starting at each target's specified base layer.
+ *
+ * Graphics pipelines bound inside a multiview render pass must be created with
+ * a matching `target_info.view_mask`. Check
+ * `SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER` and
+ * `SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN` via
+ * SDL_GetGPUDeviceProperties() before using non-zero view masks.
+ *
+ * \param command_buffer a command buffer.
+ * \param createinfo a struct describing the render pass attachments and
+ *                   options.
+ * \returns a render pass handle, or NULL on failure; call SDL_GetError() for
+ *          more information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_BeginGPURenderPass
+ * \sa SDL_EndGPURenderPass
+ * \sa SDL_GPURenderPassCreateInfo
+ * \sa SDL_SetGPUViewports
+ * \sa SDL_SetGPUScissors
+ */
+extern SDL_DECLSPEC SDL_GPURenderPass * SDLCALL SDL_BeginGPURenderPassEx(
+    SDL_GPUCommandBuffer *command_buffer,
+    const SDL_GPURenderPassCreateInfo *createinfo);
+
+/**
  * Binds a graphics pipeline on a render pass to be used in rendering.
  *
  * A graphics pipeline must be bound before making any draw calls.
@@ -3938,10 +4013,33 @@ extern SDL_DECLSPEC void SDLCALL SDL_BindGPUGraphicsPipeline(
  * \param viewport the viewport to set.
  *
  * \since This function is available since SDL 3.2.0.
+ *
+ * \sa SDL_SetGPUViewports
  */
 extern SDL_DECLSPEC void SDLCALL SDL_SetGPUViewport(
     SDL_GPURenderPass *render_pass,
     const SDL_GPUViewport *viewport);
+
+/**
+ * Sets one or more viewports on a render pass.
+ *
+ * Check `SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER` via
+ * SDL_GetGPUDeviceProperties() for the maximum supported `num_viewports`.
+ *
+ * \param render_pass a render pass handle.
+ * \param viewports an array of viewports to set.
+ * \param num_viewports the number of viewports in the array (must be >= 1 and
+ *                      <= the device maximum).
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_SetGPUViewport
+ * \sa SDL_SetGPUScissors
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_SetGPUViewports(
+    SDL_GPURenderPass *render_pass,
+    const SDL_GPUViewport *viewports,
+    Uint32 num_viewports);
 
 /**
  * Sets the current scissor state on a command buffer.
@@ -3950,10 +4048,33 @@ extern SDL_DECLSPEC void SDLCALL SDL_SetGPUViewport(
  * \param scissor the scissor area to set.
  *
  * \since This function is available since SDL 3.2.0.
+ *
+ * \sa SDL_SetGPUScissors
  */
 extern SDL_DECLSPEC void SDLCALL SDL_SetGPUScissor(
     SDL_GPURenderPass *render_pass,
     const SDL_Rect *scissor);
+
+/**
+ * Sets one or more scissor rectangles on a render pass.
+ *
+ * Check `SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER` via
+ * SDL_GetGPUDeviceProperties() for the maximum supported `num_scissors`.
+ *
+ * \param render_pass a render pass handle.
+ * \param scissors an array of scissor rectangles to set.
+ * \param num_scissors the number of scissor rectangles in the array (must be
+ *                     >= 1 and <= the device maximum).
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_SetGPUScissor
+ * \sa SDL_SetGPUViewports
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_SetGPUScissors(
+    SDL_GPURenderPass *render_pass,
+    const SDL_Rect *scissors,
+    Uint32 num_scissors);
 
 /**
  * Sets the current blend constants on a command buffer.

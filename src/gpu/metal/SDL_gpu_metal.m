@@ -1147,6 +1147,10 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
         NSError *error = NULL;
         MetalGraphicsPipeline *result = NULL;
 
+        if (createinfo->target_info.view_mask != 0) {
+            SET_STRING_ERROR_AND_RETURN("Single-pass multiview is not yet supported on the Metal backend", NULL);
+        }
+
         if (renderer->debugMode) {
             if (vertexShader->stage != SDL_GPU_SHADERSTAGE_VERTEX) {
                 SDL_assert_release(!"CreateGraphicsPipeline was passed a fragment shader for the vertex stage");
@@ -1277,6 +1281,7 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
         result->header.num_fragment_uniform_buffers = fragmentShader->numUniformBuffers;
         result->header.num_fragment_storage_buffers = fragmentShader->numStorageBuffers;
         result->header.num_fragment_storage_textures = fragmentShader->numStorageTextures;
+        result->header.view_mask = 0;
         return (SDL_GPUGraphicsPipeline *)result;
     }
 }
@@ -2293,6 +2298,26 @@ static void METAL_INTERNAL_ReturnUniformBufferToPool(
     uniformBuffer->drawOffset = 0;
 }
 
+static Uint32 METAL_INTERNAL_MaxViewports(id<MTLDevice> device)
+{
+#ifdef SDL_PLATFORM_VISIONOS
+    (void)device;
+    return MAX_VIEWPORT_COUNT;
+#elif defined(SDL_PLATFORM_MACOS)
+    if (@available(macOS 10.15, *)) {
+        return ([device supportsFamily:MTLGPUFamilyApple5] || [device supportsFamily:MTLGPUFamilyMac2])
+            ? MAX_VIEWPORT_COUNT
+            : 1;
+    }
+    return 1;
+#else
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        return [device supportsFamily:MTLGPUFamilyApple5] ? MAX_VIEWPORT_COUNT : 1;
+    }
+    return 1;
+#endif
+}
+
 static void METAL_SetViewport(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUViewport *viewport)
@@ -2312,6 +2337,37 @@ static void METAL_SetViewport(
     }
 }
 
+static void METAL_SetViewports(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUViewport *viewports,
+    Uint32 numViewports)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MTLViewport metalViewports[MAX_VIEWPORT_COUNT];
+        const Uint32 count = SDL_min(numViewports, (Uint32)MAX_VIEWPORT_COUNT);
+
+        for (Uint32 i = 0; i < count; i += 1) {
+            metalViewports[i].originX = viewports[i].x;
+            metalViewports[i].originY = viewports[i].y;
+            metalViewports[i].width = viewports[i].w;
+            metalViewports[i].height = viewports[i].h;
+            metalViewports[i].znear = viewports[i].min_depth;
+            metalViewports[i].zfar = viewports[i].max_depth;
+        }
+
+        if (count > 1) {
+            if (@available(macOS 10.13, iOS 12.0, tvOS 12.0, *)) {
+                [metalCommandBuffer->renderEncoder setViewports:metalViewports count:count];
+            } else {
+                [metalCommandBuffer->renderEncoder setViewport:metalViewports[0]];
+            }
+        } else {
+            [metalCommandBuffer->renderEncoder setViewport:metalViewports[0]];
+        }
+    }
+}
+
 static void METAL_SetScissor(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_Rect *scissor)
@@ -2326,6 +2382,35 @@ static void METAL_SetScissor(
         metalScissor.height = scissor->h;
 
         [metalCommandBuffer->renderEncoder setScissorRect:metalScissor];
+    }
+}
+
+static void METAL_SetScissors(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_Rect *scissors,
+    Uint32 numScissors)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MTLScissorRect metalScissors[MAX_VIEWPORT_COUNT];
+        const Uint32 count = SDL_min(numScissors, (Uint32)MAX_VIEWPORT_COUNT);
+
+        for (Uint32 i = 0; i < count; i += 1) {
+            metalScissors[i].x = scissors[i].x;
+            metalScissors[i].y = scissors[i].y;
+            metalScissors[i].width = scissors[i].w;
+            metalScissors[i].height = scissors[i].h;
+        }
+
+        if (count > 1) {
+            if (@available(macOS 10.13, iOS 12.0, tvOS 12.0, *)) {
+                [metalCommandBuffer->renderEncoder setScissorRects:metalScissors count:count];
+            } else {
+                [metalCommandBuffer->renderEncoder setScissorRect:metalScissors[0]];
+            }
+        } else {
+            [metalCommandBuffer->renderEncoder setScissorRect:metalScissors[0]];
+        }
     }
 }
 
@@ -2509,6 +2594,23 @@ static void METAL_BeginRenderPass(
             commandBuffer,
             0);
     }
+}
+
+static bool METAL_BeginRenderPassEx(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPURenderPassCreateInfo *createinfo)
+{
+    if (createinfo->view_mask != 0) {
+        SDL_SetError("Single-pass multiview is not yet supported on the Metal backend");
+        return false;
+    }
+
+    METAL_BeginRenderPass(
+        commandBuffer,
+        createinfo->color_target_infos,
+        createinfo->num_color_targets,
+        createinfo->depth_stencil_target_info);
+    return true;
 }
 
 static void METAL_BindGraphicsPipeline(
@@ -5103,6 +5205,18 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
                 SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
                 renderer->supportsTimestampQueries && renderer->supportsBlitBoundaryTimestamps);
         }
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER,
+            0);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN,
+            false);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
+            (Sint64)METAL_INTERNAL_MaxViewports(renderer->device));
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");

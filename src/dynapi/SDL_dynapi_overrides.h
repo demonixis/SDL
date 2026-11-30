@@ -1367,3 +1367,6 @@
 #define SDL_SetGPUNextPassTimestamps SDL_SetGPUNextPassTimestamps_REAL
 #define SDL_WriteGPUTimestamp SDL_WriteGPUTimestamp_REAL
 #define SDL_GetGPUTimestampQueryResultsNS SDL_GetGPUTimestampQueryResultsNS_REAL
+#define SDL_BeginGPURenderPassEx SDL_BeginGPURenderPassEx_REAL
+#define SDL_SetGPUViewports SDL_SetGPUViewports_REAL
+#define SDL_SetGPUScissors SDL_SetGPUScissors_REAL

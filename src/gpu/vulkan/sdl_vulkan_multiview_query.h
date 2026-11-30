@@ -1,7 +1,7 @@
 // Included after SDL_stdinc.h and the Vulkan declarations with VK_ENABLE_BETA_EXTENSIONS.
 typedef struct AF_VulkanStereoSupport
 {
-    bool stereo;
+    Uint32 maxViews;
     bool multisample;
 } AF_VulkanStereoSupport;
 
@@ -9,7 +9,7 @@ static AF_VulkanStereoSupport AF_QueryStereoSupport(
     PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance, VkPhysicalDevice physicalDevice,
     bool core, bool khrMultiview, bool khrProperties2, bool portabilitySubset)
 {
-    AF_VulkanStereoSupport support = { false, false };
+    AF_VulkanStereoSupport support = { 0, false };
     if (!core && !(khrMultiview && khrProperties2)) {
         return support;
     }
@@ -46,8 +46,9 @@ static AF_VulkanStereoSupport AF_QueryStereoSupport(
     properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     properties.pNext = &limits;
     getProperties(physicalDevice, &properties);
-    support.stereo = limits.maxMultiviewViewCount >= 2;
-    support.multisample = support.stereo &&
-        (!portabilitySubset || portability.multisampleArrayImage);
+    if (limits.maxMultiviewViewCount >= 2) {
+        support.maxViews = SDL_min(limits.maxMultiviewViewCount, 32u);
+        support.multisample = (!portabilitySubset || portability.multisampleArrayImage);
+    }
     return support;
 }

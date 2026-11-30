@@ -1341,6 +1341,9 @@ SDL3_0.0.0 {
     SDL_SetGPUNextPassTimestamps;
     SDL_WriteGPUTimestamp;
     SDL_GetGPUTimestampQueryResultsNS;
+    SDL_BeginGPURenderPassEx;
+    SDL_SetGPUViewports;
+    SDL_SetGPUScissors;
     # extra symbols go here (don't modify this line)
   local: *;
 };

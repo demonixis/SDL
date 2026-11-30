@@ -11,7 +11,7 @@ static VkAttachmentReference2 AF_Reference2(const VkAttachmentReference *ref)
 }
 
 static VkResult AF_CreateScenePass(VulkanRenderer *renderer, const VkRenderPassCreateInfo *source,
-                                   bool foveated, bool multiview, VkRenderPass *out)
+                                   bool foveated, Uint32 viewMask, VkRenderPass *out)
 {
     if (!foveated) {
         return renderer->vkCreateRenderPass(renderer->logicalDevice, source, NULL, out);
@@ -87,12 +87,13 @@ static VkResult AF_CreateScenePass(VulkanRenderer *renderer, const VkRenderPassC
     subpass.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
     subpass.pNext = &vrs;
     subpass.pipelineBindPoint = original->pipelineBindPoint;
-    subpass.viewMask = multiview ? stereoViewMask : 0;
+    subpass.viewMask = viewMask;
     subpass.colorAttachmentCount = original->colorAttachmentCount;
     subpass.pColorAttachments = colors;
     subpass.pResolveAttachments = original->pResolveAttachments ? resolves : NULL;
     subpass.pDepthStencilAttachment = original->pDepthStencilAttachment ? &depth : NULL;
 
+    const bool hasCorrelatedViews = SDL_GPU_ViewMaskViewCount(viewMask) > 1;
     VkRenderPassCreateInfo2 info;
     SDL_zero(info);
     info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
@@ -100,7 +101,7 @@ static VkResult AF_CreateScenePass(VulkanRenderer *renderer, const VkRenderPassC
     info.pAttachments = descriptions;
     info.subpassCount = 1;
     info.pSubpasses = &subpass;
-    info.correlatedViewMaskCount = multiview ? 1 : 0;
-    info.pCorrelatedViewMasks = multiview ? &stereoViewMask : NULL;
+    info.correlatedViewMaskCount = hasCorrelatedViews ? 1 : 0;
+    info.pCorrelatedViewMasks = hasCorrelatedViews ? &viewMask : NULL;
     return renderer->createFoveatedRenderPass2(renderer->logicalDevice, &info, NULL, out);
 }
