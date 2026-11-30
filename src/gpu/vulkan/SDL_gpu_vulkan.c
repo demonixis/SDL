@@ -4490,6 +4490,19 @@ static bool VULKAN_INTERNAL_CreateRenderTargetView(
     return true;
 }
 
+static VkResult VULKAN_INTERNAL_CreateStereoAttachmentView(VulkanRenderer *renderer, VulkanTexture *texture, VkFormat format)
+{
+    VkImageViewCreateInfo stereoView = { 0 };
+    stereoView.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    stereoView.image = texture->image;
+    stereoView.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    stereoView.format = format;
+    stereoView.subresourceRange.aspectMask = texture->aspectFlags;
+    stereoView.subresourceRange.levelCount = 1;
+    stereoView.subresourceRange.layerCount = 2;
+    return renderer->vkCreateImageView(renderer->logicalDevice, &stereoView, NULL, &texture->stereoAttachmentView);
+}
+
 static bool VULKAN_INTERNAL_CreateSubresourceView(
     VulkanRenderer *renderer,
     const SDL_GPUTextureCreateInfo *createinfo,
@@ -5985,15 +5998,7 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     if (renderer->supportsMultiview && createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
         layerCount == 2 && createinfo->num_levels == 1 &&
         (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))) {
-        VkImageViewCreateInfo stereoView = { 0 };
-        stereoView.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        stereoView.image = texture->image;
-        stereoView.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        stereoView.format = imageCreateInfo.format;
-        stereoView.subresourceRange.aspectMask = texture->aspectFlags;
-        stereoView.subresourceRange.levelCount = 1;
-        stereoView.subresourceRange.layerCount = 2;
-        vulkanResult = renderer->vkCreateImageView(renderer->logicalDevice, &stereoView, NULL, &texture->stereoAttachmentView);
+        vulkanResult = VULKAN_INTERNAL_CreateStereoAttachmentView(renderer, texture, imageCreateInfo.format);
         if (vulkanResult != VK_SUCCESS) {
             VULKAN_INTERNAL_DestroyTexture(renderer, texture);
             CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateImageView, NULL);
@@ -13303,9 +13308,11 @@ static XrResult VULKAN_CreateXRSwapchain(
     VulkanTextureContainer **textureContainers = NULL;
     *swapchain = XR_NULL_HANDLE;
     *textures = NULL;
-    if (!(createInfo.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) || IsDepthFormat(format) ||
+    const bool isDepth = IsDepthFormat(format);
+    const XrSwapchainUsageFlags attachment = isDepth ? XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!(createInfo.usageFlags & attachment) ||
         createInfo.sampleCount != 1 || createInfo.faceCount != 1) {
-        SDL_SetError("SDL Vulkan XR swapchains require single-sample 2D color targets");
+        SDL_SetError("SDL Vulkan XR swapchains require single-sample 2D attachment targets");
         return XR_ERROR_FEATURE_UNSUPPORTED;
     }
     createInfo.format = SDLToVK_TextureFormat[format];
@@ -13349,11 +13356,18 @@ static XrResult VULKAN_CreateXRSwapchain(
 
         texture->swizzle = SwizzleForSDLFormat(format);
         texture->depth = 1;
-        texture->usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        // Only SDL attachment access is exposed. The runtime handles its own sampled layout transitions.
+        texture->usage = isDepth ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
         SDL_SetAtomicInt(&texture->referenceCount, 0);
         texture->image = vkImage;
         texture->externallyManaged = true;
-        texture->aspectFlags = VK_IMAGE_ASPECT_COLOR_BIT;
+        texture->aspectFlags = isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        if (IsStencilFormat(format)) texture->aspectFlags |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (renderer->supportsMultiview && createInfo.arraySize == 2 && createInfo.mipCount == 1 &&
+            VULKAN_INTERNAL_CreateStereoAttachmentView(renderer, texture, SDLToVK_TextureFormat[format]) != VK_SUCCESS) {
+            result = XR_ERROR_RUNTIME_FAILURE;
+            goto fail;
+        }
 
         texture->subresources = SDL_calloc(createInfo.arraySize, createInfo.mipCount * sizeof(VulkanTextureSubresource));
         if (!texture->subresources) goto out_of_memory;
@@ -13372,13 +13386,17 @@ static XrResult VULKAN_CreateXRSwapchain(
                     result = XR_ERROR_RUNTIME_FAILURE;
                     goto fail;
                 }
-                VkImageView *views = SDL_malloc(sizeof(*views));
-                if (!views) {
-                    renderer->vkDestroyImageView(renderer->logicalDevice, view, NULL);
-                    goto out_of_memory;
+                if (isDepth) {
+                    texture->subresources[subresourceIndex].depthStencilView = view;
+                } else {
+                    VkImageView *views = SDL_malloc(sizeof(*views));
+                    if (!views) {
+                        renderer->vkDestroyImageView(renderer->logicalDevice, view, NULL);
+                        goto out_of_memory;
+                    }
+                    views[0] = view;
+                    texture->subresources[subresourceIndex].renderTargetViews = views;
                 }
-                views[0] = view;
-                texture->subresources[subresourceIndex].renderTargetViews = views;
 
                 texture->subresources[subresourceIndex].parent = texture;
                 texture->subresources[subresourceIndex].layer = i;
@@ -13386,8 +13404,7 @@ static XrResult VULKAN_CreateXRSwapchain(
             }
         }
 
-        // xrWaitSwapchainImage provides COLOR_ATTACHMENT_OPTIMAL, SDL's default
-        // for this target. Until that wait the runtime still owns the image.
+        // xrWaitSwapchainImage grants ownership in the default color or depth/stencil attachment layout.
         container->header.info.type = texture->type;
         container->header.info.width = createInfo.width;
         container->header.info.height = createInfo.height;
@@ -13395,7 +13412,7 @@ static XrResult VULKAN_CreateXRSwapchain(
         container->header.info.layer_count_or_depth = createInfo.arraySize;
         container->header.info.num_levels = createInfo.mipCount;
         container->header.info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        container->header.info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        container->header.info.usage = texture->usage;
 
         container->externallyManaged = true;
         container->canBeCycled = false;
