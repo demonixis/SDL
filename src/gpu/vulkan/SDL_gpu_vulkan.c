@@ -1104,7 +1104,6 @@ typedef struct VulkanCommandBuffer
     Sint32 usedUniformBufferCapacity;
 
     VulkanFenceHandle *inFlightFence;
-    bool autoReleaseFence;
 
     bool swapchainRequested;
     bool isDefrag; // Whether this CB was created for defragging
@@ -9885,8 +9884,6 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
     SDL_zeroa(commandBuffer->readOnlyComputeStorageTextures);
     SDL_zeroa(commandBuffer->readOnlyComputeStorageBuffers);
 
-    commandBuffer->autoReleaseFence = true;
-
     commandBuffer->swapchainRequested = false;
     commandBuffer->isDefrag = 0;
 
@@ -10723,7 +10720,7 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
     VulkanCommandBuffer *commandBuffer,
     bool cancel)
 {
-    if (commandBuffer->autoReleaseFence) {
+    if (commandBuffer->inFlightFence) {
         VULKAN_ReleaseFence(
             (SDL_GPURenderer *)renderer,
             (SDL_GPUFence *)commandBuffer->inFlightFence);
@@ -10914,15 +10911,18 @@ static bool VULKAN_Wait(
     return true;
 }
 
+static bool VULKAN_INTERNAL_Submit(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUFence **acquiredFence);
+
 static SDL_GPUFence *VULKAN_SubmitAndAcquireFence(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
-    vulkanCommandBuffer->autoReleaseFence = false;
-    if (!VULKAN_Submit(commandBuffer)) {
-        return NULL;
-    }
-    return (SDL_GPUFence *)vulkanCommandBuffer->inFlightFence;
+    SDL_GPUFence *fence = NULL;
+    return VULKAN_INTERNAL_Submit(commandBuffer, &fence) ? fence : NULL;
+}
+
+static bool VULKAN_Submit(SDL_GPUCommandBuffer *commandBuffer)
+{
+    return VULKAN_INTERNAL_Submit(commandBuffer, NULL);
 }
 
 static void VULKAN_INTERNAL_ReleaseCommandBuffer(VulkanCommandBuffer *vulkanCommandBuffer)
@@ -10941,8 +10941,8 @@ static void VULKAN_INTERNAL_ReleaseCommandBuffer(VulkanCommandBuffer *vulkanComm
     renderer->submittedCommandBufferCount += 1;
 }
 
-static bool VULKAN_Submit(
-    SDL_GPUCommandBuffer *commandBuffer)
+static bool VULKAN_INTERNAL_Submit(
+    SDL_GPUCommandBuffer *commandBuffer, SDL_GPUFence **acquiredFence)
 {
     VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
@@ -11020,6 +11020,8 @@ static bool VULKAN_Submit(
         vulkanCommandBuffer->inFlightFence->fence);
 
     if (vulkanResult != VK_SUCCESS) {
+        VULKAN_ReleaseFence((SDL_GPURenderer *)renderer, (SDL_GPUFence *)vulkanCommandBuffer->inFlightFence);
+        vulkanCommandBuffer->inFlightFence = NULL;
         SDL_UnlockMutex(renderer->submitLock);
         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
     }
@@ -11070,6 +11072,12 @@ static bool VULKAN_Submit(
 
         presentData->windowData->frameCounter =
             (presentData->windowData->frameCounter + 1) % renderer->allowedFramesInFlight;
+    }
+
+    if (acquiredFence) {
+        // The submitted list still needs a signal even when the caller releases its fence immediately.
+        (void)SDL_AtomicIncRef(&vulkanCommandBuffer->inFlightFence->referenceCount);
+        *acquiredFence = (SDL_GPUFence *)vulkanCommandBuffer->inFlightFence;
     }
 
     if (performCleanups) {
@@ -11133,7 +11141,6 @@ static bool VULKAN_Cancel(
         VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
     CHECK_VULKAN_ERROR_AND_RETURN(result, vkResetCommandBuffer, false);
 
-    vulkanCommandBuffer->autoReleaseFence = false;
     SDL_LockMutex(renderer->submitLock);
     VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
     SDL_UnlockMutex(renderer->submitLock);

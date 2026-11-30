@@ -7,6 +7,7 @@ Only major additions and behavioral changes are listed here; minor fixes and mai
 ## GPU Fixes and Synchronization
 
 - **Vulkan compute sampler barriers** (`src/gpu/vulkan/SDL_gpu_vulkan.c`): Includes `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` in `VULKAN_TEXTURE_USAGE_MODE_SAMPLER` source and destination barrier stage masks so compute passes sampling render/copy outputs synchronize properly without CPU waits.
+- **Vulkan submitted fence lifetime** (`src/gpu/vulkan/SDL_gpu_vulkan.c`): Keeps submitted fences retained until command-buffer retirement instead of letting recycled caller fences reset early, preventing leaked in-flight command buffers, descriptor pools, and render targets.
 
 ## GPU Performance and Diagnostics
 
