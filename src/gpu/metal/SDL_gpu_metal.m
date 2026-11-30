@@ -459,6 +459,7 @@ typedef struct MetalFence
 {
     id<MTLCommandBuffer> commandBuffer;
     SDL_AtomicInt referenceCount;
+    bool timingEnabled;
 } MetalFence;
 
 typedef struct MetalWindowData
@@ -544,6 +545,7 @@ typedef struct MetalCommandBuffer
 
     // Native Handle
     id<MTLCommandBuffer> handle;
+    bool timingEnabled;
 
     // Presentation
     MetalWindowData **windowDatas;
@@ -2176,6 +2178,7 @@ static bool METAL_INTERNAL_AcquireFence(
     // Associate the fence with the command buffer
     commandBuffer->fence = fence;
     fence->commandBuffer = commandBuffer->handle;
+    fence->timingEnabled = commandBuffer->timingEnabled;
     (void)SDL_AtomicIncRef(&commandBuffer->fence->referenceCount);
 
     return true;
@@ -2192,6 +2195,7 @@ static SDL_GPUCommandBuffer *METAL_AcquireCommandBuffer(
 
         commandBuffer = METAL_INTERNAL_GetInactiveCommandBufferFromPool(renderer);
         commandBuffer->handle = [renderer->queue commandBuffer];
+        commandBuffer->timingEnabled = false;
 
         commandBuffer->graphics_pipeline = NULL;
         commandBuffer->compute_pipeline = NULL;
@@ -3709,6 +3713,59 @@ static bool METAL_QueryFence(
     return !METAL_INTERNAL_IsFenceBusy(metalFence);
 }
 
+static bool METAL_SetCommandBufferTimingEnabled(
+    SDL_GPUCommandBuffer *commandBuffer,
+    bool enabled)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    if (!enabled) {
+        metalCommandBuffer->timingEnabled = false;
+        return true;
+    }
+    if (@available(macOS 10.15, iOS 10.3, tvOS 10.3, *)) {
+        metalCommandBuffer->timingEnabled = true;
+        return true;
+    }
+    SDL_SetError("GPU command buffer timing requires macOS 10.15+, iOS 10.3+, tvOS 10.3+, or visionOS");
+    return false;
+}
+
+static bool METAL_GetFenceCommandBufferTimeNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUFence *fence,
+    Uint64 *startNS,
+    Uint64 *endNS)
+{
+    (void)driverData;
+    @autoreleasepool {
+        MetalFence *metalFence = (MetalFence *)fence;
+        if (!metalFence->timingEnabled) {
+            return false;
+        }
+        if (@available(macOS 10.15, iOS 10.3, tvOS 10.3, *)) {
+            id<MTLCommandBuffer> buffer = metalFence->commandBuffer;
+            if (buffer == nil || buffer.status != MTLCommandBufferStatusCompleted) {
+                return false;
+            }
+            const CFTimeInterval gpuStart = buffer.GPUStartTime;
+            const CFTimeInterval gpuEnd = buffer.GPUEndTime;
+            if (gpuStart <= 0.0 || gpuEnd < gpuStart) {
+                return false;
+            }
+            const Uint64 s = (Uint64)(gpuStart * 1.0e9);
+            const Uint64 dur = (Uint64)((gpuEnd - gpuStart) * 1.0e9);
+            if (startNS != NULL) {
+                *startNS = s;
+            }
+            if (endNS != NULL) {
+                *endNS = s + dur;
+            }
+            return true;
+        }
+        return false;
+    }
+}
+
 // Window and Swapchain Management
 
 static MetalWindowData *METAL_INTERNAL_FetchWindowData(SDL_Window *window)
@@ -4768,6 +4825,16 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN,
             false);
+        {
+            bool supportsTiming = false;
+            if (@available(macOS 10.15, iOS 10.3, tvOS 10.3, *)) {
+                supportsTiming = true;
+            }
+            SDL_SetBooleanProperty(
+                renderer->props,
+                SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
+                supportsTiming);
+        }
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");

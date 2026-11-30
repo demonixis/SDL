@@ -1447,6 +1447,10 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN,
         false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
+        false);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -1945,6 +1949,31 @@ static bool WEBGPU_INTERNAL_QueryFence(WebGPURenderer *renderer, WebGPUFence *fe
 static bool WEBGPU_QueryFence(SDL_GPURenderer *device, SDL_GPUFence *fence)
 {
     return WEBGPU_INTERNAL_QueryFence((WebGPURenderer *)device, (WebGPUFence *)fence);
+}
+
+static bool WEBGPU_SetCommandBufferTimingEnabled(
+    SDL_GPUCommandBuffer *commandBuffer,
+    bool enabled)
+{
+    (void)commandBuffer;
+    if (!enabled) {
+        return true;
+    }
+    SDL_SetError("GPU command buffer timing is not supported by the WebGPU backend");
+    return false;
+}
+
+static bool WEBGPU_GetFenceCommandBufferTimeNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUFence *fence,
+    Uint64 *startNS,
+    Uint64 *endNS)
+{
+    (void)driverData;
+    (void)fence;
+    (void)startNS;
+    (void)endNS;
+    return false;
 }
 
 static bool WEBGPU_INTERNAL_WaitForFences(WebGPURenderer *renderer, bool waitAll, WebGPUFence *const *fences, Uint32 num_fences)

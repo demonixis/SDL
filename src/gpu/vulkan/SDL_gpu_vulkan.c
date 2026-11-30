@@ -458,10 +458,17 @@ typedef struct VulkanUniformBuffer VulkanUniformBuffer;
 typedef struct VulkanTexture VulkanTexture;
 typedef struct VulkanTextureContainer VulkanTextureContainer;
 
+typedef struct VulkanCommandBufferTimingSlot
+{
+    VkQueryPool pool;
+} VulkanCommandBufferTimingSlot;
+
 typedef struct VulkanFenceHandle
 {
     VkFence fence;
     SDL_AtomicInt referenceCount;
+    VulkanCommandBufferTimingSlot *timingSlot;
+    bool timingEnabled;
 } VulkanFenceHandle;
 
 // Memory Allocation
@@ -960,6 +967,10 @@ typedef struct VulkanFencePool
     VulkanFenceHandle **availableFences;
     Uint32 availableFenceCount;
     Uint32 availableFenceCapacity;
+
+    VulkanCommandBufferTimingSlot **availableTimingSlots;
+    Uint32 availableTimingSlotCount;
+    Uint32 availableTimingSlotCapacity;
 } VulkanFencePool;
 
 typedef struct VulkanCommandBuffer
@@ -969,6 +980,8 @@ typedef struct VulkanCommandBuffer
 
     VkCommandBuffer commandBuffer;
     VulkanCommandPool *commandPool;
+    VulkanCommandBufferTimingSlot *timingSlot;
+    bool timingEnabled;
 
     VulkanPresentData *presentDatas;
     Uint32 presentDataCount;
@@ -1179,6 +1192,10 @@ struct VulkanRenderer
     bool supportsDrawIndirectCount;
     PFN_vkCmdDrawIndirectCount drawIndirectCount;
     PFN_vkCmdDrawIndexedIndirectCount drawIndexedIndirectCount;
+    bool supportsCommandBufferTiming;
+    Uint32 timestampValidBits;
+    Uint64 timestampMask;
+    float timestampPeriodNs;
     bool supportsMultiview;
     bool supportsMultiviewMSAA;
     AF_GpuFoveation foveation;
@@ -5132,6 +5149,13 @@ static void VULKAN_DestroyDevice(
     SDL_free(renderer->descriptorSetCachePool);
 
     for (Uint32 i = 0; i < renderer->fencePool.availableFenceCount; i += 1) {
+        if (renderer->fencePool.availableFences[i]->timingSlot != NULL) {
+            renderer->vkDestroyQueryPool(
+                renderer->logicalDevice,
+                renderer->fencePool.availableFences[i]->timingSlot->pool,
+                NULL);
+            SDL_free(renderer->fencePool.availableFences[i]->timingSlot);
+        }
         renderer->vkDestroyFence(
             renderer->logicalDevice,
             renderer->fencePool.availableFences[i]->fence,
@@ -5139,8 +5163,16 @@ static void VULKAN_DestroyDevice(
 
         SDL_free(renderer->fencePool.availableFences[i]);
     }
-
     SDL_free(renderer->fencePool.availableFences);
+
+    for (Uint32 i = 0; i < renderer->fencePool.availableTimingSlotCount; i += 1) {
+        renderer->vkDestroyQueryPool(
+            renderer->logicalDevice,
+            renderer->fencePool.availableTimingSlots[i]->pool,
+            NULL);
+        SDL_free(renderer->fencePool.availableTimingSlots[i]);
+    }
+    SDL_free(renderer->fencePool.availableTimingSlots);
     SDL_DestroyMutex(renderer->fencePool.lock);
 
     SDL_DestroyHashTable(renderer->commandPoolHashTable);
@@ -10006,6 +10038,8 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
     commandBuffer->foveationMap = NULL;
     commandBuffer->multiview = false;
     commandBuffer->multiviewStarted = false;
+    commandBuffer->timingSlot = NULL;
+    commandBuffer->timingEnabled = false;
 
     SDL_zeroa(commandBuffer->colorAttachmentSubresources);
     SDL_zeroa(commandBuffer->resolveAttachmentSubresources);
@@ -10103,11 +10137,172 @@ static bool VULKAN_QueryFence(
     }
 }
 
+static VulkanCommandBufferTimingSlot *VULKAN_INTERNAL_AcquireTimingSlot(
+    VulkanRenderer *renderer)
+{
+    VulkanCommandBufferTimingSlot *slot = NULL;
+
+    SDL_LockMutex(renderer->fencePool.lock);
+    if (renderer->fencePool.availableTimingSlotCount > 0) {
+        slot = renderer->fencePool.availableTimingSlots[renderer->fencePool.availableTimingSlotCount - 1];
+        renderer->fencePool.availableTimingSlotCount -= 1;
+    }
+    SDL_UnlockMutex(renderer->fencePool.lock);
+
+    if (slot != NULL) {
+        return slot;
+    }
+
+    VkQueryPoolCreateInfo poolCreateInfo;
+    SDL_zero(poolCreateInfo);
+    poolCreateInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    poolCreateInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    poolCreateInfo.queryCount = 2;
+
+    VkQueryPool pool = VK_NULL_HANDLE;
+    VkResult result = renderer->vkCreateQueryPool(
+        renderer->logicalDevice,
+        &poolCreateInfo,
+        NULL,
+        &pool);
+    if (result != VK_SUCCESS) {
+        CHECK_VULKAN_ERROR_AND_RETURN(result, vkCreateQueryPool, NULL);
+    }
+
+    slot = (VulkanCommandBufferTimingSlot *)SDL_malloc(sizeof(VulkanCommandBufferTimingSlot));
+    if (slot == NULL) {
+        renderer->vkDestroyQueryPool(renderer->logicalDevice, pool, NULL);
+        return NULL;
+    }
+    slot->pool = pool;
+    return slot;
+}
+
+static void VULKAN_INTERNAL_ReturnTimingSlotLocked(
+    VulkanRenderer *renderer,
+    VulkanCommandBufferTimingSlot *slot)
+{
+    if (slot == NULL) {
+        return;
+    }
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->fencePool.availableTimingSlots,
+        VulkanCommandBufferTimingSlot *,
+        renderer->fencePool.availableTimingSlotCount + 1,
+        renderer->fencePool.availableTimingSlotCapacity,
+        renderer->fencePool.availableTimingSlotCapacity ? renderer->fencePool.availableTimingSlotCapacity * 2 : 4);
+    renderer->fencePool.availableTimingSlots[renderer->fencePool.availableTimingSlotCount] = slot;
+    renderer->fencePool.availableTimingSlotCount += 1;
+}
+
+static void VULKAN_INTERNAL_ReturnTimingSlot(
+    VulkanRenderer *renderer,
+    VulkanCommandBufferTimingSlot *slot)
+{
+    if (slot == NULL) {
+        return;
+    }
+    SDL_LockMutex(renderer->fencePool.lock);
+    VULKAN_INTERNAL_ReturnTimingSlotLocked(renderer, slot);
+    SDL_UnlockMutex(renderer->fencePool.lock);
+}
+
+static bool VULKAN_SetCommandBufferTimingEnabled(
+    SDL_GPUCommandBuffer *commandBuffer,
+    bool enabled)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+
+    if (!enabled) {
+        vulkanCommandBuffer->timingEnabled = false;
+        return true;
+    }
+
+    if (!renderer->supportsCommandBufferTiming) {
+        SDL_SetError("GPU command buffer timing is not supported by this Vulkan device");
+        return false;
+    }
+
+    if (vulkanCommandBuffer->timingSlot == NULL) {
+        vulkanCommandBuffer->timingSlot = VULKAN_INTERNAL_AcquireTimingSlot(renderer);
+        if (vulkanCommandBuffer->timingSlot == NULL) {
+            return false;
+        }
+        renderer->vkCmdResetQueryPool(
+            vulkanCommandBuffer->commandBuffer,
+            vulkanCommandBuffer->timingSlot->pool,
+            0,
+            2);
+        renderer->vkCmdWriteTimestamp(
+            vulkanCommandBuffer->commandBuffer,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            vulkanCommandBuffer->timingSlot->pool,
+            0);
+    }
+
+    vulkanCommandBuffer->timingEnabled = true;
+    return true;
+}
+
+static bool VULKAN_GetFenceCommandBufferTimeNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUFence *fence,
+    Uint64 *startNS,
+    Uint64 *endNS)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanFenceHandle *fenceHandle = (VulkanFenceHandle *)fence;
+    Uint64 ticks[2] = { 0, 0 };
+    VkResult result;
+
+    if (!renderer->supportsCommandBufferTiming ||
+        !fenceHandle->timingEnabled ||
+        fenceHandle->timingSlot == NULL) {
+        return false;
+    }
+
+    if (renderer->vkGetFenceStatus(renderer->logicalDevice, fenceHandle->fence) != VK_SUCCESS) {
+        return false;
+    }
+
+    result = renderer->vkGetQueryPoolResults(
+        renderer->logicalDevice,
+        fenceHandle->timingSlot->pool,
+        0,
+        2,
+        sizeof(ticks),
+        ticks,
+        sizeof(Uint64),
+        VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS) {
+        return false;
+    }
+
+    const Uint64 startTicks = ticks[0] & renderer->timestampMask;
+    const Uint64 elapsedTicks = (ticks[1] - ticks[0]) & renderer->timestampMask;
+    const Uint64 s = (Uint64)((double)startTicks * (double)renderer->timestampPeriodNs);
+    const Uint64 dur = (Uint64)((double)elapsedTicks * (double)renderer->timestampPeriodNs);
+    if (startNS != NULL) {
+        *startNS = s;
+    }
+    if (endNS != NULL) {
+        *endNS = s + dur;
+    }
+    return true;
+}
+
 static void VULKAN_INTERNAL_ReturnFenceToPool(
     VulkanRenderer *renderer,
     VulkanFenceHandle *fenceHandle)
 {
     SDL_LockMutex(renderer->fencePool.lock);
+
+    if (fenceHandle->timingSlot != NULL) {
+        VULKAN_INTERNAL_ReturnTimingSlotLocked(renderer, fenceHandle->timingSlot);
+        fenceHandle->timingSlot = NULL;
+    }
+    fenceHandle->timingEnabled = false;
 
     EXPAND_ARRAY_IF_NEEDED(
         renderer->fencePool.availableFences,
@@ -10789,6 +10984,8 @@ static VulkanFenceHandle *VULKAN_INTERNAL_AcquireFenceFromPool(
 
         handle = SDL_malloc(sizeof(VulkanFenceHandle));
         handle->fence = fence;
+        handle->timingSlot = NULL;
+        handle->timingEnabled = false;
         SDL_SetAtomicInt(&handle->referenceCount, 0);
         return handle;
     }
@@ -10797,6 +10994,8 @@ static VulkanFenceHandle *VULKAN_INTERNAL_AcquireFenceFromPool(
 
     handle = renderer->fencePool.availableFences[renderer->fencePool.availableFenceCount - 1];
     renderer->fencePool.availableFenceCount -= 1;
+    handle->timingSlot = NULL;
+    handle->timingEnabled = false;
 
     vulkanResult = renderer->vkResetFences(
         renderer->logicalDevice,
@@ -10907,6 +11106,12 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
 
         commandBuffer->inFlightFence = NULL;
     }
+
+    if (commandBuffer->timingSlot != NULL) {
+        VULKAN_INTERNAL_ReturnTimingSlot(renderer, commandBuffer->timingSlot);
+        commandBuffer->timingSlot = NULL;
+    }
+    commandBuffer->timingEnabled = false;
 
     // Uniform buffers are now available
 
@@ -11168,6 +11373,14 @@ static bool VULKAN_INTERNAL_Submit(
         }
     }
 
+    if (vulkanCommandBuffer->timingSlot != NULL) {
+        renderer->vkCmdWriteTimestamp(
+            vulkanCommandBuffer->commandBuffer,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            vulkanCommandBuffer->timingSlot->pool,
+            1);
+    }
+
     if (!VULKAN_INTERNAL_EndCommandBuffer(renderer, vulkanCommandBuffer)) {
         SDL_UnlockMutex(renderer->submitLock);
         return false;
@@ -11178,6 +11391,11 @@ static bool VULKAN_INTERNAL_Submit(
         SDL_UnlockMutex(renderer->submitLock);
         return false;
     }
+
+    vulkanCommandBuffer->inFlightFence->timingSlot = vulkanCommandBuffer->timingSlot;
+    vulkanCommandBuffer->inFlightFence->timingEnabled = vulkanCommandBuffer->timingEnabled;
+    vulkanCommandBuffer->timingSlot = NULL;
+    vulkanCommandBuffer->timingEnabled = false;
 
     // Command buffer has a reference to the in-flight fence
     (void)SDL_AtomicIncRef(&vulkanCommandBuffer->inFlightFence->referenceCount);
@@ -13871,6 +14089,29 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN,
             supportsLazilyAllocatedMemory);
+    }
+    {
+        Uint32 queueFamilyCount = 0;
+        renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &queueFamilyCount, NULL);
+        if (renderer->queueFamilyIndex < queueFamilyCount) {
+            VkQueueFamilyProperties *queueProps = (VkQueueFamilyProperties *)SDL_calloc(queueFamilyCount, sizeof(*queueProps));
+            if (queueProps != NULL) {
+                renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &queueFamilyCount, queueProps);
+                Uint32 validBits = queueProps[renderer->queueFamilyIndex].timestampValidBits;
+                SDL_free(queueProps);
+                float period = renderer->physicalDeviceProperties.properties.limits.timestampPeriod;
+                if (validBits > 0 && validBits <= 64 && period > 0.0f) {
+                    renderer->timestampValidBits = validBits;
+                    renderer->timestampMask = (validBits == 64) ? SDL_MAX_UINT64 : ((1ULL << validBits) - 1ULL);
+                    renderer->timestampPeriodNs = period;
+                    renderer->supportsCommandBufferTiming = true;
+                }
+            }
+        }
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
+            renderer->supportsCommandBufferTiming);
     }
     AF_VulkanRegisterFrameTiming(renderer);
     if (verboseLogs) {

@@ -2708,6 +2708,11 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * supports GPU-driven draw counts via SDL_DrawGPUPrimitivesIndirectCount() and
  * SDL_DrawGPUIndexedPrimitivesIndirectCount().
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN`: True if the device
+ * supports non-blocking, fence-coupled command buffer GPU timing via
+ * SDL_SetGPUCommandBufferTimingEnabled() and
+ * SDL_GetGPUFenceCommandBufferTimeNS().
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -2726,6 +2731,7 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN        "SDL.gpu.device.cap.pipeline_cache"
 #define SDL_PROP_GPU_DEVICE_CAP_MULTI_DRAW_INDIRECT_BOOLEAN   "SDL.gpu.device.cap.multi_draw_indirect"
 #define SDL_PROP_GPU_DEVICE_CAP_DRAW_INDIRECT_COUNT_BOOLEAN   "SDL.gpu.device.cap.draw_indirect_count"
+#define SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN "SDL.gpu.device.cap.command_buffer_timing"
 
 /**
  * Retrieves serialized binary pipeline cache data from a GPU device.
@@ -3739,6 +3745,32 @@ extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUGraphicsPipeline(
  */
 extern SDL_DECLSPEC SDL_GPUCommandBuffer * SDLCALL SDL_AcquireGPUCommandBuffer(
     SDL_GPUDevice *device);
+
+/**
+ * Enables or disables GPU execution timing for a command buffer.
+ *
+ * Call this immediately after SDL_AcquireGPUCommandBuffer() and before
+ * beginning any render, compute, or copy pass for consistent full-buffer
+ * timing across Vulkan, Metal, and Direct3D 12. Do not call this while a pass
+ * is active or after the command buffer has been submitted.
+ *
+ * After submitting with SDL_SubmitGPUCommandBufferAndAcquireFence() and once
+ * the fence is signaled, retrieve the GPU start and end timestamps with
+ * SDL_GetGPUFenceCommandBufferTimeNS().
+ *
+ * \param command_buffer a command buffer.
+ * \param enabled true to enable GPU timing, false to disable it.
+ * \returns true on success or false if timing is unsupported or failed; call
+ *          SDL_GetError() for more information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_GetGPUFenceCommandBufferTimeNS
+ * \sa SDL_GetGPUDeviceProperties
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_SetGPUCommandBufferTimingEnabled(
+    SDL_GPUCommandBuffer *command_buffer,
+    bool enabled);
 
 /* Uniform Data */
 
@@ -5152,6 +5184,39 @@ extern SDL_DECLSPEC bool SDLCALL SDL_WaitForGPUFences(
 extern SDL_DECLSPEC bool SDLCALL SDL_QueryGPUFence(
     SDL_GPUDevice *device,
     SDL_GPUFence *fence);
+
+/**
+ * Retrieves the GPU execution start and end timestamps (in nanoseconds) of a
+ * timed command buffer associated with a completed fence.
+ *
+ * This function is strictly non-blocking and never stalls the CPU. It returns
+ * false if timing was not enabled on the command buffer, if the fence has not
+ * yet completed on the GPU, or if timing data is unavailable.
+ *
+ * On success, `*end_ns >= *start_ns`, and `(*end_ns - *start_ns)` is the
+ * elapsed GPU duration in nanoseconds (handling hardware counter wraparound).
+ * The absolute epoch is backend-defined; use the difference for durations.
+ *
+ * \param device a GPU context.
+ * \param fence a fence obtained from
+ *              SDL_SubmitGPUCommandBufferAndAcquireFence().
+ * \param start_ns optional pointer filled with the GPU start timestamp in
+ *                 nanoseconds (set to 0 on failure). May be NULL.
+ * \param end_ns optional pointer filled with the GPU end timestamp in
+ *               nanoseconds (set to 0 on failure). May be NULL.
+ * \returns true if timestamps were retrieved, false otherwise.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_SetGPUCommandBufferTimingEnabled
+ * \sa SDL_QueryGPUFence
+ * \sa SDL_SubmitGPUCommandBufferAndAcquireFence
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUFenceCommandBufferTimeNS(
+    SDL_GPUDevice *device,
+    SDL_GPUFence *fence,
+    Uint64 *start_ns,
+    Uint64 *end_ns);
 
 /**
  * Releases a fence obtained from SDL_SubmitGPUCommandBufferAndAcquireFence.

@@ -1781,6 +1781,25 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
     return command_buffer;
 }
 
+bool SDL_SetGPUCommandBufferTimingEnabled(
+    SDL_GPUCommandBuffer *command_buffer,
+    bool enabled)
+{
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return false;
+    }
+
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        CHECK_COMMAND_BUFFER_RETURN_FALSE
+        CHECK_ANY_PASS_IN_PROGRESS("Cannot change command buffer timing during a pass!", false);
+    }
+
+    return COMMAND_BUFFER_DEVICE->SetCommandBufferTimingEnabled(
+        command_buffer,
+        enabled);
+}
+
 // Uniforms
 
 void SDL_PushGPUVertexUniformData(
@@ -3808,6 +3827,33 @@ bool SDL_QueryGPUFence(
     return device->QueryFence(
         device->driverData,
         fence);
+}
+
+bool SDL_GetGPUFenceCommandBufferTimeNS(
+    SDL_GPUDevice *device,
+    SDL_GPUFence *fence,
+    Uint64 *start_ns,
+    Uint64 *end_ns)
+{
+    if (start_ns != NULL) {
+        *start_ns = 0;
+    }
+    if (end_ns != NULL) {
+        *end_ns = 0;
+    }
+
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(fence == NULL) {
+        SDL_InvalidParamError("fence");
+        return false;
+    }
+
+    return device->GetFenceCommandBufferTimeNS(
+        device->driverData,
+        fence,
+        start_ns,
+        end_ns);
 }
 
 void SDL_ReleaseGPUFence(

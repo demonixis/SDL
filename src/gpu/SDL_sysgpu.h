@@ -1117,6 +1117,16 @@ struct SDL_GPUDevice
         SDL_GPURenderer *driverData,
         SDL_GPUFence *fence);
 
+    bool (*SetCommandBufferTimingEnabled)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        bool enabled);
+
+    bool (*GetFenceCommandBufferTimeNS)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUFence *fence,
+        Uint64 *startNS,
+        Uint64 *endNS);
+
     void (*ReleaseFence)(
         SDL_GPURenderer *driverData,
         SDL_GPUFence *fence);
@@ -1240,8 +1250,10 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(Cancel, name)                        \
     ASSIGN_DRIVER_FUNC(Wait, name)                          \
     ASSIGN_DRIVER_FUNC(WaitForFences, name)                 \
-    ASSIGN_DRIVER_FUNC(QueryFence, name)                    \
-    ASSIGN_DRIVER_FUNC(ReleaseFence, name)                  \
+    ASSIGN_DRIVER_FUNC(QueryFence, name)                          \
+    ASSIGN_DRIVER_FUNC(SetCommandBufferTimingEnabled, name)       \
+    ASSIGN_DRIVER_FUNC(GetFenceCommandBufferTimeNS, name)         \
+    ASSIGN_DRIVER_FUNC(ReleaseFence, name)                        \
     ASSIGN_DRIVER_FUNC(SupportsTextureFormat, name)         \
     ASSIGN_DRIVER_FUNC(SupportsSampleCount, name)
 

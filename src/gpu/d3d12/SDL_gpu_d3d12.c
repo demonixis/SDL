@@ -182,6 +182,7 @@ static const IID D3D_IID_ID3D12Fence = { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf
 static const IID D3D_IID_ID3D12RootSignature = { 0xc54a6b66, 0x72df, 0x4ee8, { 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 } };
 static const IID D3D_IID_ID3D12CommandSignature = { 0xc36a797c, 0xec80, 0x4f0a, { 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1 } };
 static const IID D3D_IID_ID3D12PipelineState = { 0x765a30f3, 0xf624, 0x4c6f, { 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 } };
+static const IID D3D_IID_ID3D12QueryHeap = { 0x0d9658ae, 0xed45, 0x469e, { 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4 } };
 static const IID D3D_IID_ID3D12Debug = { 0x344488b7, 0x6846, 0x474b, { 0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0 } };
 static const IID D3D_IID_ID3D12InfoQueue = { 0x0742a90b, 0xc387, 0x483f, { 0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58 } };
 static const IID D3D_IID_ID3D12InfoQueue1 = { 0x2852dd88, 0xb484, 0x4c0c, { 0xb6, 0xb1, 0x67, 0x16, 0x85, 0x00, 0xe6, 0x00 } };
@@ -749,11 +750,19 @@ typedef struct D3D12DescriptorHeap D3D12DescriptorHeap;
 typedef struct D3D12StagingDescriptor D3D12StagingDescriptor;
 typedef struct D3D12TextureDownload D3D12TextureDownload;
 
+typedef struct D3D12CommandBufferTimingSlot
+{
+    ID3D12QueryHeap *queryHeap;
+    ID3D12Resource *readbackBuffer;
+} D3D12CommandBufferTimingSlot;
+
 typedef struct D3D12Fence
 {
     ID3D12Fence *handle;
     HANDLE event; // used for blocking
     SDL_AtomicInt referenceCount;
+    D3D12CommandBufferTimingSlot *timingSlot;
+    bool timingEnabled;
 } D3D12Fence;
 
 struct D3D12DescriptorHeap
@@ -976,6 +985,11 @@ struct D3D12Renderer
     Uint32 availableFenceCount;
     Uint32 availableFenceCapacity;
 
+    D3D12CommandBufferTimingSlot **availableTimingSlots;
+    Uint32 availableTimingSlotCount;
+    Uint32 availableTimingSlotCapacity;
+    UINT64 timestampFrequency;
+
     D3D12StagingDescriptorPool *stagingDescriptorPools[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
     D3D12GPUDescriptorHeapPool gpuDescriptorHeapPools[2];
 
@@ -1029,6 +1043,8 @@ struct D3D12CommandBuffer
     ID3D12GraphicsCommandList *graphicsCommandList;
     D3D12Fence *inFlightFence;
     bool autoReleaseFence;
+    D3D12CommandBufferTimingSlot *timingSlot;
+    bool timingEnabled;
 
     // Presentation data
     D3D12PresentData *presentDatas;
@@ -1544,11 +1560,137 @@ static void D3D12_INTERNAL_DestroyComputePipeline(
     SDL_free(computePipeline);
 }
 
+static void D3D12_INTERNAL_DestroyTimingSlot(D3D12CommandBufferTimingSlot *slot)
+{
+    if (!slot) {
+        return;
+    }
+    if (slot->queryHeap) {
+        ID3D12QueryHeap_Release(slot->queryHeap);
+    }
+    if (slot->readbackBuffer) {
+        ID3D12Resource_Release(slot->readbackBuffer);
+    }
+    SDL_free(slot);
+}
+
+static D3D12CommandBufferTimingSlot *D3D12_INTERNAL_AcquireTimingSlot(
+    D3D12Renderer *renderer)
+{
+    D3D12CommandBufferTimingSlot *slot = NULL;
+    HRESULT res;
+
+    SDL_LockMutex(renderer->fenceLock);
+    if (renderer->availableTimingSlotCount > 0) {
+        slot = renderer->availableTimingSlots[renderer->availableTimingSlotCount - 1];
+        renderer->availableTimingSlotCount -= 1;
+    }
+    SDL_UnlockMutex(renderer->fenceLock);
+
+    if (slot != NULL) {
+        return slot;
+    }
+
+    slot = (D3D12CommandBufferTimingSlot *)SDL_calloc(1, sizeof(D3D12CommandBufferTimingSlot));
+    if (!slot) {
+        return NULL;
+    }
+
+    D3D12_QUERY_HEAP_DESC heapDesc;
+    SDL_zero(heapDesc);
+    heapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    heapDesc.Count = 2;
+    heapDesc.NodeMask = 0;
+
+    res = ID3D12Device_CreateQueryHeap(
+        renderer->device,
+        &heapDesc,
+        D3D_GUID(D3D_IID_ID3D12QueryHeap),
+        (void **)&slot->queryHeap);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Could not create timestamp query heap!", res);
+        D3D12_INTERNAL_DestroyTimingSlot(slot);
+        return NULL;
+    }
+
+    D3D12_HEAP_PROPERTIES heapProperties;
+    SDL_zero(heapProperties);
+    heapProperties.Type = D3D12_HEAP_TYPE_READBACK;
+    heapProperties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    heapProperties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+
+    D3D12_RESOURCE_DESC bufferDesc;
+    SDL_zero(bufferDesc);
+    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufferDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    bufferDesc.Width = sizeof(Uint64) * 2;
+    bufferDesc.Height = 1;
+    bufferDesc.DepthOrArraySize = 1;
+    bufferDesc.MipLevels = 1;
+    bufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+    bufferDesc.SampleDesc.Count = 1;
+    bufferDesc.SampleDesc.Quality = 0;
+    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    res = ID3D12Device_CreateCommittedResource(
+        renderer->device,
+        &heapProperties,
+        D3D12_HEAP_FLAG_NONE,
+        &bufferDesc,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        NULL,
+        D3D_GUID(D3D_IID_ID3D12Resource),
+        (void **)&slot->readbackBuffer);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Could not create timestamp readback buffer!", res);
+        D3D12_INTERNAL_DestroyTimingSlot(slot);
+        return NULL;
+    }
+
+    return slot;
+}
+
+static void D3D12_INTERNAL_ReturnTimingSlotLocked(
+    D3D12Renderer *renderer,
+    D3D12CommandBufferTimingSlot *slot)
+{
+    if (!slot) {
+        return;
+    }
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->availableTimingSlots,
+        D3D12CommandBufferTimingSlot *,
+        renderer->availableTimingSlotCount + 1,
+        renderer->availableTimingSlotCapacity,
+        renderer->availableTimingSlotCapacity ? renderer->availableTimingSlotCapacity * 2 : 4);
+    renderer->availableTimingSlots[renderer->availableTimingSlotCount] = slot;
+    renderer->availableTimingSlotCount += 1;
+}
+
+static void D3D12_INTERNAL_ReturnTimingSlot(
+    D3D12Renderer *renderer,
+    D3D12CommandBufferTimingSlot *slot)
+{
+    if (!slot) {
+        return;
+    }
+    SDL_LockMutex(renderer->fenceLock);
+    D3D12_INTERNAL_ReturnTimingSlotLocked(renderer, slot);
+    SDL_UnlockMutex(renderer->fenceLock);
+}
+
 static void D3D12_INTERNAL_ReleaseFenceToPool(
     D3D12Renderer *renderer,
     D3D12Fence *fence)
 {
     SDL_LockMutex(renderer->fenceLock);
+
+    if (fence->timingSlot != NULL) {
+        D3D12_INTERNAL_ReturnTimingSlotLocked(renderer, fence->timingSlot);
+        fence->timingSlot = NULL;
+    }
+    fence->timingEnabled = false;
 
     EXPAND_ARRAY_IF_NEEDED(
         renderer->availableFences,
@@ -1582,6 +1724,103 @@ static bool D3D12_QueryFence(
 {
     D3D12Fence *d3d12Fence = (D3D12Fence *)fence;
     return ID3D12Fence_GetCompletedValue(d3d12Fence->handle) == D3D12_FENCE_SIGNAL_VALUE;
+}
+
+static bool D3D12_SetCommandBufferTimingEnabled(
+    SDL_GPUCommandBuffer *commandBuffer,
+    bool enabled)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
+
+    if (!enabled) {
+        d3d12CommandBuffer->timingEnabled = false;
+        return true;
+    }
+
+    if (renderer->timestampFrequency == 0) {
+        SDL_SetError("GPU command buffer timing is not supported by this D3D12 device");
+        return false;
+    }
+
+    if (d3d12CommandBuffer->timingSlot == NULL) {
+        d3d12CommandBuffer->timingSlot = D3D12_INTERNAL_AcquireTimingSlot(renderer);
+        if (d3d12CommandBuffer->timingSlot == NULL) {
+            return false;
+        }
+        ID3D12GraphicsCommandList_EndQuery(
+            d3d12CommandBuffer->graphicsCommandList,
+            d3d12CommandBuffer->timingSlot->queryHeap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0);
+    }
+
+    d3d12CommandBuffer->timingEnabled = true;
+    return true;
+}
+
+static Uint64 D3D12_INTERNAL_TicksToNS(Uint64 ticks, UINT64 freq)
+{
+    if (freq <= 18000000000ULL) {
+        return (ticks / freq) * 1000000000ULL + ((ticks % freq) * 1000000000ULL) / freq;
+    }
+    return (Uint64)((double)ticks * (1.0e9 / (double)freq));
+}
+
+static bool D3D12_GetFenceCommandBufferTimeNS(
+    SDL_GPURenderer *driverData,
+    SDL_GPUFence *fence,
+    Uint64 *startNS,
+    Uint64 *endNS)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12Fence *d3d12Fence = (D3D12Fence *)fence;
+    D3D12_RANGE readRange;
+    D3D12_RANGE writtenRange;
+    void *mapped = NULL;
+    Uint64 ticks[2] = { 0, 0 };
+    HRESULT res;
+
+    if (renderer->timestampFrequency == 0 ||
+        !d3d12Fence->timingEnabled ||
+        d3d12Fence->timingSlot == NULL) {
+        return false;
+    }
+
+    if (ID3D12Fence_GetCompletedValue(d3d12Fence->handle) != D3D12_FENCE_SIGNAL_VALUE) {
+        return false;
+    }
+
+    readRange.Begin = 0;
+    readRange.End = sizeof(ticks);
+    res = ID3D12Resource_Map(
+        d3d12Fence->timingSlot->readbackBuffer,
+        0,
+        &readRange,
+        &mapped);
+    if (FAILED(res) || mapped == NULL) {
+        return false;
+    }
+
+    SDL_memcpy(ticks, mapped, sizeof(ticks));
+
+    writtenRange.Begin = 0;
+    writtenRange.End = 0;
+    ID3D12Resource_Unmap(
+        d3d12Fence->timingSlot->readbackBuffer,
+        0,
+        &writtenRange);
+
+    const Uint64 s = D3D12_INTERNAL_TicksToNS(ticks[0], renderer->timestampFrequency);
+    const Uint64 deltaTicks = (ticks[1] >= ticks[0]) ? (ticks[1] - ticks[0]) : 0;
+    const Uint64 dur = D3D12_INTERNAL_TicksToNS(deltaTicks, renderer->timestampFrequency);
+    if (startNS != NULL) {
+        *startNS = s;
+    }
+    if (endNS != NULL) {
+        *endNS = s + dur;
+    }
+    return true;
 }
 
 static void D3D12_INTERNAL_DestroyDescriptorHeap(D3D12DescriptorHeap *descriptorHeap)
@@ -1619,6 +1858,9 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     if (commandBuffer->commandAllocator) {
         ID3D12CommandAllocator_Release(commandBuffer->commandAllocator);
     }
+    if (commandBuffer->timingSlot) {
+        D3D12_INTERNAL_DestroyTimingSlot(commandBuffer->timingSlot);
+    }
     SDL_free(commandBuffer->presentDatas);
     SDL_free(commandBuffer->usedTextures);
     SDL_free(commandBuffer->usedBuffers);
@@ -1641,6 +1883,9 @@ static void D3D12_INTERNAL_DestroyFence(D3D12Fence *fence)
     }
     if (fence->event) {
         CloseHandle(fence->event);
+    }
+    if (fence->timingSlot) {
+        D3D12_INTERNAL_DestroyTimingSlot(fence->timingSlot);
     }
     SDL_free(fence);
 }
@@ -1694,12 +1939,19 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
         }
     }
 
+    // Release command buffer timing slots
+    for (Uint32 i = 0; i < renderer->availableTimingSlotCount; i += 1) {
+        D3D12_INTERNAL_DestroyTimingSlot(renderer->availableTimingSlots[i]);
+        renderer->availableTimingSlots[i] = NULL;
+    }
+
     // Clean up allocations
     SDL_free(renderer->availableCommandBuffers);
     SDL_free(renderer->submittedCommandBuffers);
     SDL_free(renderer->uniformBufferPool);
     SDL_free(renderer->claimedWindows);
     SDL_free(renderer->availableFences);
+    SDL_free(renderer->availableTimingSlots);
     SDL_free(renderer->buffersToDestroy);
     SDL_free(renderer->texturesToDestroy);
     SDL_free(renderer->samplersToDestroy);
@@ -7422,6 +7674,8 @@ static D3D12Fence *D3D12_INTERNAL_AcquireFence(
 
     SDL_UnlockMutex(renderer->fenceLock);
 
+    fence->timingSlot = NULL;
+    fence->timingEnabled = false;
     (void)SDL_AtomicIncRef(&fence->referenceCount);
     return fence;
 }
@@ -7615,6 +7869,8 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
     SDL_zeroa(commandBuffer->computeUniformBuffers);
 
     commandBuffer->autoReleaseFence = true;
+    commandBuffer->timingSlot = NULL;
+    commandBuffer->timingEnabled = false;
 
     return (SDL_GPUCommandBuffer *)commandBuffer;
 }
@@ -7978,6 +8234,12 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     // Reset presentation
     commandBuffer->presentDataCount = 0;
 
+    if (commandBuffer->timingSlot != NULL) {
+        D3D12_INTERNAL_ReturnTimingSlot(renderer, commandBuffer->timingSlot);
+        commandBuffer->timingSlot = NULL;
+    }
+    commandBuffer->timingEnabled = false;
+
     // The fence is now available (unless SubmitAndAcquireFence was called)
     if (commandBuffer->autoReleaseFence) {
         D3D12_ReleaseFence(
@@ -8067,6 +8329,22 @@ static bool D3D12_INTERNAL_Submit(
             &barrierDesc);
     }
 
+    if (d3d12CommandBuffer->timingSlot != NULL) {
+        ID3D12GraphicsCommandList_EndQuery(
+            d3d12CommandBuffer->graphicsCommandList,
+            d3d12CommandBuffer->timingSlot->queryHeap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            1);
+        ID3D12GraphicsCommandList_ResolveQueryData(
+            d3d12CommandBuffer->graphicsCommandList,
+            d3d12CommandBuffer->timingSlot->queryHeap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            2,
+            d3d12CommandBuffer->timingSlot->readbackBuffer,
+            0);
+    }
+
     // Notify the command buffer that we have completed recording
     res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
@@ -8097,6 +8375,11 @@ static bool D3D12_INTERNAL_Submit(
         SDL_UnlockMutex(renderer->submitLock);
         return false;
     }
+
+    d3d12CommandBuffer->inFlightFence->timingSlot = d3d12CommandBuffer->timingSlot;
+    d3d12CommandBuffer->inFlightFence->timingEnabled = d3d12CommandBuffer->timingEnabled;
+    d3d12CommandBuffer->timingSlot = NULL;
+    d3d12CommandBuffer->timingEnabled = false;
 
     // Return the fence while submitLock is held, another thread could
     // recycle this command buffer as soon as the lock is released.
@@ -9934,6 +10217,18 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         s_CommandQueue = renderer->commandQueue;
     }
 #endif
+
+    {
+        UINT64 timestampFrequency = 0;
+        if (SUCCEEDED(ID3D12CommandQueue_GetTimestampFrequency(renderer->commandQueue, &timestampFrequency)) &&
+            timestampFrequency > 0) {
+            renderer->timestampFrequency = timestampFrequency;
+        }
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN,
+            renderer->timestampFrequency > 0);
+    }
 
     // Create indirect command signatures
 
