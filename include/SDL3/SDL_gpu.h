@@ -591,6 +591,36 @@ typedef struct SDL_GPUGraphicsPipeline SDL_GPUGraphicsPipeline;
 typedef struct SDL_GPUCommandBuffer SDL_GPUCommandBuffer;
 
 /**
+ * A callback invoked immediately before a command buffer is submitted to the
+ * GPU queue.
+ *
+ * Pre-submit callbacks execute in FIFO registration order during
+ * SDL_SubmitGPUCommandBuffer() or SDL_SubmitGPUCommandBufferAndAcquireFence(),
+ * after command encoding finishes and immediately prior to hardware queue
+ * submission. They are not invoked if the command buffer is cancelled via
+ * SDL_CancelGPUCommandBuffer().
+ *
+ * Inside the callback, the application must not record commands onto,
+ * register additional callbacks on, submit, or cancel `command_buffer`. The
+ * callback is intended for lightweight CPU-side updates immediately before
+ * queue submission, such as sampling late tracking poses, writing into
+ * persistently mapped buffers, and calling SDL_FlushGPUBufferRange().
+ *
+ * \param command_buffer the command buffer about to be submitted.
+ * \param userdata an app-controlled pointer passed to
+ *                 SDL_AddGPUCommandBufferPreSubmitCallback().
+ *
+ * \since This datatype is available since SDL 3.5.0.
+ *
+ * \sa SDL_AddGPUCommandBufferPreSubmitCallback
+ * \sa SDL_GetGPUBufferMappedPointer
+ * \sa SDL_FlushGPUBufferRange
+ */
+typedef void (SDLCALL *SDL_GPUPreSubmitCallback)(
+    SDL_GPUCommandBuffer *command_buffer,
+    void *userdata);
+
+/**
  * An opaque handle representing a render pass.
  *
  * This handle is transient and should not be held or referenced after
@@ -3011,6 +3041,11 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * fragment density map attachments (`SDL_GPU_TEXTUREUSAGE_SUBSAMPLED`) and
  * immutable subsampled samplers are supported.
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN`: True if GPU
+ * buffers can be created persistently mapped for direct CPU writes via
+ * `SDL_PROP_GPU_BUFFER_CREATE_PERSISTENT_MAP_BOOLEAN`,
+ * SDL_GetGPUBufferMappedPointer(), and SDL_FlushGPUBufferRange().
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -3041,8 +3076,9 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_MAX_LAYERS_NUMBER      "SDL.gpu.device.cap.foveation_max_layers"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_DYNAMIC_BOOLEAN        "SDL.gpu.device.cap.foveation_dynamic"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_OFFSET_BOOLEAN         "SDL.gpu.device.cap.foveation_offset"
-#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN  "SDL.gpu.device.cap.foveation_compute_write"
-#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_SUBSAMPLED_BOOLEAN     "SDL.gpu.device.cap.foveation_subsampled"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN    "SDL.gpu.device.cap.foveation_compute_write"
+#define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_SUBSAMPLED_BOOLEAN       "SDL.gpu.device.cap.foveation_subsampled"
+#define SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN  "SDL.gpu.device.cap.persistent_mapped_buffers"
 
 /**
  * Queries the foveated rendering capabilities of a GPU device.
@@ -3945,6 +3981,14 @@ extern SDL_DECLSPEC SDL_GPUTexture * SDLCALL SDL_CreateGPUTexture(
  *
  * - `SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING`: a name that can be displayed in
  *   debugging tools.
+ * - `SDL_PROP_GPU_BUFFER_CREATE_PERSISTENT_MAP_BOOLEAN`: if true, allocates
+ *   the buffer in host-visible GPU-readable memory with a stable CPU mapping
+ *   for its entire lifetime, retrievable via SDL_GetGPUBufferMappedPointer().
+ *   Check `SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN` on
+ *   SDL_GetGPUDeviceProperties(). Persistent mapped buffers must specify at
+ *   least one read usage flag, cannot include
+ *   `SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE`, cannot be cycled, and cannot
+ *   be used as the destination of copy or upload commands.
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the buffer to create.
@@ -3953,6 +3997,8 @@ extern SDL_DECLSPEC SDL_GPUTexture * SDLCALL SDL_CreateGPUTexture(
  *
  * \since This function is available since SDL 3.2.0.
  *
+ * \sa SDL_GetGPUBufferMappedPointer
+ * \sa SDL_FlushGPUBufferRange
  * \sa SDL_UploadToGPUBuffer
  * \sa SDL_DownloadFromGPUBuffer
  * \sa SDL_CopyGPUBufferToBuffer
@@ -3970,7 +4016,77 @@ extern SDL_DECLSPEC SDL_GPUBuffer * SDLCALL SDL_CreateGPUBuffer(
     SDL_GPUDevice *device,
     const SDL_GPUBufferCreateInfo *createinfo);
 
-#define SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING "SDL.gpu.buffer.create.name"
+#define SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING           "SDL.gpu.buffer.create.name"
+#define SDL_PROP_GPU_BUFFER_CREATE_PERSISTENT_MAP_BOOLEAN "SDL.gpu.buffer.create.persistent_map"
+
+/**
+ * Returns the persistently mapped CPU pointer for a GPU buffer.
+ *
+ * The buffer must have been created with
+ * `SDL_PROP_GPU_BUFFER_CREATE_PERSISTENT_MAP_BOOLEAN` set to true. The
+ * returned pointer remains valid and fixed until the buffer is released with
+ * SDL_ReleaseGPUBuffer().
+ *
+ * The application is responsible for synchronizing CPU writes against
+ * in-flight GPU reads (for example, by ring-buffering per-frame slices or
+ * waiting on a fence), and should call SDL_FlushGPUBufferRange() after writing
+ * and before command buffer submission to guarantee visibility on non-coherent
+ * memory heaps.
+ *
+ * \param device a GPU context.
+ * \param buffer a buffer created with persistent mapping enabled.
+ * \returns the mapped CPU pointer on success, or NULL if the buffer is not
+ *          persistently mapped or on error; call SDL_GetError() for more
+ *          information.
+ *
+ * \threadsafety It is safe to call this function from any thread while the
+ *               buffer is alive.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUBuffer
+ * \sa SDL_FlushGPUBufferRange
+ * \sa SDL_AddGPUCommandBufferPreSubmitCallback
+ */
+extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUBufferMappedPointer(
+    SDL_GPUDevice *device,
+    SDL_GPUBuffer *buffer);
+
+/**
+ * Flushes CPU writes to a byte range of a persistently mapped GPU buffer.
+ *
+ * Call this after modifying memory obtained from
+ * SDL_GetGPUBufferMappedPointer() and before submitting a command buffer that
+ * reads the modified range. On host-coherent memory (such as Metal shared
+ * buffers, Direct3D 12 upload heaps, and coherent Vulkan memory), this
+ * function validates its parameters and returns true without issuing a cache
+ * flush. On non-coherent Vulkan memory, it flushes the aligned range via
+ * `vkFlushMappedMemoryRanges()`.
+ *
+ * A `size` of 0 with `offset <= buffer_size` is treated as a valid no-op.
+ *
+ * \param device a GPU context.
+ * \param buffer a buffer created with persistent mapping enabled.
+ * \param offset byte offset from the start of the buffer.
+ * \param size number of bytes to flush.
+ * \returns true on success, or false on error; call SDL_GetError() for more
+ *          information.
+ *
+ * \threadsafety It is safe to call this function from any thread while the
+ *               buffer is alive, including from inside an
+ *               SDL_GPUPreSubmitCallback.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUBuffer
+ * \sa SDL_GetGPUBufferMappedPointer
+ * \sa SDL_AddGPUCommandBufferPreSubmitCallback
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_FlushGPUBufferRange(
+    SDL_GPUDevice *device,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    Uint32 size);
 
 /**
  * Creates a transfer buffer to be used when uploading to or downloading from
@@ -4294,6 +4410,45 @@ extern SDL_DECLSPEC SDL_GPUCommandBuffer * SDLCALL SDL_AcquireGPUCommandBuffer(
 extern SDL_DECLSPEC bool SDLCALL SDL_SetGPUCommandBufferTimingEnabled(
     SDL_GPUCommandBuffer *command_buffer,
     bool enabled);
+
+/**
+ * Registers a callback to run immediately before a command buffer is
+ * submitted to the GPU queue.
+ *
+ * Multiple callbacks may be registered on the same command buffer; they are
+ * invoked in FIFO registration order during SDL_SubmitGPUCommandBuffer() or
+ * SDL_SubmitGPUCommandBufferAndAcquireFence(), after command encoding ends
+ * and immediately prior to hardware queue submission. Callbacks are discarded
+ * without being invoked if the command buffer is cancelled with
+ * SDL_CancelGPUCommandBuffer().
+ *
+ * This mechanism enables low-latency pre-submit CPU updates (such as late
+ * latching tracking poses into persistently mapped GPU buffers) without
+ * requiring an extra copy pass.
+ *
+ * \param command_buffer a command buffer that has not been submitted or
+ *                       cancelled.
+ * \param callback the function to invoke immediately before queue submission.
+ * \param userdata an app-controlled pointer passed to `callback`.
+ * \returns true on success, or false on error; call SDL_GetError() for more
+ *          information.
+ *
+ * \threadsafety This must be called from the thread the command buffer was
+ *               acquired on.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_GPUPreSubmitCallback
+ * \sa SDL_SubmitGPUCommandBuffer
+ * \sa SDL_SubmitGPUCommandBufferAndAcquireFence
+ * \sa SDL_CancelGPUCommandBuffer
+ * \sa SDL_GetGPUBufferMappedPointer
+ * \sa SDL_FlushGPUBufferRange
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_AddGPUCommandBufferPreSubmitCallback(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUPreSubmitCallback callback,
+    void *userdata);
 
 /* Uniform Data */
 

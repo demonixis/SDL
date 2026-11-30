@@ -542,6 +542,8 @@ typedef struct MetalBuffer
 
 typedef struct MetalBufferContainer
 {
+    BufferCommonHeader header;
+
     MetalBuffer *activeBuffer;
     Uint32 size;
 
@@ -795,6 +797,7 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(commandBuffer->usedTextures);
         SDL_free(commandBuffer->usedUniformBuffers);
         SDL_free(commandBuffer->windowDatas);
+        SDL_GPU_FreePreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
         SDL_free(commandBuffer);
     }
     SDL_free(renderer->availableCommandBuffers);
@@ -2002,12 +2005,18 @@ static MetalBuffer *METAL_INTERNAL_CreateBuffer(
 static MetalBufferContainer *METAL_INTERNAL_CreateBufferContainer(
     MetalRenderer *renderer,
     Uint32 size,
+    SDL_GPUBufferUsageFlags usage,
     bool isPrivate,
     bool isWriteOnly,
+    bool persistentMap,
     const char *debugName)
 {
     MetalBufferContainer *container = SDL_calloc(1, sizeof(MetalBufferContainer));
     MTLResourceOptions resourceOptions;
+
+    container->header.size = size;
+    container->header.usage = usage;
+    container->header.persistent_mapped = persistentMap;
 
     container->size = size;
     container->bufferCapacity = 1;
@@ -2023,6 +2032,8 @@ static MetalBufferContainer *METAL_INTERNAL_CreateBufferContainer(
 
     if (isPrivate) {
         resourceOptions = MTLResourceStorageModePrivate;
+    } else if (persistentMap) {
+        resourceOptions = MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
     } else {
         if (isWriteOnly) {
             resourceOptions = MTLResourceCPUCacheModeWriteCombined;
@@ -2036,6 +2047,12 @@ static MetalBufferContainer *METAL_INTERNAL_CreateBufferContainer(
         size,
         resourceOptions,
         debugName);
+    if (container->buffers[0] == NULL) {
+        SDL_free(container->buffers);
+        SDL_free(container->debugName);
+        SDL_free(container);
+        return NULL;
+    }
 
     container->activeBuffer = container->buffers[0];
 
@@ -2046,16 +2063,59 @@ static SDL_GPUBuffer *METAL_CreateBuffer(
     SDL_GPURenderer *driverData,
     SDL_GPUBufferUsageFlags usage,
     Uint32 size,
+    bool persistentMap,
     const char *debugName)
 {
     @autoreleasepool {
         return (SDL_GPUBuffer *)METAL_INTERNAL_CreateBufferContainer(
             (MetalRenderer *)driverData,
             size,
-            true,
-            false,
+            usage,
+            !persistentMap,
+            persistentMap,
+            persistentMap,
             debugName);
     }
+}
+
+static void *METAL_GetBufferMappedPointer(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer)
+{
+    MetalBufferContainer *container = (MetalBufferContainer *)buffer;
+    (void)driverData;
+
+    if (!container->header.persistent_mapped ||
+        container->activeBuffer == NULL ||
+        container->activeBuffer->handle == nil) {
+        SDL_SetError("Buffer is not persistently mapped");
+        return NULL;
+    }
+
+    return [container->activeBuffer->handle contents];
+}
+
+static bool METAL_FlushBufferRange(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    Uint32 size)
+{
+    MetalBufferContainer *container = (MetalBufferContainer *)buffer;
+    (void)driverData;
+    (void)offset;
+    (void)size;
+
+    if (!container->header.persistent_mapped ||
+        container->activeBuffer == NULL ||
+        container->activeBuffer->handle == nil) {
+        SDL_SetError("Buffer is not persistently mapped");
+        return false;
+    }
+
+    // Persistent mapped buffers use MTLResourceStorageModeShared, whose CPU writes
+    // before [commandBuffer commit] are automatically visible to the GPU.
+    return true;
 }
 
 static SDL_GPUTransferBuffer *METAL_CreateTransferBuffer(
@@ -2068,8 +2128,10 @@ static SDL_GPUTransferBuffer *METAL_CreateTransferBuffer(
         return (SDL_GPUTransferBuffer *)METAL_INTERNAL_CreateBufferContainer(
             (MetalRenderer *)driverData,
             size,
+            0,
             false,
             usage == SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+            false,
             debugName);
     }
 }
@@ -2106,7 +2168,7 @@ static MetalBuffer *METAL_INTERNAL_PrepareBufferForWrite(
     Uint32 i;
 
     // Cycle if needed
-    if (cycle && SDL_GetAtomicInt(&container->activeBuffer->referenceCount) > 0) {
+    if (cycle && !container->header.persistent_mapped && SDL_GetAtomicInt(&container->activeBuffer->referenceCount) > 0) {
         for (i = 0; i < container->bufferCount; i += 1) {
             if (SDL_GetAtomicInt(&container->buffers[i]->referenceCount) == 0) {
                 container->activeBuffer = container->buffers[i];
@@ -4180,6 +4242,8 @@ static void METAL_INTERNAL_CleanCommandBuffer(
         commandBuffer->blitEncoder = nil;
     }
 
+    SDL_GPU_ClearPreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
+
     // Uniform buffers are now available
 
     SDL_LockMutex(renderer->acquireUniformBufferLock);
@@ -5043,6 +5107,7 @@ static bool METAL_INTERNAL_Submit(
         SDL_LockMutex(renderer->submitLock);
 
         if (!METAL_INTERNAL_AcquireFence(renderer, metalCommandBuffer)) {
+            SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
             SDL_UnlockMutex(renderer->submitLock);
             return false;
         }
@@ -5084,6 +5149,9 @@ static bool METAL_INTERNAL_Submit(
 
             windowData->frameCounter = (windowData->frameCounter + 1) % renderer->allowedFramesInFlight;
         }
+
+        // Run pre-submit callbacks immediately before committing to the Metal queue
+        SDL_GPU_RunPreSubmitCallbacks(commandBuffer);
 
         // Submit the command buffer
         [handle commit];
@@ -5757,6 +5825,10 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
             (Sint64)renderer->maxViewports);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
+            true);
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");

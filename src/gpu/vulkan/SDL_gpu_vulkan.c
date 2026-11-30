@@ -501,6 +501,7 @@ typedef struct VulkanMemoryUsedRegion
     VkDeviceSize resourceSize;   // differs from size based on alignment
     VkDeviceSize alignment;
     Uint8 isBuffer;
+    bool isPinned;
     union
     {
         VulkanBuffer *vulkanBuffer;
@@ -533,6 +534,8 @@ struct VulkanMemoryAllocation
     VkDeviceSize freeSpace;
     VkDeviceSize usedSpace;
     Uint8 *mapPointer;
+    bool isHostCoherent;
+    Uint32 pinnedRegionCount; // Prevents defragmentation while persistent mapped buffers are bound
     SDL_Mutex *memoryLock;
     SDL_AtomicInt referenceCount; // Used to avoid defrag races
 };
@@ -548,7 +551,8 @@ typedef enum VulkanBufferType
 {
     VULKAN_BUFFER_TYPE_GPU,
     VULKAN_BUFFER_TYPE_UNIFORM,
-    VULKAN_BUFFER_TYPE_TRANSFER
+    VULKAN_BUFFER_TYPE_TRANSFER,
+    VULKAN_BUFFER_TYPE_PERSISTENT_MAP
 } VulkanBufferType;
 
 struct VulkanBuffer
@@ -572,6 +576,8 @@ struct VulkanBuffer
 
 struct VulkanBufferContainer
 {
+    BufferCommonHeader header;
+
     VulkanBuffer *activeBuffer;
 
     VulkanBuffer **buffers;
@@ -1511,7 +1517,8 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
         currentAllocator = &renderer->memoryAllocator->subAllocators[memoryType];
 
         for (allocationIndex = 0; allocationIndex < currentAllocator->allocationCount; allocationIndex += 1) {
-            if (currentAllocator->allocations[allocationIndex]->availableForAllocation == 1) {
+            if (currentAllocator->allocations[allocationIndex]->availableForAllocation == 1 &&
+                currentAllocator->allocations[allocationIndex]->pinnedRegionCount == 0) {
                 if (currentAllocator->allocations[allocationIndex]->freeRegionCount > 1) {
                     EXPAND_ARRAY_IF_NEEDED(
                         renderer->allocationsToDefrag,
@@ -1691,6 +1698,7 @@ static VulkanMemoryUsedRegion *VULKAN_INTERNAL_NewMemoryUsedRegion(
     memoryUsedRegion->resourceOffset = resourceOffset;
     memoryUsedRegion->resourceSize = resourceSize;
     memoryUsedRegion->alignment = alignment;
+    memoryUsedRegion->isPinned = false;
 
     allocation->usedSpace += size;
 
@@ -1724,6 +1732,10 @@ static void VULKAN_INTERNAL_RemoveMemoryUsedRegion(
     usedRegion->allocation->usedSpace -= usedRegion->size;
 
     usedRegion->allocation->usedRegionCount -= 1;
+
+    if (usedRegion->isPinned && usedRegion->allocation->pinnedRegionCount > 0) {
+        usedRegion->allocation->pinnedRegionCount -= 1;
+    }
 
     VULKAN_INTERNAL_NewMemoryFreeRegion(
         renderer,
@@ -1964,6 +1976,10 @@ static Uint8 VULKAN_INTERNAL_AllocateMemory(
     allocation->size = allocationSize;
     allocation->freeSpace = 0; // added by FreeRegions
     allocation->usedSpace = 0; // added by UsedRegions
+    allocation->isHostCoherent =
+        (renderer->memoryProperties.memoryTypes[memoryTypeIndex].propertyFlags &
+         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    allocation->pinnedRegionCount = 0;
     allocation->memoryLock = SDL_CreateMutex();
 
     allocator->allocationCount += 1;
@@ -2084,6 +2100,7 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
     VkMemoryRequirements *memoryRequirements,
     VkDeviceSize resourceSize, // may be different from requirements size!
     bool dedicated,            // the entire memory allocation should be used for this resource
+    bool pinAllocation,        // prevents defragmentation while this region is bound
     VkBuffer buffer,           // may be VK_NULL_HANDLE
     VkImage image,             // may be VK_NULL_HANDLE
     VulkanMemoryUsedRegion **pMemoryUsedRegion)
@@ -2160,6 +2177,10 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
                 memoryRequirements->alignment);
 
             usedRegion->isBuffer = buffer != VK_NULL_HANDLE;
+            if (pinAllocation) {
+                usedRegion->isPinned = true;
+                allocation->pinnedRegionCount += 1;
+            }
 
             newRegionSize = region->size - ((alignedOffset - region->offset) + requiredSize);
             newRegionOffset = alignedOffset + requiredSize;
@@ -2250,6 +2271,10 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
         memoryRequirements->alignment);
 
     usedRegion->isBuffer = buffer != VK_NULL_HANDLE;
+    if (pinAllocation) {
+        usedRegion->isPinned = true;
+        allocation->pinnedRegionCount += 1;
+    }
 
     region = allocation->freeRegions[0];
 
@@ -2334,6 +2359,7 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForImage(
                 &memoryRequirements,
                 memoryRequirements.size,
                 dedicated,
+                false,
                 VK_NULL_HANDLE,
                 image,
                 usedRegion);
@@ -2372,6 +2398,7 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForImage(
                 &memoryRequirements,
                 memoryRequirements.size,
                 dedicated,
+                false,
                 VK_NULL_HANDLE,
                 image,
                 usedRegion);
@@ -2498,6 +2525,13 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForBuffer(
 
         tolerableMemoryPropertyFlags |=
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    } else if (type == VULKAN_BUFFER_TYPE_PERSISTENT_MAP) {
+        requiredMemoryPropertyFlags |=
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        preferredMemoryPropertyFlags |=
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     } else {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "Unrecognized buffer type!");
         return 0;
@@ -2512,6 +2546,8 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForBuffer(
         &memoryRequirements,
         &memoryTypeCount);
 
+    bool pinAllocation = (type == VULKAN_BUFFER_TYPE_PERSISTENT_MAP);
+
     for (i = 0; i < memoryTypeCount; i += 1) {
         bindResult = VULKAN_INTERNAL_BindResourceMemory(
             renderer,
@@ -2519,6 +2555,7 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForBuffer(
             &memoryRequirements,
             size,
             dedicated,
+            pinAllocation,
             buffer,
             VK_NULL_HANDLE,
             usedRegion);
@@ -2530,6 +2567,38 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForBuffer(
     }
 
     SDL_free(memoryTypesToTry);
+
+    // Fallback to non-coherent host-visible memory if coherent host-visible allocation failed
+    if (bindResult != 1 && type == VULKAN_BUFFER_TYPE_PERSISTENT_MAP) {
+        memoryTypesToTry = VULKAN_INTERNAL_FindBestBufferMemoryTypes(
+            renderer,
+            buffer,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            0,
+            &memoryRequirements,
+            &memoryTypeCount);
+
+        for (i = 0; i < memoryTypeCount; i += 1) {
+            bindResult = VULKAN_INTERNAL_BindResourceMemory(
+                renderer,
+                memoryTypesToTry[i],
+                &memoryRequirements,
+                size,
+                dedicated,
+                true,
+                buffer,
+                VK_NULL_HANDLE,
+                usedRegion);
+
+            if (bindResult == 1) {
+                selectedMemoryTypeIndex = memoryTypesToTry[i];
+                break;
+            }
+        }
+
+        SDL_free(memoryTypesToTry);
+    }
 
     // Check for warnings on success
     if (bindResult == 1) {
@@ -3484,6 +3553,7 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
         SDL_free(commandBuffer->usedComputePipelines);
         SDL_free(commandBuffer->usedFramebuffers);
         SDL_free(commandBuffer->usedUniformBuffers);
+        SDL_GPU_FreePreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
 
         SDL_free(commandBuffer);
     }
@@ -4779,6 +4849,10 @@ static VulkanBufferContainer *VULKAN_INTERNAL_CreateBufferContainer(
     }
 
     bufferContainer = SDL_calloc(1, sizeof(VulkanBufferContainer));
+
+    bufferContainer->header.size = (Uint32)size;
+    bufferContainer->header.usage = usageFlags;
+    bufferContainer->header.persistent_mapped = (type == VULKAN_BUFFER_TYPE_PERSISTENT_MAP);
 
     bufferContainer->activeBuffer = buffer;
     buffer->container = bufferContainer;
@@ -6870,6 +6944,7 @@ static VulkanBuffer *VULKAN_INTERNAL_PrepareBufferForWrite(
 {
     if (
         cycle &&
+        !bufferContainer->header.persistent_mapped &&
         SDL_GetAtomicInt(&bufferContainer->activeBuffer->referenceCount) > 0) {
         VULKAN_INTERNAL_CycleActiveBuffer(
             renderer,
@@ -8037,15 +8112,93 @@ static SDL_GPUBuffer *VULKAN_CreateBuffer(
     SDL_GPURenderer *driverData,
     SDL_GPUBufferUsageFlags usageFlags,
     Uint32 size,
+    bool persistentMap,
     const char *debugName)
 {
     return (SDL_GPUBuffer *)VULKAN_INTERNAL_CreateBufferContainer(
         (VulkanRenderer *)driverData,
         (VkDeviceSize)size,
         usageFlags,
-        VULKAN_BUFFER_TYPE_GPU,
+        persistentMap ? VULKAN_BUFFER_TYPE_PERSISTENT_MAP : VULKAN_BUFFER_TYPE_GPU,
         false,
         debugName);
+}
+
+static void *VULKAN_GetBufferMappedPointer(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer)
+{
+    VulkanBufferContainer *container = (VulkanBufferContainer *)buffer;
+    (void)driverData;
+
+    if (!container->header.persistent_mapped ||
+        container->activeBuffer == NULL ||
+        container->activeBuffer->usedRegion == NULL ||
+        container->activeBuffer->usedRegion->allocation == NULL ||
+        container->activeBuffer->usedRegion->allocation->mapPointer == NULL) {
+        SDL_SetError("Buffer is not persistently mapped");
+        return NULL;
+    }
+
+    return container->activeBuffer->usedRegion->allocation->mapPointer +
+           container->activeBuffer->usedRegion->resourceOffset;
+}
+
+static bool VULKAN_FlushBufferRange(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    Uint32 size)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanBufferContainer *container = (VulkanBufferContainer *)buffer;
+    VulkanMemoryUsedRegion *usedRegion;
+    VulkanMemoryAllocation *allocation;
+
+    if (!container->header.persistent_mapped ||
+        container->activeBuffer == NULL ||
+        container->activeBuffer->usedRegion == NULL ||
+        container->activeBuffer->usedRegion->allocation == NULL) {
+        SDL_SetError("Buffer is not persistently mapped");
+        return false;
+    }
+
+    usedRegion = container->activeBuffer->usedRegion;
+    allocation = usedRegion->allocation;
+
+    if (allocation->isHostCoherent) {
+        return true;
+    }
+
+    VkDeviceSize atomSize = renderer->physicalDeviceProperties.properties.limits.nonCoherentAtomSize;
+    if (atomSize == 0) {
+        atomSize = 1;
+    }
+
+    VkDeviceSize absStart = usedRegion->resourceOffset + (VkDeviceSize)offset;
+    VkDeviceSize absEnd = absStart + (VkDeviceSize)size;
+    VkDeviceSize alignedStart = (absStart / atomSize) * atomSize;
+    VkDeviceSize alignedEnd = ((absEnd + atomSize - 1) / atomSize) * atomSize;
+    if (alignedEnd > allocation->size) {
+        alignedEnd = allocation->size;
+    }
+
+    VkMappedMemoryRange range;
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.pNext = NULL;
+    range.memory = allocation->memory;
+    range.offset = alignedStart;
+    range.size = alignedEnd - alignedStart;
+
+    SDL_LockMutex(allocation->memoryLock);
+    VkResult vulkanResult = renderer->vkFlushMappedMemoryRanges(
+        renderer->logicalDevice,
+        1,
+        &range);
+    SDL_UnlockMutex(allocation->memoryLock);
+
+    CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkFlushMappedMemoryRanges, false);
+    return true;
 }
 
 static VulkanUniformBuffer *VULKAN_INTERNAL_CreateUniformBuffer(
@@ -10824,7 +10977,7 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
 
     CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkAllocateCommandBuffers, false);
 
-    commandBuffer = SDL_malloc(sizeof(VulkanCommandBuffer));
+    commandBuffer = SDL_calloc(1, sizeof(VulkanCommandBuffer));
     commandBuffer->renderer = renderer;
     commandBuffer->commandPool = vulkanCommandPool;
     commandBuffer->commandBuffer = commandBufferHandle;
@@ -12334,6 +12487,7 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
         commandBuffer->timingSlot = NULL;
     }
     commandBuffer->timingEnabled = false;
+    SDL_GPU_ClearPreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
 
     // Uniform buffers are now available
 
@@ -12614,12 +12768,14 @@ static bool VULKAN_INTERNAL_Submit(
     }
 
     if (!VULKAN_INTERNAL_EndCommandBuffer(renderer, vulkanCommandBuffer)) {
+        SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
         SDL_UnlockMutex(renderer->submitLock);
         return false;
     }
 
     vulkanCommandBuffer->inFlightFence = VULKAN_INTERNAL_AcquireFenceFromPool(renderer);
     if (vulkanCommandBuffer->inFlightFence == NULL) {
+        SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
         SDL_UnlockMutex(renderer->submitLock);
         return false;
     }
@@ -12642,6 +12798,9 @@ static bool VULKAN_INTERNAL_Submit(
     submitInfo.waitSemaphoreCount = vulkanCommandBuffer->waitSemaphoreCount;
     submitInfo.pSignalSemaphores = vulkanCommandBuffer->signalSemaphores;
     submitInfo.signalSemaphoreCount = vulkanCommandBuffer->signalSemaphoreCount;
+
+    // Run pre-submit callbacks immediately before hardware queue submission
+    SDL_GPU_RunPreSubmitCallbacks(commandBuffer);
 
     vulkanResult = renderer->vkQueueSubmit(
         renderer->unifiedQueue,
@@ -15827,6 +15986,10 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
         (Sint64)renderer->maxViewports);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
+        true);
     VULKAN_INTERNAL_CreatePipelineCache(renderer, props);
 
     // FIXME: just move this into this function

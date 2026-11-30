@@ -915,6 +915,8 @@ typedef enum WebGPUBufferMapState
 
 struct WebGPUBufferContainer
 {
+    BufferCommonHeader header;
+
     WebGPUBuffer *activeBuffer;
 
     WebGPUBuffer **buffers;
@@ -1471,6 +1473,10 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
         1);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
+        false);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -1922,6 +1928,7 @@ static void WEBGPU_INTERNAL_FreeCommandBuffer(WebGPUCommandBuffer *cmdBuf)
     SDL_free(cmdBuf->surfaces);
     SDL_free(cmdBuf->acquiredSwapchainTextures);
     SDL_free(cmdBuf->queuedUniformUploads);
+    SDL_GPU_FreePreSubmitCallbacks((SDL_GPUCommandBuffer *)cmdBuf);
     SDL_free(cmdBuf);
 }
 
@@ -4223,6 +4230,10 @@ static WebGPUBufferContainer *WEBGPU_INTERNAL_CreateBufferContainer(
 
     bufferContainer = SDL_calloc(1, sizeof(WebGPUBufferContainer));
 
+    bufferContainer->header.size = (Uint32)size;
+    bufferContainer->header.usage = usageFlags;
+    bufferContainer->header.persistent_mapped = false;
+
     bufferContainer->activeBuffer = buffer;
     buffer->container = bufferContainer;
 
@@ -4429,8 +4440,14 @@ static SDL_GPUBuffer *WEBGPU_CreateBuffer(
     SDL_GPURenderer *driverData,
     SDL_GPUBufferUsageFlags usageFlags,
     Uint32 size,
+    bool persistentMap,
     const char *debugName)
 {
+    if (persistentMap) {
+        SDL_SetError("WebGPU does not support persistent mapped buffers");
+        return NULL;
+    }
+
     // #15981
     if ((usageFlags & SDL_GPU_BUFFERUSAGE_VERTEX) && (usageFlags & SDL_GPU_BUFFERUSAGE_INDEX) && ((WebGPURenderer *)driverData)->debugMode) {
         SDL_assert_release(!"Buffer cannot be created with both VERTEX and INDEX flags!");
@@ -4444,6 +4461,30 @@ static SDL_GPUBuffer *WEBGPU_CreateBuffer(
         WEBGPU_BUFFER_TYPE_GPU,
         false,
         debugName);
+}
+
+static void *WEBGPU_GetBufferMappedPointer(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer)
+{
+    (void)driverData;
+    (void)buffer;
+    SDL_SetError("WebGPU does not support persistent mapped buffers");
+    return NULL;
+}
+
+static bool WEBGPU_FlushBufferRange(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    Uint32 size)
+{
+    (void)driverData;
+    (void)buffer;
+    (void)offset;
+    (void)size;
+    SDL_SetError("WebGPU does not support persistent mapped buffers");
+    return false;
 }
 
 static SDL_GPUTransferBuffer *WEBGPU_CreateTransferBuffer(SDL_GPURenderer *device, SDL_GPUTransferBufferUsage usage, Uint32 size, const char *debugName)
@@ -5494,10 +5535,14 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
 #endif
 
     if (!cmdBuf) {
+        SDL_GPU_FreePreSubmitCallbacks(commandBuffer);
         SDL_free(commandBuffer);
         SDL_UnlockMutex(renderer->submittingCommandBufferLock);
         return false;
     }
+
+    // Run pre-submit callbacks immediately before submitting to the WebGPU queue
+    SDL_GPU_RunPreSubmitCallbacks(commandBuffer);
 
     wgpuQueueSubmit(wrapper->queue, 1, &cmdBuf);
 

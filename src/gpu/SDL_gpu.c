@@ -769,6 +769,10 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
                 deviceProps,
                 SDL_PROP_GPU_DEVICE_CAP_STANDALONE_TIMESTAMPS_BOOLEAN,
                 false);
+            result->supports_persistent_mapped_buffers = SDL_GetBooleanProperty(
+                deviceProps,
+                SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
+                false);
             {
                 Sint64 maxMultiviewViews = SDL_GetNumberProperty(
                     deviceProps,
@@ -1922,12 +1926,99 @@ SDL_GPUBuffer *SDL_CreateGPUBuffer(
     }
 
     const char *debugName = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING, NULL);
+    bool persistentMap = SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_BUFFER_CREATE_PERSISTENT_MAP_BOOLEAN, false);
+
+    if (persistentMap) {
+        if (!device->supports_persistent_mapped_buffers) {
+            SDL_SetError("Device does not support persistent mapped buffers");
+            return NULL;
+        }
+        if (createinfo->usage == 0) {
+            if (device->debug_mode) {
+                SDL_assert_release(!"Persistent mapped buffers must specify at least one read usage flag!");
+            }
+            SDL_SetError("Persistent mapped buffers must specify at least one read usage flag");
+            return NULL;
+        }
+        if ((createinfo->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE) != 0) {
+            if (device->debug_mode) {
+                SDL_assert_release(!"Persistent mapped buffers cannot use SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE!");
+            }
+            SDL_SetError("Persistent mapped buffers cannot use SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE");
+            return NULL;
+        }
+    }
 
     return device->CreateBuffer(
         device->driverData,
         createinfo->usage,
         createinfo->size,
+        persistentMap,
         debugName);
+}
+
+void *SDL_GetGPUBufferMappedPointer(
+    SDL_GPUDevice *device,
+    SDL_GPUBuffer *buffer)
+{
+    BufferCommonHeader *header;
+
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    CHECK_PARAM(buffer == NULL) {
+        SDL_InvalidParamError("buffer");
+        return NULL;
+    }
+
+    header = (BufferCommonHeader *)buffer;
+    if (!header->persistent_mapped) {
+        SDL_SetError("Buffer was not created with persistent mapping");
+        return NULL;
+    }
+
+    return device->GetBufferMappedPointer(
+        device->driverData,
+        buffer);
+}
+
+bool SDL_FlushGPUBufferRange(
+    SDL_GPUDevice *device,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    Uint32 size)
+{
+    BufferCommonHeader *header;
+
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(buffer == NULL) {
+        SDL_InvalidParamError("buffer");
+        return false;
+    }
+
+    header = (BufferCommonHeader *)buffer;
+    if (!header->persistent_mapped) {
+        SDL_SetError("Buffer was not created with persistent mapping");
+        return false;
+    }
+
+    if (offset > header->size || size > header->size - offset) {
+        if (device->debug_mode) {
+            SDL_assert_release(!"Flush range exceeds buffer bounds!");
+        }
+        SDL_SetError("Flush range exceeds buffer bounds");
+        return false;
+    }
+
+    if (size == 0) {
+        return true;
+    }
+
+    return device->FlushBufferRange(
+        device->driverData,
+        buffer,
+        offset,
+        size);
 }
 
 SDL_GPUTransferBuffer *SDL_CreateGPUTransferBuffer(
@@ -2199,6 +2290,8 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
     commandBufferHeader->render_pass.command_buffer = command_buffer;
     commandBufferHeader->compute_pass.command_buffer = command_buffer;
     commandBufferHeader->copy_pass.command_buffer = command_buffer;
+    commandBufferHeader->submitted = false;
+    commandBufferHeader->pre_submit_callback_count = 0;
 
     if (device->debug_mode) {
         commandBufferHeader->render_pass.in_progress = false;
@@ -2208,7 +2301,6 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
         commandBufferHeader->compute_pass.compute_pipeline = NULL;
         commandBufferHeader->copy_pass.in_progress = false;
         commandBufferHeader->swapchain_texture_acquired = false;
-        commandBufferHeader->submitted = false;
         commandBufferHeader->ignore_render_pass_texture_validation = false;
         SDL_zeroa(commandBufferHeader->render_pass.vertex_sampler_bound);
         SDL_zeroa(commandBufferHeader->render_pass.vertex_storage_texture_bound);
@@ -2243,6 +2335,52 @@ bool SDL_SetGPUCommandBufferTimingEnabled(
     return COMMAND_BUFFER_DEVICE->SetCommandBufferTimingEnabled(
         command_buffer,
         enabled);
+}
+
+bool SDL_AddGPUCommandBufferPreSubmitCallback(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUPreSubmitCallback callback,
+    void *userdata)
+{
+    CommandBufferCommonHeader *commandBufferHeader;
+
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return false;
+    }
+    CHECK_PARAM(callback == NULL) {
+        SDL_InvalidParamError("callback");
+        return false;
+    }
+
+    commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
+    if (commandBufferHeader->submitted) {
+        if (COMMAND_BUFFER_DEVICE->debug_mode) {
+            SDL_assert_release(!"Cannot add pre-submit callback to an already submitted or cancelled command buffer!");
+        }
+        SDL_SetError("Cannot add pre-submit callback to an already submitted or cancelled command buffer");
+        return false;
+    }
+
+    if (commandBufferHeader->pre_submit_callback_count == commandBufferHeader->pre_submit_callback_capacity) {
+        Uint32 newCapacity = commandBufferHeader->pre_submit_callback_capacity > 0
+            ? commandBufferHeader->pre_submit_callback_capacity * 2
+            : 4;
+        CommandBufferPreSubmitCallbackEntry *newEntries = (CommandBufferPreSubmitCallbackEntry *)SDL_realloc(
+            commandBufferHeader->pre_submit_callbacks,
+            newCapacity * sizeof(CommandBufferPreSubmitCallbackEntry));
+        if (newEntries == NULL) {
+            return false;
+        }
+        commandBufferHeader->pre_submit_callbacks = newEntries;
+        commandBufferHeader->pre_submit_callback_capacity = newCapacity;
+    }
+
+    commandBufferHeader->pre_submit_callbacks[commandBufferHeader->pre_submit_callback_count].callback = callback;
+    commandBufferHeader->pre_submit_callbacks[commandBufferHeader->pre_submit_callback_count].userdata = userdata;
+    commandBufferHeader->pre_submit_callback_count += 1;
+
+    return true;
 }
 
 // Uniforms
@@ -3653,7 +3791,23 @@ SDL_GPUComputePass *SDL_BeginGPUComputePass(
             }
         }
 
-        // TODO: validate buffer usage?
+        for (Uint32 i = 0; i < num_storage_buffer_bindings; i += 1) {
+            if (storage_buffer_bindings[i].buffer == NULL) {
+                SDL_assert_release(!"Storage buffer cannot be NULL!");
+                return NULL;
+            }
+            if (((BufferCommonHeader *)storage_buffer_bindings[i].buffer)->persistent_mapped) {
+                SDL_assert_release(!"Cannot bind a persistently mapped buffer as a compute read-write storage buffer!");
+                return NULL;
+            }
+        }
+    }
+    for (Uint32 i = 0; i < num_storage_buffer_bindings; i += 1) {
+        if (storage_buffer_bindings[i].buffer != NULL &&
+            ((BufferCommonHeader *)storage_buffer_bindings[i].buffer)->persistent_mapped) {
+            SDL_SetError("Cannot bind a persistently mapped buffer as a compute read-write storage buffer");
+            return NULL;
+        }
     }
 
     COMMAND_BUFFER_DEVICE->BeginComputePass(
@@ -4037,6 +4191,15 @@ void SDL_UploadToGPUBuffer(
             SDL_assert_release(!"Destination buffer cannot be NULL!");
             return;
         }
+        if (((BufferCommonHeader *)destination->buffer)->persistent_mapped) {
+            SDL_assert_release(!"Cannot upload into a persistently mapped buffer!");
+            return;
+        }
+    }
+    if (destination->buffer != NULL &&
+        ((BufferCommonHeader *)destination->buffer)->persistent_mapped) {
+        SDL_SetError("Cannot upload into a persistently mapped buffer");
+        return;
     }
 
     COPYPASS_DEVICE->UploadToBuffer(
@@ -4142,6 +4305,15 @@ void SDL_CopyGPUBufferToBuffer(
             SDL_assert_release(!"Destination buffer cannot be NULL!");
             return;
         }
+        if (((BufferCommonHeader *)destination->buffer)->persistent_mapped) {
+            SDL_assert_release(!"Cannot copy into a persistently mapped buffer!");
+            return;
+        }
+    }
+    if (destination->buffer != NULL &&
+        ((BufferCommonHeader *)destination->buffer)->persistent_mapped) {
+        SDL_SetError("Cannot copy into a persistently mapped buffer");
+        return;
     }
 
     COPYPASS_DEVICE->CopyBufferToBuffer(
@@ -4667,6 +4839,9 @@ bool SDL_CancelGPUCommandBuffer(
             return false;
         }
     }
+
+    commandBufferHeader->submitted = true;
+    SDL_GPU_ClearPreSubmitCallbacks(command_buffer);
 
     return COMMAND_BUFFER_DEVICE->Cancel(
         command_buffer);

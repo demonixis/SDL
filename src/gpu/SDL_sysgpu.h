@@ -89,6 +89,12 @@ typedef struct RenderPass
     bool foveated;
 } RenderPass;
 
+typedef struct CommandBufferPreSubmitCallbackEntry
+{
+    SDL_GPUPreSubmitCallback callback;
+    void *userdata;
+} CommandBufferPreSubmitCallbackEntry;
+
 typedef struct CommandBufferCommonHeader
 {
     SDL_GPUDevice *device;
@@ -101,7 +107,49 @@ typedef struct CommandBufferCommonHeader
     bool submitted;
     // used to avoid tripping assert on GenerateMipmaps
     bool ignore_render_pass_texture_validation;
+
+    CommandBufferPreSubmitCallbackEntry *pre_submit_callbacks;
+    Uint32 pre_submit_callback_count;
+    Uint32 pre_submit_callback_capacity;
 } CommandBufferCommonHeader;
+
+typedef struct BufferCommonHeader
+{
+    Uint32 size;
+    SDL_GPUBufferUsageFlags usage;
+    bool persistent_mapped;
+} BufferCommonHeader;
+
+static inline void SDL_GPU_RunPreSubmitCallbacks(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    CommandBufferCommonHeader *header = (CommandBufferCommonHeader *)commandBuffer;
+    Uint32 count = header->pre_submit_callback_count;
+    header->pre_submit_callback_count = 0;
+
+    for (Uint32 i = 0; i < count; i += 1) {
+        header->pre_submit_callbacks[i].callback(
+            commandBuffer,
+            header->pre_submit_callbacks[i].userdata);
+    }
+}
+
+static inline void SDL_GPU_ClearPreSubmitCallbacks(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    CommandBufferCommonHeader *header = (CommandBufferCommonHeader *)commandBuffer;
+    header->pre_submit_callback_count = 0;
+}
+
+static inline void SDL_GPU_FreePreSubmitCallbacks(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    CommandBufferCommonHeader *header = (CommandBufferCommonHeader *)commandBuffer;
+    SDL_free(header->pre_submit_callbacks);
+    header->pre_submit_callbacks = NULL;
+    header->pre_submit_callback_count = 0;
+    header->pre_submit_callback_capacity = 0;
+}
 
 typedef struct TextureCommonHeader
 {
@@ -771,7 +819,18 @@ struct SDL_GPUDevice
         SDL_GPURenderer *driverData,
         SDL_GPUBufferUsageFlags usageFlags,
         Uint32 size,
+        bool persistentMap,
         const char *debugName);
+
+    void *(*GetBufferMappedPointer)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUBuffer *buffer);
+
+    bool (*FlushBufferRange)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUBuffer *buffer,
+        Uint32 offset,
+        Uint32 size);
 
     SDL_GPUTransferBuffer *(*CreateTransferBuffer)(
         SDL_GPURenderer *driverData,
@@ -1312,6 +1371,7 @@ struct SDL_GPUDevice
     bool supports_multiview_msaa;
     Uint32 max_viewports;
     SDL_GPUFoveationCapabilities foveation_caps;
+    bool supports_persistent_mapped_buffers;
 };
 
 #define ASSIGN_DRIVER_FUNC(func, name) \
@@ -1327,6 +1387,8 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(CreateShader, name)                  \
     ASSIGN_DRIVER_FUNC(CreateTexture, name)                 \
     ASSIGN_DRIVER_FUNC(CreateBuffer, name)                  \
+    ASSIGN_DRIVER_FUNC(GetBufferMappedPointer, name)        \
+    ASSIGN_DRIVER_FUNC(FlushBufferRange, name)              \
     ASSIGN_DRIVER_FUNC(CreateTransferBuffer, name)          \
     ASSIGN_DRIVER_FUNC(CreateXRSession, name)               \
     ASSIGN_DRIVER_FUNC(GetXRSwapchainFormats, name)         \

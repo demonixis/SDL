@@ -203,7 +203,8 @@ typedef enum D3D12BufferType
     D3D12_BUFFER_TYPE_GPU,
     D3D12_BUFFER_TYPE_UNIFORM,
     D3D12_BUFFER_TYPE_UPLOAD,
-    D3D12_BUFFER_TYPE_DOWNLOAD
+    D3D12_BUFFER_TYPE_DOWNLOAD,
+    D3D12_BUFFER_TYPE_PERSISTENT_MAP
 } D3D12BufferType;
 
 // Conversions
@@ -1298,13 +1299,16 @@ struct D3D12Buffer
     D3D12StagingDescriptor uavDescriptor;
     D3D12StagingDescriptor srvDescriptor;
     D3D12_GPU_VIRTUAL_ADDRESS virtualAddress;
-    Uint8 *mapPointer; // NULL except for upload buffers and fast uniform buffers
+    Uint8 *mapPointer; // NULL except for upload, persistent-mapped, and fast uniform buffers
     SDL_AtomicInt referenceCount;
     bool transitioned; // used for initial resource barrier
+    bool isUploadHeap; // UPLOAD heap resources stay permanently in GENERIC_READ
 };
 
 struct D3D12BufferContainer
 {
+    BufferCommonHeader header;
+
     SDL_GPUBufferUsageFlags usage;
     Uint32 size;
     D3D12BufferType type;
@@ -1944,6 +1948,7 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     SDL_free(commandBuffer->usedDescriptorHeaps);
     SDL_free(commandBuffer->usedUniformBuffers);
     SDL_free(commandBuffer->textureDownloads);
+    SDL_GPU_FreePreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
     SDL_free(commandBuffer);
 }
 
@@ -2370,6 +2375,11 @@ static void D3D12_INTERNAL_BufferBarrier(
     D3D12_RESOURCE_STATES destinationState,
     D3D12Buffer *buffer)
 {
+    if (buffer->isUploadHeap) {
+        // Resources in D3D12_HEAP_TYPE_UPLOAD must remain in GENERIC_READ permanently
+        return;
+    }
+
     D3D12_INTERNAL_ResourceBarrier(
         commandBuffer,
         buffer->transitioned ? sourceState : D3D12_RESOURCE_STATE_COMMON,
@@ -4534,8 +4544,8 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
         heapProperties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
         heapFlags = D3D12_HEAP_FLAG_NONE;
         initialState = D3D12_RESOURCE_STATE_COPY_DEST;
-    } else if (type == D3D12_BUFFER_TYPE_UNIFORM) {
-        // D3D12 is badly designed, so we have to check if the fast path for uniform buffers is enabled
+    } else if (type == D3D12_BUFFER_TYPE_UNIFORM || type == D3D12_BUFFER_TYPE_PERSISTENT_MAP) {
+        // Prefer GPU_UPLOAD (ReBAR/UMA) when available, otherwise fall back to UPLOAD heap
         if (renderer->GPUUploadHeapSupported) {
             heapProperties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
             heapProperties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
@@ -4632,13 +4642,13 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
     }
 
     buffer->virtualAddress = 0;
-    if (type == D3D12_BUFFER_TYPE_GPU || type == D3D12_BUFFER_TYPE_UNIFORM) {
+    if (type == D3D12_BUFFER_TYPE_GPU || type == D3D12_BUFFER_TYPE_UNIFORM || type == D3D12_BUFFER_TYPE_PERSISTENT_MAP) {
         buffer->virtualAddress = ID3D12Resource_GetGPUVirtualAddress(buffer->handle);
     }
 
     buffer->mapPointer = NULL;
-    // Persistently map upload buffers
-    if (type == D3D12_BUFFER_TYPE_UPLOAD) {
+    // Persistently map upload and persistent-mapped GPU buffers
+    if (type == D3D12_BUFFER_TYPE_UPLOAD || type == D3D12_BUFFER_TYPE_PERSISTENT_MAP) {
         res = ID3D12Resource_Map(
             buffer->handle,
             0,
@@ -4655,6 +4665,7 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
     buffer->containerIndex = 0;
 
     buffer->transitioned = initialState != D3D12_RESOURCE_STATE_COMMON;
+    buffer->isUploadHeap = (heapProperties.Type == D3D12_HEAP_TYPE_UPLOAD);
     SDL_SetAtomicInt(&buffer->referenceCount, 0);
 
     D3D12_INTERNAL_SetResourceName(
@@ -4679,6 +4690,10 @@ static D3D12BufferContainer *D3D12_INTERNAL_CreateBufferContainer(
     if (!container) {
         return NULL;
     }
+
+    container->header.size = size;
+    container->header.usage = usageFlags;
+    container->header.persistent_mapped = (type == D3D12_BUFFER_TYPE_PERSISTENT_MAP);
 
     container->usage = usageFlags;
     container->size = size;
@@ -4723,14 +4738,54 @@ static SDL_GPUBuffer *D3D12_CreateBuffer(
     SDL_GPURenderer *driverData,
     SDL_GPUBufferUsageFlags usageFlags,
     Uint32 size,
+    bool persistentMap,
     const char *debugName)
 {
     return (SDL_GPUBuffer *)D3D12_INTERNAL_CreateBufferContainer(
         (D3D12Renderer *)driverData,
         usageFlags,
         size,
-        D3D12_BUFFER_TYPE_GPU,
+        persistentMap ? D3D12_BUFFER_TYPE_PERSISTENT_MAP : D3D12_BUFFER_TYPE_GPU,
         debugName);
+}
+
+static void *D3D12_GetBufferMappedPointer(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer)
+{
+    D3D12BufferContainer *container = (D3D12BufferContainer *)buffer;
+    (void)driverData;
+
+    if (!container->header.persistent_mapped ||
+        container->activeBuffer == NULL ||
+        container->activeBuffer->mapPointer == NULL) {
+        SDL_SetError("Buffer is not persistently mapped");
+        return NULL;
+    }
+
+    return container->activeBuffer->mapPointer;
+}
+
+static bool D3D12_FlushBufferRange(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBuffer *buffer,
+    Uint32 offset,
+    Uint32 size)
+{
+    D3D12BufferContainer *container = (D3D12BufferContainer *)buffer;
+    (void)driverData;
+    (void)offset;
+    (void)size;
+
+    if (!container->header.persistent_mapped ||
+        container->activeBuffer == NULL ||
+        container->activeBuffer->mapPointer == NULL) {
+        SDL_SetError("Buffer is not persistently mapped");
+        return false;
+    }
+
+    // D3D12 UPLOAD and GPU_UPLOAD heaps guarantee host write visibility on ExecuteCommandLists
+    return true;
 }
 
 static SDL_GPUTransferBuffer *D3D12_CreateTransferBuffer(
@@ -5118,6 +5173,7 @@ static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
 {
     if (
         cycle &&
+        !container->header.persistent_mapped &&
         SDL_GetAtomicInt(&container->activeBuffer->referenceCount) > 0) {
         D3D12_INTERNAL_CycleActiveBuffer(
             commandBuffer->renderer,
@@ -9075,6 +9131,8 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     HRESULT res;
     bool result = true;
 
+    SDL_GPU_ClearPreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
+
     // Perform deferred texture data copies
     for (i = 0; i < commandBuffer->textureDownloadCount; i += 1) {
         if (!cancel) {
@@ -9291,6 +9349,9 @@ static bool D3D12_INTERNAL_Submit(
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
     D3D12_INTERNAL_DrainInfoQueueMessages(renderer);
 #endif
+    if (FAILED(res)) {
+        SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
+    }
     CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
 
     res = ID3D12GraphicsCommandList_QueryInterface(
@@ -9298,9 +9359,13 @@ static bool D3D12_INTERNAL_Submit(
         D3D_GUID(D3D_IID_ID3D12CommandList),
         (void **)&commandLists[0]);
     if (FAILED(res)) {
+        SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
         SDL_UnlockMutex(renderer->submitLock);
         CHECK_D3D12_ERROR_AND_RETURN("Failed to convert command list!", false);
     }
+
+    // Run pre-submit callbacks immediately before executing on the D3D12 command queue
+    SDL_GPU_RunPreSubmitCallbacks(commandBuffer);
 
     // Submit the command list to the queue
     ID3D12CommandQueue_ExecuteCommandLists(
@@ -11367,6 +11432,10 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER,
             MAX_VIEWPORT_COUNT);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
+            true);
     }
 
     // Create indirect command signatures

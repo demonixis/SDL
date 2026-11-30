@@ -1385,3 +1385,6 @@ SDL_DYNAPI_PROC(bool,SDL_GetGPURasterizationRateMapPhysicalSize,(SDL_GPUDevice *
 SDL_DYNAPI_PROC(bool,SDL_GetGPURasterizationRateMapParameterData,(SDL_GPUDevice *a,SDL_GPURasterizationRateMap *b,void *c,size_t *d,size_t *e),(a,b,c,d,e),return)
 SDL_DYNAPI_PROC(bool,SDL_MapGPURasterizationRateCoordinates,(SDL_GPUDevice *a,SDL_GPURasterizationRateMap *b,Uint32 c,bool d,float e,float f,float *g,float *h),(a,b,c,d,e,f,g,h),return)
 SDL_DYNAPI_PROC(SDL_GPUTexture*,SDL_GetGPUXRSwapchainFoveationTexture,(SDL_GPUDevice *a,SDL_GPUTexture *b),(a,b),return)
+SDL_DYNAPI_PROC(void*,SDL_GetGPUBufferMappedPointer,(SDL_GPUDevice *a,SDL_GPUBuffer *b),(a,b),return)
+SDL_DYNAPI_PROC(bool,SDL_FlushGPUBufferRange,(SDL_GPUDevice *a,SDL_GPUBuffer *b,Uint32 c,Uint32 d),(a,b,c,d),return)
+SDL_DYNAPI_PROC(bool,SDL_AddGPUCommandBufferPreSubmitCallback,(SDL_GPUCommandBuffer *a,SDL_GPUPreSubmitCallback b,void *c),(a,b,c),return)
