@@ -621,6 +621,38 @@ typedef void (SDLCALL *SDL_GPUPreSubmitCallback)(
     void *userdata);
 
 /**
+ * A Metal-specific callback invoked immediately before `[MTLCommandBuffer commit]`.
+ *
+ * Present callbacks execute in FIFO registration order during
+ * SDL_SubmitGPUCommandBuffer() or SDL_SubmitGPUCommandBufferAndAcquireFence(),
+ * after all SDL_GPUPreSubmitCallback hooks and any queued drawables have been
+ * encoded, and immediately before committing the `id<MTLCommandBuffer>`. They
+ * are discarded without being invoked if the command buffer is cancelled via
+ * SDL_CancelGPUCommandBuffer().
+ *
+ * This hook is intended for platform compositors that require encoding a
+ * presentation onto the active `MTLCommandBuffer` before commit (for example,
+ * visionOS CompositorServices `cp_drawable_encode_present(drawable, mtlCmdBuf)`
+ * or custom `presentDrawable:atTime:` scheduling).
+ *
+ * \param command_buffer the SDL command buffer about to be committed.
+ * \param mtl_command_buffer an unretained pointer to the underlying
+ *                           `id<MTLCommandBuffer>` (`(__bridge id<MTLCommandBuffer>)`).
+ * \param userdata an app-controlled pointer passed to
+ *                 SDL_AddGPUMetalDrawablePresentCallback().
+ *
+ * \since This datatype is available since SDL 3.5.0.
+ *
+ * \sa SDL_AddGPUMetalDrawablePresentCallback
+ * \sa SDL_PresentGPUMetalDrawable
+ * \sa SDL_GetGPUMetalCommandBuffer
+ */
+typedef void (SDLCALL *SDL_GPUMetalPresentCallback)(
+    SDL_GPUCommandBuffer *command_buffer,
+    void *mtl_command_buffer,
+    void *userdata);
+
+/**
  * An opaque handle representing a render pass.
  *
  * This handle is transient and should not be held or referenced after
@@ -4474,6 +4506,101 @@ extern SDL_DECLSPEC bool SDLCALL SDL_SetGPUCommandBufferTimingEnabled(
 extern SDL_DECLSPEC bool SDLCALL SDL_AddGPUCommandBufferPreSubmitCallback(
     SDL_GPUCommandBuffer *command_buffer,
     SDL_GPUPreSubmitCallback callback,
+    void *userdata);
+
+/**
+ * Returns the underlying `id<MTLCommandBuffer>` for a Metal GPU command buffer.
+ *
+ * The returned pointer is unretained (`(__bridge void *)id<MTLCommandBuffer>`)
+ * and remains valid until the command buffer is committed or cancelled. It may
+ * also be queried from inside an SDL_GPUPreSubmitCallback or
+ * SDL_GPUMetalPresentCallback before commit.
+ *
+ * Callers must not commit the returned `MTLCommandBuffer` directly or open
+ * Metal encoders while an SDL_GPU render, compute, or copy pass is active on
+ * `command_buffer`.
+ *
+ * \param command_buffer a Metal GPU command buffer.
+ * \returns an unretained `id<MTLCommandBuffer>` pointer on success, or NULL on
+ *          non-Metal backends or if the command buffer is no longer active;
+ *          call SDL_GetError() for more information.
+ *
+ * \threadsafety This must be called from the thread the command buffer was
+ *               acquired on.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_PresentGPUMetalDrawable
+ * \sa SDL_AddGPUMetalDrawablePresentCallback
+ */
+extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUMetalCommandBuffer(
+    SDL_GPUCommandBuffer *command_buffer);
+
+/**
+ * Schedules an externally owned `id<MTLDrawable>` for presentation when a
+ * Metal command buffer is submitted.
+ *
+ * SDL retains the drawable until submission (calling
+ * `[mtlCommandBuffer presentDrawable:drawable]` immediately before commit) or
+ * discards and releases it if the command buffer is cancelled via
+ * SDL_CancelGPUCommandBuffer().
+ *
+ * \param command_buffer a Metal GPU command buffer that has not been submitted
+ *                       or cancelled.
+ * \param mtl_drawable an `id<MTLDrawable>` pointer (`(__bridge void *)`).
+ * \returns true on success, or false on non-Metal backends or error; call
+ *          SDL_GetError() for more information.
+ *
+ * \threadsafety This must be called from the thread the command buffer was
+ *               acquired on.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_AddGPUMetalDrawablePresentCallback
+ * \sa SDL_GetGPUMetalCommandBuffer
+ * \sa SDL_SubmitGPUCommandBuffer
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_PresentGPUMetalDrawable(
+    SDL_GPUCommandBuffer *command_buffer,
+    void *mtl_drawable);
+
+/**
+ * Registers a Metal present callback to run immediately before
+ * `[MTLCommandBuffer commit]`.
+ *
+ * Multiple callbacks may be registered on the same command buffer; they run in
+ * FIFO order after all SDL_GPUPreSubmitCallback hooks and queued
+ * SDL_PresentGPUMetalDrawable() presentations, immediately before the command
+ * buffer is committed. Callbacks are discarded without being invoked if the
+ * command buffer is cancelled with SDL_CancelGPUCommandBuffer().
+ *
+ * On visionOS with CompositorServices, use this hook to invoke
+ * `cp_drawable_encode_present(drawable, (__bridge id<MTLCommandBuffer>)mtl_command_buffer)`
+ * right before commit, then call `cp_frame_end_submission(frame)` immediately
+ * after SDL_SubmitGPUCommandBuffer() or
+ * SDL_SubmitGPUCommandBufferAndAcquireFence() returns.
+ *
+ * \param command_buffer a Metal GPU command buffer that has not been submitted
+ *                       or cancelled.
+ * \param callback the present hook to invoke before `[MTLCommandBuffer commit]`.
+ * \param userdata an app-controlled pointer passed to `callback`.
+ * \returns true on success, or false on non-Metal backends or error; call
+ *          SDL_GetError() for more information.
+ *
+ * \threadsafety This must be called from the thread the command buffer was
+ *               acquired on.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_GPUMetalPresentCallback
+ * \sa SDL_PresentGPUMetalDrawable
+ * \sa SDL_GetGPUMetalCommandBuffer
+ * \sa SDL_SubmitGPUCommandBuffer
+ * \sa SDL_SubmitGPUCommandBufferAndAcquireFence
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_AddGPUMetalDrawablePresentCallback(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUMetalPresentCallback callback,
     void *userdata);
 
 /* Uniform Data */

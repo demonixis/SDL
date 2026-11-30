@@ -1350,6 +1350,20 @@ struct SDL_GPUDevice
         float *out_x,
         float *out_y);
 
+    // Optional Metal interop / external drawable present hooks (NULL on non-Metal backends)
+
+    void *(*GetMetalCommandBuffer)(
+        SDL_GPUCommandBuffer *commandBuffer);
+
+    bool (*PresentMetalDrawable)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        void *mtlDrawable);
+
+    bool (*AddMetalDrawablePresentCallback)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUMetalPresentCallback callback,
+        void *userdata);
+
     // Opaque pointer for the Driver
     SDL_GPURenderer *driverData;
 

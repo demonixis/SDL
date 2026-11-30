@@ -576,6 +576,12 @@ typedef struct MetalRasterizationRateMap
     id handle; /* id<MTLRasterizationRateMap> */
 } MetalRasterizationRateMap;
 
+typedef struct MetalPresentCallbackEntry
+{
+    SDL_GPUMetalPresentCallback callback;
+    void *userdata;
+} MetalPresentCallbackEntry;
+
 typedef struct MetalCommandBuffer
 {
     CommandBufferCommonHeader common;
@@ -592,6 +598,14 @@ typedef struct MetalCommandBuffer
     MetalWindowData **windowDatas;
     Uint32 windowDataCount;
     Uint32 windowDataCapacity;
+
+    CFTypeRef *externalDrawables;
+    Uint32 externalDrawableCount;
+    Uint32 externalDrawableCapacity;
+
+    MetalPresentCallbackEntry *metalPresentCallbacks;
+    Uint32 metalPresentCallbackCount;
+    Uint32 metalPresentCallbackCapacity;
 
     // Render Pass
     id<MTLRenderCommandEncoder> renderEncoder;
@@ -768,6 +782,19 @@ static inline Uint32 METAL_INTERNAL_NextHighestAlignment(
     return align * ((n + align - 1) / align);
 }
 
+static inline void METAL_INTERNAL_ClearExternalPresents(
+    MetalCommandBuffer *commandBuffer)
+{
+    for (Uint32 i = 0; i < commandBuffer->externalDrawableCount; i += 1) {
+        if (commandBuffer->externalDrawables[i] != NULL) {
+            CFBridgingRelease(commandBuffer->externalDrawables[i]);
+            commandBuffer->externalDrawables[i] = NULL;
+        }
+    }
+    commandBuffer->externalDrawableCount = 0;
+    commandBuffer->metalPresentCallbackCount = 0;
+}
+
 // Quit
 
 static void METAL_DestroyDevice(SDL_GPUDevice *device)
@@ -804,6 +831,9 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(commandBuffer->usedTextures);
         SDL_free(commandBuffer->usedUniformBuffers);
         SDL_free(commandBuffer->windowDatas);
+        METAL_INTERNAL_ClearExternalPresents(commandBuffer);
+        SDL_free(commandBuffer->externalDrawables);
+        SDL_free(commandBuffer->metalPresentCallbacks);
         SDL_GPU_FreePreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
         SDL_free(commandBuffer);
     }
@@ -4456,6 +4486,10 @@ static void METAL_INTERNAL_CleanCommandBuffer(
 
     // Reset presentation
     commandBuffer->windowDataCount = 0;
+    METAL_INTERNAL_ClearExternalPresents(commandBuffer);
+    if (cancel) {
+        commandBuffer->handle = nil;
+    }
 
     // Reset bindings
     for (i = 0; i < MAX_VERTEX_BUFFERS; i += 1) {
@@ -5293,6 +5327,7 @@ static bool METAL_INTERNAL_Submit(
 
         if (!METAL_INTERNAL_AcquireFence(renderer, metalCommandBuffer)) {
             SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
+            METAL_INTERNAL_ClearExternalPresents(metalCommandBuffer);
             SDL_UnlockMutex(renderer->submitLock);
             return false;
         }
@@ -5335,8 +5370,28 @@ static bool METAL_INTERNAL_Submit(
             windowData->frameCounter = (windowData->frameCounter + 1) % renderer->allowedFramesInFlight;
         }
 
-        // Run pre-submit callbacks immediately before committing to the Metal queue
+        // Run pre-submit callbacks immediately before presenting external drawables and committing
         SDL_GPU_RunPreSubmitCallbacks(commandBuffer);
+
+        // Present externally queued Metal drawables
+        for (Uint32 i = 0; i < metalCommandBuffer->externalDrawableCount; i += 1) {
+            id<MTLDrawable> extDrawable = (__bridge_transfer id<MTLDrawable>)metalCommandBuffer->externalDrawables[i];
+            metalCommandBuffer->externalDrawables[i] = NULL;
+            if (extDrawable != nil) {
+                [handle presentDrawable:extDrawable];
+            }
+        }
+        metalCommandBuffer->externalDrawableCount = 0;
+
+        // Run Metal-specific present hooks (e.g. visionOS CompositorServices cp_drawable_encode_present)
+        Uint32 presentCallbackCount = metalCommandBuffer->metalPresentCallbackCount;
+        metalCommandBuffer->metalPresentCallbackCount = 0;
+        for (Uint32 i = 0; i < presentCallbackCount; i += 1) {
+            metalCommandBuffer->metalPresentCallbacks[i].callback(
+                commandBuffer,
+                (__bridge void *)handle,
+                metalCommandBuffer->metalPresentCallbacks[i].userdata);
+        }
 
         // Submit the command buffer
         [handle commit];
@@ -5406,6 +5461,80 @@ static bool METAL_Cancel(
     METAL_INTERNAL_CleanCommandBuffer(renderer, metalCommandBuffer, true);
     SDL_UnlockMutex(renderer->submitLock);
 
+    return true;
+}
+
+static void *METAL_GetMetalCommandBuffer(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    if (metalCommandBuffer->handle == nil) {
+        SDL_SetError("Metal command buffer is no longer active");
+        return NULL;
+    }
+    return (__bridge void *)metalCommandBuffer->handle;
+}
+
+static bool METAL_PresentMetalDrawable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    void *mtlDrawable)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        if (metalCommandBuffer->handle == nil) {
+            SDL_SetError("Metal command buffer is no longer active");
+            return false;
+        }
+
+        if (metalCommandBuffer->externalDrawableCount == metalCommandBuffer->externalDrawableCapacity) {
+            Uint32 newCapacity = metalCommandBuffer->externalDrawableCapacity > 0
+                ? metalCommandBuffer->externalDrawableCapacity * 2
+                : 4;
+            CFTypeRef *newDrawables = (CFTypeRef *)SDL_realloc(
+                metalCommandBuffer->externalDrawables,
+                newCapacity * sizeof(CFTypeRef));
+            if (newDrawables == NULL) {
+                return false;
+            }
+            metalCommandBuffer->externalDrawables = newDrawables;
+            metalCommandBuffer->externalDrawableCapacity = newCapacity;
+        }
+
+        id<MTLDrawable> drawable = (__bridge id<MTLDrawable>)mtlDrawable;
+        metalCommandBuffer->externalDrawables[metalCommandBuffer->externalDrawableCount] = CFBridgingRetain(drawable);
+        metalCommandBuffer->externalDrawableCount += 1;
+        return true;
+    }
+}
+
+static bool METAL_AddMetalDrawablePresentCallback(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUMetalPresentCallback callback,
+    void *userdata)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    if (metalCommandBuffer->handle == nil) {
+        SDL_SetError("Metal command buffer is no longer active");
+        return false;
+    }
+
+    if (metalCommandBuffer->metalPresentCallbackCount == metalCommandBuffer->metalPresentCallbackCapacity) {
+        Uint32 newCapacity = metalCommandBuffer->metalPresentCallbackCapacity > 0
+            ? metalCommandBuffer->metalPresentCallbackCapacity * 2
+            : 4;
+        MetalPresentCallbackEntry *newEntries = (MetalPresentCallbackEntry *)SDL_realloc(
+            metalCommandBuffer->metalPresentCallbacks,
+            newCapacity * sizeof(MetalPresentCallbackEntry));
+        if (newEntries == NULL) {
+            return false;
+        }
+        metalCommandBuffer->metalPresentCallbacks = newEntries;
+        metalCommandBuffer->metalPresentCallbackCapacity = newCapacity;
+    }
+
+    metalCommandBuffer->metalPresentCallbacks[metalCommandBuffer->metalPresentCallbackCount].callback = callback;
+    metalCommandBuffer->metalPresentCallbacks[metalCommandBuffer->metalPresentCallbackCount].userdata = userdata;
+    metalCommandBuffer->metalPresentCallbackCount += 1;
     return true;
 }
 
@@ -6573,6 +6702,9 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
 
         SDL_GPUDevice *result = SDL_calloc(1, sizeof(SDL_GPUDevice));
         ASSIGN_DRIVER(METAL)
+        result->GetMetalCommandBuffer = METAL_GetMetalCommandBuffer;
+        result->PresentMetalDrawable = METAL_PresentMetalDrawable;
+        result->AddMetalDrawablePresentCallback = METAL_AddMetalDrawablePresentCallback;
         result->driverData = (SDL_GPURenderer *)renderer;
         result->shader_formats = SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB;
         renderer->sdlGPUDevice = result;

@@ -2399,6 +2399,87 @@ bool SDL_AddGPUCommandBufferPreSubmitCallback(
     return true;
 }
 
+void *SDL_GetGPUMetalCommandBuffer(
+    SDL_GPUCommandBuffer *command_buffer)
+{
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return NULL;
+    }
+
+    if (COMMAND_BUFFER_DEVICE->GetMetalCommandBuffer == NULL) {
+        SDL_SetError("SDL_GetGPUMetalCommandBuffer is only supported on the Metal backend");
+        return NULL;
+    }
+
+    return COMMAND_BUFFER_DEVICE->GetMetalCommandBuffer(command_buffer);
+}
+
+bool SDL_PresentGPUMetalDrawable(
+    SDL_GPUCommandBuffer *command_buffer,
+    void *mtl_drawable)
+{
+    CommandBufferCommonHeader *commandBufferHeader;
+
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return false;
+    }
+    CHECK_PARAM(mtl_drawable == NULL) {
+        SDL_InvalidParamError("mtl_drawable");
+        return false;
+    }
+
+    commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
+    if (COMMAND_BUFFER_DEVICE->PresentMetalDrawable == NULL) {
+        SDL_SetError("SDL_PresentGPUMetalDrawable is only supported on the Metal backend");
+        return false;
+    }
+
+    if (commandBufferHeader->submitted) {
+        if (COMMAND_BUFFER_DEVICE->debug_mode) {
+            SDL_assert_release(!"Cannot present Metal drawable on an already submitted or cancelled command buffer!");
+        }
+        SDL_SetError("Cannot present Metal drawable on an already submitted or cancelled command buffer");
+        return false;
+    }
+
+    return COMMAND_BUFFER_DEVICE->PresentMetalDrawable(command_buffer, mtl_drawable);
+}
+
+bool SDL_AddGPUMetalDrawablePresentCallback(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUMetalPresentCallback callback,
+    void *userdata)
+{
+    CommandBufferCommonHeader *commandBufferHeader;
+
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return false;
+    }
+    CHECK_PARAM(callback == NULL) {
+        SDL_InvalidParamError("callback");
+        return false;
+    }
+
+    commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
+    if (COMMAND_BUFFER_DEVICE->AddMetalDrawablePresentCallback == NULL) {
+        SDL_SetError("SDL_AddGPUMetalDrawablePresentCallback is only supported on the Metal backend");
+        return false;
+    }
+
+    if (commandBufferHeader->submitted) {
+        if (COMMAND_BUFFER_DEVICE->debug_mode) {
+            SDL_assert_release(!"Cannot add Metal present callback to an already submitted or cancelled command buffer!");
+        }
+        SDL_SetError("Cannot add Metal present callback to an already submitted or cancelled command buffer");
+        return false;
+    }
+
+    return COMMAND_BUFFER_DEVICE->AddMetalDrawablePresentCallback(command_buffer, callback, userdata);
+}
+
 // Uniforms
 
 void SDL_PushGPUVertexUniformData(

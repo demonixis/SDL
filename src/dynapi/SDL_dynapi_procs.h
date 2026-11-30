@@ -1388,3 +1388,6 @@ SDL_DYNAPI_PROC(SDL_GPUTexture*,SDL_GetGPUXRSwapchainFoveationTexture,(SDL_GPUDe
 SDL_DYNAPI_PROC(void*,SDL_GetGPUBufferMappedPointer,(SDL_GPUDevice *a,SDL_GPUBuffer *b),(a,b),return)
 SDL_DYNAPI_PROC(bool,SDL_FlushGPUBufferRange,(SDL_GPUDevice *a,SDL_GPUBuffer *b,Uint32 c,Uint32 d),(a,b,c,d),return)
 SDL_DYNAPI_PROC(bool,SDL_AddGPUCommandBufferPreSubmitCallback,(SDL_GPUCommandBuffer *a,SDL_GPUPreSubmitCallback b,void *c),(a,b,c),return)
+SDL_DYNAPI_PROC(void*,SDL_GetGPUMetalCommandBuffer,(SDL_GPUCommandBuffer *a),(a),return)
+SDL_DYNAPI_PROC(bool,SDL_PresentGPUMetalDrawable,(SDL_GPUCommandBuffer *a,void *b),(a,b),return)
+SDL_DYNAPI_PROC(bool,SDL_AddGPUMetalDrawablePresentCallback,(SDL_GPUCommandBuffer *a,SDL_GPUMetalPresentCallback b,void *c),(a,b,c),return)
