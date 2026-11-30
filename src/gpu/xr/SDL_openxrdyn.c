@@ -150,16 +150,30 @@ static bool OPENXR_InitializeAndroidLoader(void)
         return false;
     }
 
+    // The loader retains its Activity-independent Context across JNI calls and SDL unloads.
+    jclass activityClass = (*env)->GetObjectClass(env, activity);
+    jmethodID getContext = activityClass ? (*env)->GetMethodID(env, activityClass, "getApplicationContext",
+                                                               "()Landroid/content/Context;") : NULL;
+    jobject context = getContext ? (*env)->CallObjectMethod(env, activity, getContext) : NULL;
+    jobject globalContext = context ? (*env)->NewGlobalRef(env, context) : NULL;
+    if (context) (*env)->DeleteLocalRef(env, context);
+    if (activityClass) (*env)->DeleteLocalRef(env, activityClass);
+    (*env)->DeleteLocalRef(env, activity);
+    if (!globalContext) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return SDL_SetError("Could not obtain the OpenXR application context");
+    }
+
     XrLoaderInitInfoAndroidKHR loaderInitInfo = {
         .type = XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR,
         .next = NULL,
         .applicationVM = vm,
-        .applicationContext = activity
+        .applicationContext = globalContext
     };
 
     result = initializeLoader((XrLoaderInitInfoBaseHeaderKHR *)&loaderInitInfo);
-    (*env)->DeleteLocalRef(env, activity);
     if (XR_FAILED(result)) {
+        (*env)->DeleteGlobalRef(env, globalContext);
         SDL_SetError("xrInitializeLoaderKHR failed with result %d", (int)result);
         return false;
     }
