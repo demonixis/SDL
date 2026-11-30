@@ -6,7 +6,7 @@ Only major additions and behavioral changes are listed here; minor fixes and mai
 
 ## GPU Fixes and Synchronization
 
-*(Populated as patches are committed.)*
+- **Vulkan compute sampler barriers** (`src/gpu/vulkan/SDL_gpu_vulkan.c`): Includes `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` in `VULKAN_TEXTURE_USAGE_MODE_SAMPLER` source and destination barrier stage masks so compute passes sampling render/copy outputs synchronize properly without CPU waits.
 
 ## GPU Performance and Diagnostics
 
