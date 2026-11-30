@@ -4606,6 +4606,8 @@ static XrResult METAL_CreateXRSession(
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
+#include "af_frame_timing.h"
+
 static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
 {
     @autoreleasepool {
@@ -4682,6 +4684,7 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         renderer->queue = [device newCommandQueue];
 
         renderer->props = SDL_CreateProperties();
+        AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");
         }

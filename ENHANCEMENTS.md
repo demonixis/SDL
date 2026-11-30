@@ -11,7 +11,7 @@ Only major additions and behavioral changes are listed here; minor fixes and mai
 
 ## GPU Performance and Diagnostics
 
-*(Populated as patches are committed.)*
+- **GPU frame timing (Metal and Vulkan)** (`src/gpu/af_sdl_frame_timing.h`, `src/gpu/metal/SDL_gpu_metal.m`, `src/gpu/metal/af_frame_timing.h`, `src/gpu/vulkan/SDL_gpu_vulkan.c`, `src/gpu/vulkan/af_frame_timing.h`, `src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h`): Publishes the fence-coupled GPU timing interface (`airfield.gpu.frame_timing.v1`) using `MTLCommandBuffer.GPUStartTime`/`GPUEndTime` on Metal and Vulkan timestamp query pools on Vulkan without stalling the CPU.
 
 ## OpenXR and Stereo Rendering
 

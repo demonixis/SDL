@@ -13476,6 +13476,8 @@ static XrResult VULKAN_CreateXRSession(
 #endif
 }
 
+#include "af_frame_timing.h"
+
 static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
 {
     VulkanRenderer *renderer;
@@ -13585,6 +13587,7 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     }
 
     renderer->props = SDL_CreateProperties();
+    AF_VulkanRegisterFrameTiming(renderer);
     if (verboseLogs) {
         SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Vulkan");
     }
