@@ -1431,6 +1431,10 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
 
     renderer->props = SDL_CreateProperties();
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN,
+        false);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);

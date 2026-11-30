@@ -11,6 +11,7 @@ Only major additions and behavioral changes are listed here; minor fixes and mai
 
 ## GPU Performance and Diagnostics
 
+- **Transient memoryless / lazily-allocated attachments** (`include/SDL3/SDL_gpu.h`, `src/gpu/SDL_gpu.c`, `src/gpu/vulkan/SDL_gpu_vulkan.c`, `src/gpu/metal/SDL_gpu_metal.m`, `src/gpu/d3d12/SDL_gpu_d3d12.c`, `src/gpu/webgpu/SDL_gpu_webgpu.c`): Adds `SDL_GPU_TEXTUREUSAGE_TRANSIENT` and `SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN` so in-pass color and depth-stencil targets use `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT` with `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT` on Vulkan TBDR GPUs and `MTLStorageModeMemoryless` on Apple GPUs, transparently falling back to regular device memory elsewhere.
 - **GPU frame timing (Metal and Vulkan)** (`src/gpu/af_sdl_frame_timing.h`, `src/gpu/metal/SDL_gpu_metal.m`, `src/gpu/metal/af_frame_timing.h`, `src/gpu/vulkan/SDL_gpu_vulkan.c`, `src/gpu/vulkan/af_frame_timing.h`, `src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h`): Publishes the fence-coupled GPU timing interface (`airfield.gpu.frame_timing.v1`) using `MTLCommandBuffer.GPUStartTime`/`GPUEndTime` on Metal and Vulkan timestamp query pools on Vulkan without stalling the CPU.
 
 ## OpenXR and Stereo Rendering

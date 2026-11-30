@@ -1432,6 +1432,23 @@ static SDL_GPUShader *METAL_CreateShader(
 }
 
 // This function assumes that it's called from within an autorelease pool
+static bool METAL_INTERNAL_SupportsMemorylessTextures(id<MTLDevice> device)
+{
+#if defined(SDL_PLATFORM_VISIONOS)
+    return true;
+#elif defined(SDL_PLATFORM_MACOS)
+    if (@available(macOS 11.0, *)) {
+        return [device supportsFamily:MTLGPUFamilyApple1];
+    }
+    return false;
+#else
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        return [device supportsFamily:MTLGPUFamilyApple1];
+    }
+    return false;
+#endif
+}
+
 static MetalTexture *METAL_INTERNAL_CreateTexture(
     MetalRenderer *renderer,
     const SDL_GPUTextureCreateInfo *createinfo)
@@ -1464,6 +1481,13 @@ static MetalTexture *METAL_INTERNAL_CreateTexture(
             ? createinfo->layer_count_or_depth
             : 1;
     textureDescriptor.storageMode = MTLStorageModePrivate;
+    if ((createinfo->usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) &&
+        createinfo->type != SDL_GPU_TEXTURETYPE_3D &&
+        METAL_INTERNAL_SupportsMemorylessTextures(renderer->device)) {
+        if (@available(macOS 11.0, iOS 10.0, tvOS 10.0, *)) {
+            textureDescriptor.storageMode = MTLStorageModeMemoryless;
+        }
+    }
 
     textureDescriptor.usage = 0;
     if (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
@@ -4684,6 +4708,10 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         renderer->queue = [device newCommandQueue];
 
         renderer->props = SDL_CreateProperties();
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN,
+            METAL_INTERNAL_SupportsMemorylessTextures(renderer->device));
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");

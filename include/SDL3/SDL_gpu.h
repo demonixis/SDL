@@ -950,6 +950,18 @@ typedef enum SDL_GPUTextureFormat
  * Note that WebGPU does not distinguish between READ | WRITE and SIMULTANEOUS
  * read-write.
  *
+ * `SDL_GPU_TEXTUREUSAGE_TRANSIENT` indicates that a render target or
+ * depth-stencil attachment is only used within a single render pass and does
+ * not need to retain contents in main memory between passes. Transient
+ * textures must be combined with `SDL_GPU_TEXTUREUSAGE_COLOR_TARGET` or
+ * `SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET`, cannot be combined with sampler
+ * or storage usage flags, must have a single mip level, cannot be used with
+ * copy/upload/download/blit operations, and must be used with CLEAR or
+ * DONT_CARE load ops and DONT_CARE or RESOLVE store ops. On tile-based GPUs
+ * (such as Apple Silicon/iOS/visionOS Metal and mobile Vulkan GPUs), SDL backs
+ * transient textures with memoryless or lazily-allocated tile memory; on other
+ * GPUs, SDL transparently falls back to normal device-local memory.
+ *
  * \since This datatype is available since SDL 3.2.0.
  *
  * \sa SDL_CreateGPUTexture
@@ -963,6 +975,7 @@ typedef Uint32 SDL_GPUTextureUsageFlags;
 #define SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ                    (1u << 4) /**< Texture supports storage reads in the compute stage. */
 #define SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE                   (1u << 5) /**< Texture supports storage writes in the compute stage. */
 #define SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE (1u << 6) /**< Texture supports reads and writes in the same compute shader. This is NOT equivalent to READ | WRITE. */
+#define SDL_GPU_TEXTUREUSAGE_TRANSIENT                               (1u << 7) /**< Texture is a transient in-pass attachment eligible for memoryless or lazily-allocated tile memory. */
 
 /**
  * Specifies the type of a texture.
@@ -2666,6 +2679,12 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * Driver Branch: promo490_3_Google
  * ```
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN`: True if the device
+ * natively backs `SDL_GPU_TEXTUREUSAGE_TRANSIENT` textures with memoryless or
+ * lazily-allocated tile memory (for example, Apple GPUs on Metal or Vulkan
+ * devices exposing `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`). Transient
+ * textures remain valid when false, falling back to regular device memory.
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -2676,10 +2695,11 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  */
 extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUDevice *device);
 
-#define SDL_PROP_GPU_DEVICE_NAME_STRING               "SDL.gpu.device.name"
-#define SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING        "SDL.gpu.device.driver_name"
-#define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING     "SDL.gpu.device.driver_version"
-#define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING        "SDL.gpu.device.driver_info"
+#define SDL_PROP_GPU_DEVICE_NAME_STRING                      "SDL.gpu.device.name"
+#define SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING               "SDL.gpu.device.driver_name"
+#define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING            "SDL.gpu.device.driver_version"
+#define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING               "SDL.gpu.device.driver_info"
+#define SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN   "SDL.gpu.device.cap.transient_textures"
 
 
 /* State Creation */

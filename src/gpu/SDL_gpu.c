@@ -960,6 +960,15 @@ bool SDL_GPUTextureSupportsFormat(
         }
     }
 
+    if (usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+        const SDL_GPUTextureUsageFlags allowedAttachmentUsage =
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        if ((usage & allowedAttachmentUsage) == 0 ||
+            (usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0) {
+            return false;
+        }
+    }
+
     return device->SupportsTextureFormat(
         device->driverData,
         format,
@@ -1298,9 +1307,25 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
             SDL_assert_release(!"For multisample textures: usage cannot contain COMPUTE_STORAGE_WRITE flag");
             failed = true;
         }
-        if (IsDepthFormat(createinfo->format) && (createinfo->usage & ~(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))) {
-            SDL_assert_release(!"For depth textures: usage cannot contain any flags except for DEPTH_STENCIL_TARGET and SAMPLER");
+        if (IsDepthFormat(createinfo->format) && (createinfo->usage & ~(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_TRANSIENT))) {
+            SDL_assert_release(!"For depth textures: usage cannot contain any flags except for DEPTH_STENCIL_TARGET, SAMPLER, and TRANSIENT");
             failed = true;
+        }
+        if (createinfo->usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+            const SDL_GPUTextureUsageFlags allowedAttachmentUsage =
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+            if ((createinfo->usage & allowedAttachmentUsage) == 0) {
+                SDL_assert_release(!"For transient textures: usage must include COLOR_TARGET or DEPTH_STENCIL_TARGET");
+                failed = true;
+            }
+            if ((createinfo->usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0) {
+                SDL_assert_release(!"For transient textures: usage cannot contain sampler or storage flags");
+                failed = true;
+            }
+            if (createinfo->num_levels != 1) {
+                SDL_assert_release(!"For transient textures: num_levels must be 1");
+                failed = true;
+            }
         }
         if (IsIntegerFormat(createinfo->format) && (createinfo->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
             SDL_assert_release(!"For any texture: usage cannot contain SAMPLER for textures with an integer format");
@@ -1388,6 +1413,17 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
         }
 
         if (failed) {
+            return NULL;
+        }
+    }
+
+    if (createinfo->usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+        const SDL_GPUTextureUsageFlags allowedAttachmentUsage =
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        if ((createinfo->usage & allowedAttachmentUsage) == 0 ||
+            (createinfo->usage & ~(allowedAttachmentUsage | SDL_GPU_TEXTUREUSAGE_TRANSIENT)) != 0 ||
+            createinfo->num_levels != 1) {
+            SDL_SetError("Invalid usage or mip level count for transient texture");
             return NULL;
         }
     }
@@ -1851,6 +1887,18 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
                 return NULL;
             }
 
+            if (textureHeader->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+                if (color_target_infos[i].load_op == SDL_GPU_LOADOP_LOAD) {
+                    SDL_assert_release(!"Transient color target cannot use LOAD load op!");
+                    return NULL;
+                }
+                if (color_target_infos[i].store_op != SDL_GPU_STOREOP_DONT_CARE &&
+                    color_target_infos[i].store_op != SDL_GPU_STOREOP_RESOLVE) {
+                    SDL_assert_release(!"Transient color target must use DONT_CARE or RESOLVE store op!");
+                    return NULL;
+                }
+            }
+
             if (color_target_infos[i].store_op == SDL_GPU_STOREOP_RESOLVE || color_target_infos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
                 if (color_target_infos[i].resolve_texture == NULL) {
                     SDL_assert_release(!"Store op is RESOLVE or RESOLVE_AND_STORE but resolve_texture is NULL!");
@@ -1875,6 +1923,10 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
                     }
                     if (!(resolveTextureHeader->info.usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)) {
                         SDL_assert_release(!"Resolve texture usage must include COLOR_TARGET!");
+                        return NULL;
+                    }
+                    if (resolveTextureHeader->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+                        SDL_assert_release(!"Resolve texture usage must not include TRANSIENT!");
                         return NULL;
                     }
                 }
@@ -1915,6 +1967,27 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
                 depth_stencil_target_info->stencil_store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
                 SDL_assert_release(!"RESOLVE store ops are not supported for depth-stencil targets!");
                 return NULL;
+            }
+
+            if (textureHeader->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+                if (depth_stencil_target_info->load_op == SDL_GPU_LOADOP_LOAD) {
+                    SDL_assert_release(!"Transient depth target cannot use LOAD load op!");
+                    return NULL;
+                }
+                if (depth_stencil_target_info->store_op != SDL_GPU_STOREOP_DONT_CARE) {
+                    SDL_assert_release(!"Transient depth target must use DONT_CARE store op!");
+                    return NULL;
+                }
+                if (IsStencilFormat(textureHeader->info.format)) {
+                    if (depth_stencil_target_info->stencil_load_op == SDL_GPU_LOADOP_LOAD) {
+                        SDL_assert_release(!"Transient stencil target cannot use LOAD load op!");
+                        return NULL;
+                    }
+                    if (depth_stencil_target_info->stencil_store_op != SDL_GPU_STOREOP_DONT_CARE) {
+                        SDL_assert_release(!"Transient stencil target must use DONT_CARE store op!");
+                        return NULL;
+                    }
+                }
             }
         }
     }
@@ -2897,6 +2970,10 @@ void SDL_UploadToGPUTexture(
             SDL_assert_release(!"Destination texture cannot be NULL!");
             return;
         }
+        if (((TextureCommonHeader *)destination->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+            SDL_assert_release(!"Cannot upload to a transient texture!");
+            return;
+        }
     }
 
     COPYPASS_DEVICE->UploadToTexture(
@@ -2979,6 +3056,11 @@ void SDL_CopyGPUTextureToTexture(
 
         TextureCommonHeader *srcHeader = (TextureCommonHeader *)source->texture;
         TextureCommonHeader *dstHeader = (TextureCommonHeader *)destination->texture;
+        if ((srcHeader->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) ||
+            (dstHeader->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT)) {
+            SDL_assert_release(!"Cannot copy to or from a transient texture!");
+            return;
+        }
         if (srcHeader->info.format != dstHeader->info.format) {
             SDL_assert_release(!"Source and destination textures must have the same format!");
             return;
@@ -3057,6 +3139,10 @@ void SDL_DownloadFromGPUTexture(
         CHECK_COPYPASS
         if (source->texture == NULL) {
             SDL_assert_release(!"Source texture cannot be NULL!");
+            return;
+        }
+        if (((TextureCommonHeader *)source->texture)->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+            SDL_assert_release(!"Cannot download from a transient texture!");
             return;
         }
         if (destination->transfer_buffer == NULL) {
@@ -3209,6 +3295,10 @@ void SDL_BlitGPUTexture(
         }
         if ((dstHeader->info.usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) == 0) {
             SDL_assert_release(!"Blit destination texture must be created with the COLOR_TARGET usage flag");
+            failed = true;
+        }
+        if (dstHeader->info.usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+            SDL_assert_release(!"Blit destination texture cannot be transient");
             failed = true;
         }
         if (IsDepthFormat(srcHeader->info.format)) {

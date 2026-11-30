@@ -2206,6 +2206,7 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForImage(
     VulkanRenderer *renderer,
     VkImage image,
     bool dedicated,
+    bool preferLazilyAllocated,
     VulkanMemoryUsedRegion **usedRegion)
 {
     Uint8 bindResult = 0;
@@ -2216,46 +2217,83 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForImage(
     VkMemoryPropertyFlags preferredMemoryPropertyFlags;
     VkMemoryRequirements memoryRequirements;
 
-    /* Vulkan memory types have several memory properties.
-     *
-     * Unlike buffers, images are always optimally stored device-local,
-     * so that is the only property we prefer here.
-     *
-     * If memory is constrained, it is fine for the texture to not
-     * be device-local.
-     */
-    preferredMemoryPropertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-
-    memoryTypesToTry = VULKAN_INTERNAL_FindBestImageMemoryTypes(
-        renderer,
-        image,
-        preferredMemoryPropertyFlags,
-        &memoryRequirements,
-        &memoryTypeCount);
-
-    for (i = 0; i < memoryTypeCount; i += 1) {
-        bindResult = VULKAN_INTERNAL_BindResourceMemory(
-            renderer,
-            memoryTypesToTry[i],
-            &memoryRequirements,
-            memoryRequirements.size,
-            dedicated,
-            VK_NULL_HANDLE,
+    if (preferLazilyAllocated) {
+        renderer->vkGetImageMemoryRequirements(
+            renderer->logicalDevice,
             image,
-            usedRegion);
+            &memoryRequirements);
 
-        if (bindResult == 1) {
-            selectedMemoryTypeIndex = memoryTypesToTry[i];
-            break;
+        memoryTypesToTry = VULKAN_INTERNAL_FindBestMemoryTypes(
+            renderer,
+            memoryRequirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            0,
+            &memoryTypeCount);
+
+        for (i = 0; i < memoryTypeCount; i += 1) {
+            bindResult = VULKAN_INTERNAL_BindResourceMemory(
+                renderer,
+                memoryTypesToTry[i],
+                &memoryRequirements,
+                memoryRequirements.size,
+                dedicated,
+                VK_NULL_HANDLE,
+                image,
+                usedRegion);
+
+            if (bindResult == 1) {
+                selectedMemoryTypeIndex = memoryTypesToTry[i];
+                break;
+            }
         }
+
+        SDL_free(memoryTypesToTry);
     }
 
-    SDL_free(memoryTypesToTry);
+    if (bindResult != 1) {
+        /* Vulkan memory types have several memory properties.
+         *
+         * Unlike buffers, images are always optimally stored device-local,
+         * so that is the only property we prefer here.
+         *
+         * If memory is constrained, it is fine for the texture to not
+         * be device-local.
+         */
+        preferredMemoryPropertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+        memoryTypesToTry = VULKAN_INTERNAL_FindBestImageMemoryTypes(
+            renderer,
+            image,
+            preferredMemoryPropertyFlags,
+            &memoryRequirements,
+            &memoryTypeCount);
+
+        for (i = 0; i < memoryTypeCount; i += 1) {
+            bindResult = VULKAN_INTERNAL_BindResourceMemory(
+                renderer,
+                memoryTypesToTry[i],
+                &memoryRequirements,
+                memoryRequirements.size,
+                dedicated,
+                VK_NULL_HANDLE,
+                image,
+                usedRegion);
+
+            if (bindResult == 1) {
+                selectedMemoryTypeIndex = memoryTypesToTry[i];
+                break;
+            }
+        }
+
+        SDL_free(memoryTypesToTry);
+    }
 
     // Check for warnings on success
     if (bindResult == 1) {
         if (!renderer->outOfDeviceLocalMemoryWarning) {
-            if ((renderer->memoryProperties.memoryTypes[selectedMemoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+            if ((renderer->memoryProperties.memoryTypes[selectedMemoryTypeIndex].propertyFlags &
+                 (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) == 0) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Out of device-local memory, allocating textures on host-local memory!");
                 renderer->outOfDeviceLocalMemoryWarning = 1;
             }
@@ -5827,7 +5865,10 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     VkImageCreateFlags imageCreateFlags = 0;
     VkImageViewCreateInfo imageViewCreateInfo;
     Uint8 bindResult;
-    VkImageUsageFlags vkUsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const bool transient = (createinfo->usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) != 0;
+    VkImageUsageFlags vkUsageFlags = transient
+        ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
+        : (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     Uint32 layerCount = (createinfo->type == SDL_GPU_TEXTURETYPE_3D) ? 1 : createinfo->layer_count_or_depth;
     Uint32 depth = (createinfo->type == SDL_GPU_TEXTURETYPE_3D) ? createinfo->layer_count_or_depth : 1;
 
@@ -5943,11 +5984,12 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateImage, NULL);
     }
 
-    // An immutable density/rate map has no transfer-source usage and cannot be relocated.
+    // Immutable density/rate maps and transient attachments have no transfer-source usage and cannot be relocated by defrag.
     bindResult = VULKAN_INTERNAL_BindMemoryForImage(
         renderer,
         texture->image,
-        texture->foveationMap,
+        texture->foveationMap || transient,
+        transient,
         &texture->usedRegion);
 
     if (bindResult != 1) {
@@ -11392,6 +11434,9 @@ static bool VULKAN_SupportsTextureFormat(
                  SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
         vulkanUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
+    if (usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT) {
+        vulkanUsage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    }
 
     if (type == SDL_GPU_TEXTURETYPE_CUBE || type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) {
         createFlags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -13587,6 +13632,19 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     }
 
     renderer->props = SDL_CreateProperties();
+    {
+        bool supportsLazilyAllocatedMemory = false;
+        for (i = 0; i < renderer->memoryProperties.memoryTypeCount; i += 1) {
+            if ((renderer->memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) {
+                supportsLazilyAllocatedMemory = true;
+                break;
+            }
+        }
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN,
+            supportsLazilyAllocatedMemory);
+    }
     AF_VulkanRegisterFrameTiming(renderer);
     if (verboseLogs) {
         SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Vulkan");
