@@ -1435,6 +1435,10 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN,
         false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN,
+        false);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -1448,6 +1452,16 @@ static SDL_PropertiesID WEBGPU_GetDeviceProperties(
 {
     WebGPURenderer *renderer = (WebGPURenderer *)device->driverData;
     return renderer->props;
+}
+
+static void *WEBGPU_GetPipelineCacheData(
+    SDL_GPURenderer *driverData,
+    size_t *size)
+{
+    (void)driverData;
+    *size = 0;
+    SDL_SetError("Pipeline cache export is not supported by the WebGPU backend");
+    return NULL;
 }
 
 // forward decl

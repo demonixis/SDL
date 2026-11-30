@@ -779,6 +779,16 @@ static SDL_PropertiesID METAL_GetDeviceProperties(SDL_GPUDevice *device)
     return renderer->props;
 }
 
+static void *METAL_GetPipelineCacheData(
+    SDL_GPURenderer *driverData,
+    size_t *size)
+{
+    (void)driverData;
+    *size = 0;
+    SDL_SetError("Pipeline cache export is not supported by the Metal backend");
+    return NULL;
+}
+
 // Resource tracking
 
 static void METAL_INTERNAL_TrackBuffer(
@@ -4712,6 +4722,10 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN,
             METAL_INTERNAL_SupportsMemorylessTextures(renderer->device));
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN,
+            false);
         AF_MetalRegisterFrameTiming(renderer);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");

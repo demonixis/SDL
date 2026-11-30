@@ -818,6 +818,24 @@ SDL_PropertiesID SDL_GetGPUDeviceProperties(SDL_GPUDevice *device)
     return device->GetDeviceProperties(device);
 }
 
+void *SDL_GetGPUPipelineCacheData(SDL_GPUDevice *device, size_t *size)
+{
+    CHECK_PARAM(size == NULL) {
+        SDL_InvalidParamError("size");
+        return NULL;
+    }
+    *size = 0;
+
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    if (device->GetPipelineCacheData == NULL) {
+        SDL_SetError("Pipeline cache export is not supported by this GPU backend");
+        return NULL;
+    }
+
+    return device->GetPipelineCacheData(device->driverData, size);
+}
+
 Uint32 SDL_GPUTextureFormatTexelBlockSize(
     SDL_GPUTextureFormat format)
 {

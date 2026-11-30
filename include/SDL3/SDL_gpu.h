@@ -2432,6 +2432,15 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDevice(
  *   This allows configuring a variety of Vulkan-specific options such as
  *   increasing the API version and opting into extensions aside from the
  *   minimal set SDL requires.
+ * - `SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER`: an optional
+ *   pointer to previously exported pipeline cache bytes (obtained from
+ *   SDL_GetGPUPipelineCacheData()) used to seed the device's pipeline cache.
+ *   Invalid or mismatched cache blobs are ignored and the device falls back
+ *   to an empty cache.
+ * - `SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_SIZE_NUMBER`: the byte size of
+ *   the buffer referenced by
+ *   `SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER`. Ignored if less
+ *   than or equal to 0 or if the data pointer is NULL.
  *
  * With the Metal backend: -
  * `SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN`: By default,
@@ -2477,6 +2486,8 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDeviceWithProperties(
 #define SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_PATH_STRING                "SDL.gpu.device.create.d3d12.agility_sdk_path"
 #define SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN "SDL.gpu.device.create.vulkan.requirehardwareacceleration"
 #define SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER                       "SDL.gpu.device.create.vulkan.options"
+#define SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER                  "SDL.gpu.device.create.pipeline_cache.data"
+#define SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_SIZE_NUMBER                   "SDL.gpu.device.create.pipeline_cache.size"
 #define SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN               "SDL.gpu.device.create.metal.allowmacfamily1"
 
 #define SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN                            "SDL.gpu.device.create.xr.enable"
@@ -2685,6 +2696,10 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * devices exposing `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`). Transient
  * textures remain valid when false, falling back to regular device memory.
  *
+ * `SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN`: True if the device
+ * maintains an exportable binary pipeline cache accessible through
+ * SDL_GetGPUPipelineCacheData().
+ *
  * \param device a GPU context to query.
  * \returns a valid property ID on success or 0 on failure; call
  *          SDL_GetError() for more information.
@@ -2700,6 +2715,34 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING            "SDL.gpu.device.driver_version"
 #define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING               "SDL.gpu.device.driver_info"
 #define SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN   "SDL.gpu.device.cap.transient_textures"
+#define SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN       "SDL.gpu.device.cap.pipeline_cache"
+
+/**
+ * Retrieves serialized binary pipeline cache data from a GPU device.
+ *
+ * The returned opaque blob can be persisted to disk and supplied back to
+ * SDL_CreateGPUDeviceWithProperties() via
+ * `SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER` and
+ * `SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_SIZE_NUMBER` on subsequent runs
+ * to reduce graphics and compute pipeline compilation time.
+ *
+ * The caller is responsible for freeing the returned buffer with SDL_free().
+ *
+ * \param device a GPU context to query.
+ * \param size filled in with the size in bytes of the returned data, or 0 on
+ *             failure. Must not be NULL.
+ * \returns a newly allocated buffer containing pipeline cache data, or NULL on
+ *          failure or if pipeline cache export is unsupported; call
+ *          SDL_GetError() for more information.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUDeviceWithProperties
+ * \sa SDL_GetGPUDeviceProperties
+ */
+extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUPipelineCacheData(SDL_GPUDevice *device, size_t *size);
 
 
 /* State Creation */

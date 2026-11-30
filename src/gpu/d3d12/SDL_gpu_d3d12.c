@@ -1812,6 +1812,16 @@ static SDL_PropertiesID D3D12_GetDeviceProperties(SDL_GPUDevice *device)
     return renderer->props;
 }
 
+static void *D3D12_GetPipelineCacheData(
+    SDL_GPURenderer *driverData,
+    size_t *size)
+{
+    (void)driverData;
+    *size = 0;
+    SDL_SetError("Pipeline cache export is not supported by the D3D12 backend");
+    return NULL;
+}
+
 // Barriers
 
 static inline Uint32 D3D12_INTERNAL_CalcSubresource(
@@ -9594,6 +9604,10 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     SDL_SetBooleanProperty(
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN,
+        false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN,
         false);
     if (verboseLogs) {
         SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: D3D12");
