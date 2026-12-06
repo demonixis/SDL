@@ -1493,6 +1493,18 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
         0);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_INLINE_BOOLEAN,
+        false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN,
+        false);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
+        0);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -2109,6 +2121,88 @@ static void WEBGPU_BindComputeResourceTable(
 {
     (void)commandBuffer;
     (void)table;
+}
+
+static bool WEBGPU_GetAccelerationStructureBuildSizes(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructureSizes *sizes)
+{
+    (void)driverData;
+    (void)buildinfo;
+    (void)sizes;
+    SDL_SetError("Inline ray tracing is not supported by the WebGPU backend");
+    return false;
+}
+
+static SDL_GPUAccelerationStructure *WEBGPU_CreateAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    (void)driverData;
+    (void)createinfo;
+    SDL_SetError("Inline ray tracing is not supported by the WebGPU backend");
+    return NULL;
+}
+
+static void WEBGPU_ReleaseAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    (void)driverData;
+    (void)accelerationStructure;
+}
+
+static void WEBGPU_BeginAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    (void)commandBuffer;
+}
+
+static void WEBGPU_BuildAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratchBuffer,
+    Uint64 scratchOffset)
+{
+    (void)commandBuffer;
+    (void)buildinfo;
+    (void)src;
+    (void)dst;
+    (void)scratchBuffer;
+    (void)scratchOffset;
+}
+
+static void WEBGPU_CopyAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUAccelerationStructureCopyMode mode)
+{
+    (void)commandBuffer;
+    (void)src;
+    (void)dst;
+    (void)mode;
+}
+
+static void WEBGPU_EndAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    (void)commandBuffer;
+}
+
+static void WEBGPU_BindComputeAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    Uint32 firstSlot,
+    SDL_GPUAccelerationStructure *const *accelerationStructures,
+    Uint32 numBindings)
+{
+    (void)commandBuffer;
+    (void)firstSlot;
+    (void)accelerationStructures;
+    (void)numBindings;
 }
 
 static void WEBGPU_ReleaseTimestampQueryPool(

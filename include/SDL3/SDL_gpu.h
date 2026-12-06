@@ -748,6 +748,29 @@ typedef struct SDL_GPUResourceTableCreateInfo
 } SDL_GPUResourceTableCreateInfo;
 
 /**
+ * An opaque handle representing a ray tracing acceleration structure (BLAS or TLAS).
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ * \sa SDL_ReleaseGPUAccelerationStructure
+ * \sa SDL_BuildGPUAccelerationStructure
+ * \sa SDL_CopyGPUAccelerationStructure
+ * \sa SDL_BindGPUComputeAccelerationStructures
+ */
+typedef struct SDL_GPUAccelerationStructure SDL_GPUAccelerationStructure;
+
+/**
+ * An opaque handle representing an acceleration structure build/copy pass.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_BeginGPUAccelerationStructurePass
+ * \sa SDL_EndGPUAccelerationStructurePass
+ */
+typedef struct SDL_GPUAccelerationStructurePass SDL_GPUAccelerationStructurePass;
+
+/**
  * An opaque handle representing a parametric rasterization rate map used for
  * foveated rendering on backends reporting
  * `SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP` (such as Apple Metal).
@@ -1211,6 +1234,8 @@ typedef Uint32 SDL_GPUBufferUsageFlags;
 #define SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ                   (1u << 3) /**< Buffer supports storage reads in graphics stages. */
 #define SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ                    (1u << 4) /**< Buffer supports storage reads in the compute stage. */
 #define SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE                   (1u << 5) /**< Buffer supports storage writes in the compute stage. */
+#define SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT      (1u << 6) /**< Buffer can be read as vertex/index build input for an acceleration structure. */
+#define SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH          (1u << 7) /**< Buffer can be used as scratch storage when building/updating an acceleration structure. */
 
 /**
  * Specifies how a transfer buffer is intended to be used by the client.
@@ -1329,6 +1354,152 @@ typedef enum SDL_GPUVertexElementFormat
     /* 10-bit Unsigned Normalized */
     SDL_GPU_VERTEXELEMENTFORMAT_R10G10B10A2_UNORM
 } SDL_GPUVertexElementFormat;
+
+/**
+ * Specifies whether an acceleration structure is a bottom-level (geometry)
+ * or top-level (instance) structure.
+ *
+ * \since This enum is available since SDL 3.5.0.
+ */
+typedef enum SDL_GPUAccelerationStructureType
+{
+    SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL, /**< Bottom-level acceleration structure (triangle geometry). */
+    SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL     /**< Top-level acceleration structure (BLAS instances). */
+} SDL_GPUAccelerationStructureType;
+
+/**
+ * Bitmask controlling acceleration structure build preferences and capabilities.
+ *
+ * \since This datatype is available since SDL 3.5.0.
+ */
+typedef Uint32 SDL_GPUAccelerationStructureBuildFlags;
+
+#define SDL_GPU_ACCELERATIONSTRUCTUREBUILD_PREFER_FAST_TRACE (1u << 0) /**< Prioritize ray traversal performance over build speed. */
+#define SDL_GPU_ACCELERATIONSTRUCTUREBUILD_PREFER_FAST_BUILD (1u << 1) /**< Prioritize build speed over ray traversal performance. */
+#define SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_UPDATE      (1u << 2) /**< Allow subsequent refit/update operations on this structure. */
+#define SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_COMPACTION  (1u << 3) /**< Allow subsequent compaction copies from this structure. */
+
+/**
+ * Specifies whether an acceleration structure build creates a new tree or
+ * refits/updates an existing one.
+ *
+ * \since This enum is available since SDL 3.5.0.
+ */
+typedef enum SDL_GPUAccelerationStructureBuildMode
+{
+    SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_BUILD,  /**< Full build from scratch. */
+    SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_UPDATE  /**< Refit/update an existing structure built with ALLOW_UPDATE. */
+} SDL_GPUAccelerationStructureBuildMode;
+
+/**
+ * Specifies how an acceleration structure is copied.
+ *
+ * \since This enum is available since SDL 3.5.0.
+ */
+typedef enum SDL_GPUAccelerationStructureCopyMode
+{
+    SDL_GPU_ACCELERATIONSTRUCTURECOPYMODE_CLONE,   /**< Direct clone of the source acceleration structure. */
+    SDL_GPU_ACCELERATIONSTRUCTURECOPYMODE_COMPACT  /**< Compacting copy from a structure built with ALLOW_COMPACTION. */
+} SDL_GPUAccelerationStructureCopyMode;
+
+/**
+ * Bitmask of per-geometry flags for bottom-level acceleration structures.
+ *
+ * \since This datatype is available since SDL 3.5.0.
+ */
+typedef Uint32 SDL_GPUAccelerationStructureGeometryFlags;
+
+#define SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_OPAQUE               (1u << 0) /**< Geometry is opaque (skip any-hit/non-opaque handling). */
+#define SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_NO_DUPLICATE_ANY_HIT (1u << 1) /**< Invoke non-opaque handling at most once per primitive. */
+
+/**
+ * Bitmask of per-instance flags for top-level acceleration structures.
+ *
+ * \since This datatype is available since SDL 3.5.0.
+ */
+typedef Uint32 SDL_GPUAccelerationStructureInstanceFlags;
+
+#define SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FACING_CULL_DISABLE (1u << 0) /**< Disable front/back triangle face culling for this instance. */
+#define SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FLIP_FACING         (1u << 1) /**< Flip triangle front-facing winding to counter-clockwise. */
+#define SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_OPAQUE                 (1u << 2) /**< Treat all geometry in this instance as opaque. */
+#define SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_NO_OPAQUE              (1u << 3) /**< Treat all geometry in this instance as non-opaque. */
+
+/**
+ * Describes a triangle mesh geometry input for a bottom-level acceleration structure.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ */
+typedef struct SDL_GPUAccelerationStructureGeometryTriangles
+{
+    SDL_GPUBuffer *vertex_buffer;                    /**< Vertex buffer (must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT). May be NULL during size queries. */
+    Uint32 vertex_offset;                            /**< Byte offset into vertex_buffer. */
+    Uint32 vertex_count;                             /**< Number of vertices accessible from vertex_offset. */
+    Uint32 vertex_stride;                            /**< Byte stride between consecutive vertices. */
+    SDL_GPUVertexElementFormat vertex_format;        /**< Position attribute format (e.g., SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3). */
+    SDL_GPUBuffer *index_buffer;                     /**< Optional index buffer (must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT if index_count > 0). */
+    Uint32 index_offset;                             /**< Byte offset into index_buffer. */
+    Uint32 index_count;                              /**< Number of indices (0 for non-indexed triangles; otherwise multiple of 3). */
+    SDL_GPUIndexElementSize index_element_size;      /**< 16-bit or 32-bit index size. */
+    SDL_GPUAccelerationStructureGeometryFlags flags; /**< Per-geometry flags. */
+} SDL_GPUAccelerationStructureGeometryTriangles;
+
+/**
+ * Backend-neutral instance descriptor for a top-level acceleration structure.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ */
+typedef struct SDL_GPUAccelerationStructureInstance
+{
+    float transform[3][4];                           /**< Row-major 3x4 affine object-to-world transform (translation in column 3). */
+    Uint32 instance_id;                              /**< 24-bit user instance ID visible to shaders. */
+    Uint8 mask;                                      /**< 8-bit visibility mask tested against ray mask. */
+    Uint8 padding1;
+    Uint8 padding2;
+    Uint8 padding3;
+    SDL_GPUAccelerationStructureInstanceFlags flags; /**< Per-instance flags. */
+    SDL_GPUAccelerationStructure *blas;              /**< Bottom-level acceleration structure referenced by this instance. */
+} SDL_GPUAccelerationStructureInstance;
+
+/**
+ * Describes inputs and build options for querying sizes or building an
+ * acceleration structure.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ */
+typedef struct SDL_GPUAccelerationStructureBuildInfo
+{
+    SDL_GPUAccelerationStructureType type;                          /**< Bottom-level or top-level. */
+    SDL_GPUAccelerationStructureBuildFlags flags;                   /**< Build preference and capability flags. */
+    SDL_GPUAccelerationStructureBuildMode mode;                     /**< Full build or update/refit. */
+    const SDL_GPUAccelerationStructureGeometryTriangles *geometries; /**< Triangle geometry array (BOTTOM_LEVEL). */
+    Uint32 num_geometries;                                          /**< Number of entries in geometries. */
+    const SDL_GPUAccelerationStructureInstance *instances;          /**< Instance array (TOP_LEVEL; may be NULL during size queries). */
+    Uint32 num_instances;                                           /**< Number of entries in instances. */
+} SDL_GPUAccelerationStructureBuildInfo;
+
+/**
+ * Memory size requirements returned by SDL_GetGPUAccelerationStructureBuildSizes().
+ *
+ * \since This struct is available since SDL 3.5.0.
+ */
+typedef struct SDL_GPUAccelerationStructureSizes
+{
+    Uint64 acceleration_structure_size; /**< Minimum byte size of the acceleration structure. */
+    Uint64 build_scratch_size;          /**< Minimum scratch buffer byte size for a full build. */
+    Uint64 update_scratch_size;         /**< Minimum scratch buffer byte size for an update/refit. */
+} SDL_GPUAccelerationStructureSizes;
+
+/**
+ * Parameters for creating an acceleration structure object.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ */
+typedef struct SDL_GPUAccelerationStructureCreateInfo
+{
+    SDL_GPUAccelerationStructureType type; /**< Bottom-level or top-level. */
+    Uint64 size;                           /**< Byte size from SDL_GetGPUAccelerationStructureBuildSizes(). */
+    SDL_PropertiesID props;                /**< Optional properties ID (e.g., SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING). */
+} SDL_GPUAccelerationStructureCreateInfo;
 
 /**
  * Specifies the rate at which vertex attributes are pulled from buffers.
@@ -2821,6 +2992,7 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDeviceWithProperties(
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN                   "SDL.gpu.device.create.feature.anisotropy"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_FOVEATION_BOOLEAN                    "SDL.gpu.device.create.feature.foveation"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN                     "SDL.gpu.device.create.feature.bindless"
+#define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAYTRACING_BOOLEAN                   "SDL.gpu.device.create.feature.raytracing"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_PRIVATE_BOOLEAN                      "SDL.gpu.device.create.shaders.private"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN                        "SDL.gpu.device.create.shaders.spirv"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN                         "SDL.gpu.device.create.shaders.dxbc"
@@ -3162,6 +3334,9 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_TEXTURES_NUMBER       "SDL.gpu.device.cap.bindless_max_textures"
 #define SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_SAMPLERS_NUMBER       "SDL.gpu.device.cap.bindless_max_samplers"
 #define SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER        "SDL.gpu.device.cap.bindless_max_buffers"
+#define SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_INLINE_BOOLEAN          "SDL.gpu.device.cap.raytracing_inline"
+#define SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN      "SDL.gpu.device.cap.raytracing_compaction"
+#define SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER "SDL.gpu.device.cap.raytracing_scratch_alignment"
 #define SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER                   "SDL.gpu.device.metal.device"
 #define SDL_PROP_GPU_DEVICE_METAL_COMMAND_QUEUE_POINTER            "SDL.gpu.device.metal.command_queue"
 
@@ -3647,6 +3822,7 @@ extern SDL_DECLSPEC SDL_GPUComputePipeline * SDLCALL SDL_CreateGPUComputePipelin
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_NEAREST_MASK_NUMBER "SDL.gpu.computepipeline.create.subsampled_nearest_mask"
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_COARSE_MASK_NUMBER  "SDL.gpu.computepipeline.create.subsampled_coarse_mask"
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN     "SDL.gpu.computepipeline.create.use_resource_table"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER "SDL.gpu.computepipeline.create.num_acceleration_structures"
 
 /**
  * Creates a pipeline object to be used in a graphics workflow.
@@ -6550,6 +6726,127 @@ extern SDL_DECLSPEC void SDLCALL SDL_BindGPURenderPassResourceTable(
 extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeResourceTable(
     SDL_GPUComputePass *compute_pass,
     SDL_GPUResourceTable *table);
+
+/* Ray Tracing Acceleration Structures */
+
+#define SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING "SDL.gpu.accelerationstructure.create.name"
+
+/**
+ * Queries memory size requirements for building or updating an acceleration structure.
+ *
+ * \param device a GPU Context.
+ * \param buildinfo description of the acceleration structure inputs and build flags.
+ * \param sizes output struct receiving acceleration structure and scratch byte sizes.
+ * \returns true on success, or false on failure; call SDL_GetError() for more information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUAccelerationStructureBuildSizes(
+    SDL_GPUDevice *device,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructureSizes *sizes);
+
+/**
+ * Creates a ray tracing acceleration structure object.
+ *
+ * \param device a GPU Context.
+ * \param createinfo parameters specifying the type and byte size of the structure.
+ * \returns an acceleration structure handle, or NULL on failure; call SDL_GetError() for more information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC SDL_GPUAccelerationStructure * SDLCALL SDL_CreateGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo);
+
+/**
+ * Frees an acceleration structure as soon as it is safe to do so.
+ *
+ * \param device a GPU Context.
+ * \param acceleration_structure an acceleration structure to release (NULL is a no-op).
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    SDL_GPUAccelerationStructure *acceleration_structure);
+
+/**
+ * Begins an acceleration structure build/copy pass on a command buffer.
+ *
+ * Mutually exclusive with render, compute, and copy passes.
+ *
+ * \param command_buffer a command buffer.
+ * \returns an acceleration structure pass handle, or NULL on failure.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC SDL_GPUAccelerationStructurePass * SDLCALL SDL_BeginGPUAccelerationStructurePass(
+    SDL_GPUCommandBuffer *command_buffer);
+
+/**
+ * Records a build or refit/update of an acceleration structure.
+ *
+ * \param as_pass an active acceleration structure pass handle.
+ * \param buildinfo description of the geometry or instance inputs and build mode.
+ * \param src source acceleration structure when mode is UPDATE (NULL defaults to in-place update of dst).
+ * \param dst destination acceleration structure.
+ * \param scratch_buffer scratch buffer created with SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH (may be NULL if update_scratch_size is 0).
+ * \param scratch_offset byte offset into scratch_buffer, aligned to SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_BuildGPUAccelerationStructure(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratch_buffer,
+    Uint64 scratch_offset);
+
+/**
+ * Records a clone or compacting copy of an acceleration structure.
+ *
+ * \param as_pass an active acceleration structure pass handle.
+ * \param src source acceleration structure.
+ * \param dst destination acceleration structure of matching type.
+ * \param mode CLONE or COMPACT.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_CopyGPUAccelerationStructure(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUAccelerationStructureCopyMode mode);
+
+/**
+ * Ends an active acceleration structure pass and synchronizes writes for
+ * subsequent ray tracing compute dispatches.
+ *
+ * \param as_pass an active acceleration structure pass handle.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_EndGPUAccelerationStructurePass(
+    SDL_GPUAccelerationStructurePass *as_pass);
+
+/**
+ * Binds top-level acceleration structures for inline ray tracing (RayQuery)
+ * in a compute pass.
+ *
+ * \param compute_pass a compute pass handle.
+ * \param first_slot starting acceleration structure binding slot.
+ * \param acceleration_structures array of top-level acceleration structures to bind.
+ * \param num_bindings number of acceleration structures in the array.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeAccelerationStructures(
+    SDL_GPUComputePass *compute_pass,
+    Uint32 first_slot,
+    SDL_GPUAccelerationStructure *const *acceleration_structures,
+    Uint32 num_bindings);
 
 #ifdef SDL_PLATFORM_GDK
 

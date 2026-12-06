@@ -1364,6 +1364,14 @@ SDL3_0.0.0 {
     SDL_UpdateGPUResourceTableStorageBuffers;
     SDL_BindGPURenderPassResourceTable;
     SDL_BindGPUComputeResourceTable;
+    SDL_GetGPUAccelerationStructureBuildSizes;
+    SDL_CreateGPUAccelerationStructure;
+    SDL_ReleaseGPUAccelerationStructure;
+    SDL_BeginGPUAccelerationStructurePass;
+    SDL_BuildGPUAccelerationStructure;
+    SDL_CopyGPUAccelerationStructure;
+    SDL_EndGPUAccelerationStructurePass;
+    SDL_BindGPUComputeAccelerationStructures;
     # extra symbols go here (don't modify this line)
   local: *;
 };

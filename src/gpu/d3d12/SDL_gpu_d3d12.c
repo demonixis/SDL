@@ -173,6 +173,7 @@ static const GUID D3D_IID_DXGI_DEBUG_ALL = { 0xe48ae283, 0xda80, 0x490b, { 0x87,
 
 static const IID D3D_IID_ID3D12Device = { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
 static const IID D3D_IID_ID3D12Device2 = { 0x30baa41e, 0xb15b, 0x475c, { 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28 } };
+static const IID D3D_IID_ID3D12Device5 = { 0x8b4f173b, 0x2fea, 0x4b80, { 0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d } };
 static const IID D3D_IID_ID3D12CommandQueue = { 0x0ec870a6, 0x5d7e, 0x4c22, { 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed } };
 static const IID D3D_IID_ID3D12DescriptorHeap = { 0x8efb471d, 0x616c, 0x4f49, { 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 } };
 static const IID D3D_IID_ID3D12Resource = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
@@ -180,6 +181,7 @@ static const IID D3D_IID_ID3D12CommandAllocator = { 0x6102dee4, 0xaf59, 0x4b09, 
 static const IID D3D_IID_ID3D12CommandList = { 0x7116d91c, 0xe7e4, 0x47ce, { 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5 } };
 static const IID D3D_IID_ID3D12GraphicsCommandList = { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
 static const IID D3D_IID_ID3D12GraphicsCommandList1 = { 0x553103fb, 0x1fe7, 0x4557, { 0xbb, 0x38, 0x94, 0x6d, 0x7d, 0x0e, 0x7c, 0xa7 } };
+static const IID D3D_IID_ID3D12GraphicsCommandList4 = { 0x8754318e, 0xd3a9, 0x4541, { 0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74 } };
 static const IID D3D_IID_ID3D12GraphicsCommandList5 = { 0x55050859, 0x4024, 0x474c, { 0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea } };
 static const IID D3D_IID_ID3D12Fence = { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 } };
 static const IID D3D_IID_ID3D12RootSignature = { 0xc54a6b66, 0x72df, 0x4ee8, { 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 } };
@@ -964,9 +966,11 @@ struct D3D12Renderer
     SDL_SharedObject *d3d12_dll;
     ID3D12Device *device;
     ID3D12Device2 *device2;
+    ID3D12Device5 *device5;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE pD3D12SerializeRootSignature;
     PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE pD3D12SerializeVersionedRootSignature;
     bool supportsBindless;
+    bool supportsRayTracing;
     char *semantic;
     SDL_iconv_t iconv;
 
@@ -1054,6 +1058,10 @@ struct D3D12Renderer
     Uint32 resourceTablesToDestroyCount;
     Uint32 resourceTablesToDestroyCapacity;
 
+    struct D3D12AccelerationStructure **accelerationStructuresToDestroy;
+    Uint32 accelerationStructuresToDestroyCount;
+    Uint32 accelerationStructuresToDestroyCapacity;
+
     D3D12GraphicsPipeline **graphicsPipelinesToDestroy;
     Uint32 graphicsPipelinesToDestroyCount;
     Uint32 graphicsPipelinesToDestroyCapacity;
@@ -1090,6 +1098,7 @@ struct D3D12CommandBuffer
     ID3D12CommandAllocator *commandAllocator;
     ID3D12GraphicsCommandList *graphicsCommandList;
     ID3D12GraphicsCommandList1 *graphicsCommandList1;
+    ID3D12GraphicsCommandList4 *graphicsCommandList4;
     ID3D12GraphicsCommandList5 *graphicsCommandList5;
     D3D12Fence *inFlightFence;
     bool autoReleaseFence;
@@ -1145,6 +1154,7 @@ struct D3D12CommandBuffer
     bool needComputeSamplerBind;
     bool needComputeReadOnlyStorageTextureBind;
     bool needComputeReadOnlyStorageBufferBind;
+    bool needComputeAccelerationStructureBind;
     bool needComputeUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
 
     D3D12Buffer *vertexBuffers[MAX_VERTEX_BUFFERS];
@@ -1169,6 +1179,7 @@ struct D3D12CommandBuffer
     D3D12_CPU_DESCRIPTOR_HANDLE computeSamplerDescriptorHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
     D3D12_CPU_DESCRIPTOR_HANDLE computeReadOnlyStorageTextureDescriptorHandles[MAX_STORAGE_TEXTURES_PER_STAGE];
     D3D12_CPU_DESCRIPTOR_HANDLE computeReadOnlyStorageBufferDescriptorHandles[MAX_STORAGE_BUFFERS_PER_STAGE];
+    D3D12_CPU_DESCRIPTOR_HANDLE computeAccelerationStructureDescriptorHandles[MAX_COMPUTE_ACCELERATION_STRUCTURES];
 
     struct D3D12ResourceTable *boundRenderResourceTable;
     struct D3D12ResourceTable *boundComputeResourceTable;
@@ -1222,6 +1233,18 @@ struct D3D12CommandBuffer
     Uint32 usedComputePipelineCount;
     Uint32 usedComputePipelineCapacity;
 
+    struct D3D12AccelerationStructure **usedAccelerationStructures;
+    Uint32 usedAccelerationStructureCount;
+    Uint32 usedAccelerationStructureCapacity;
+
+    D3D12Buffer **transientRTStagingBuffers;
+    Uint32 transientRTStagingBufferCount;
+    Uint32 transientRTStagingBufferCapacity;
+
+    D3D12Buffer **asPassTransitionedScratchBuffers;
+    Uint32 asPassTransitionedScratchBufferCount;
+    Uint32 asPassTransitionedScratchBufferCapacity;
+
     // Used for texture pitch hack
     D3D12TextureDownload **textureDownloads;
     Uint32 textureDownloadCount;
@@ -1250,6 +1273,15 @@ typedef struct D3D12ResourceTable
     Uint64 generation;
     SDL_AtomicInt referenceCount;
 } D3D12ResourceTable;
+
+typedef struct D3D12AccelerationStructure
+{
+    AccelerationStructureCommonHeader header;
+    ID3D12Resource *resource;
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVirtualAddress;
+    D3D12StagingDescriptor srvDescriptor;
+    SDL_AtomicInt referenceCount;
+} D3D12AccelerationStructure;
 
 typedef struct D3D12GraphicsRootSignature
 {
@@ -1295,6 +1327,7 @@ typedef struct D3D12ComputeRootSignature
     Sint32 samplerTextureRootIndex;
     Sint32 readOnlyStorageTextureRootIndex;
     Sint32 readOnlyStorageBufferRootIndex;
+    Sint32 accelerationStructureRootIndex;
     Sint32 readWriteStorageTextureRootIndex;
     Sint32 readWriteStorageBufferRootIndex;
     Sint32 uniformBufferRootIndex[MAX_UNIFORM_BUFFERS_PER_STAGE];
@@ -1961,6 +1994,9 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     if (commandBuffer->graphicsCommandList5) {
         ID3D12GraphicsCommandList5_Release(commandBuffer->graphicsCommandList5);
     }
+    if (commandBuffer->graphicsCommandList4) {
+        ID3D12GraphicsCommandList4_Release(commandBuffer->graphicsCommandList4);
+    }
     if (commandBuffer->graphicsCommandList1) {
         ID3D12GraphicsCommandList1_Release(commandBuffer->graphicsCommandList1);
     }
@@ -1981,6 +2017,9 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     SDL_free(commandBuffer->timestampResolveRanges);
     SDL_free(commandBuffer->usedGraphicsPipelines);
     SDL_free(commandBuffer->usedComputePipelines);
+    SDL_free(commandBuffer->usedAccelerationStructures);
+    SDL_free(commandBuffer->transientRTStagingBuffers);
+    SDL_free(commandBuffer->asPassTransitionedScratchBuffers);
     SDL_free(commandBuffer->usedDescriptorHeaps);
     SDL_free(commandBuffer->usedUniformBuffers);
     SDL_free(commandBuffer->textureDownloads);
@@ -2071,6 +2110,8 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
     SDL_free(renderer->texturesToDestroy);
     SDL_free(renderer->samplersToDestroy);
     SDL_free(renderer->timestampQueryPoolsToDestroy);
+    SDL_free(renderer->resourceTablesToDestroy);
+    SDL_free(renderer->accelerationStructuresToDestroy);
     SDL_free(renderer->graphicsPipelinesToDestroy);
     SDL_free(renderer->computePipelinesToDestroy);
 
@@ -2088,6 +2129,10 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
     if (renderer->indirectDispatchCommandSignature) {
         ID3D12CommandSignature_Release(renderer->indirectDispatchCommandSignature);
         renderer->indirectDispatchCommandSignature = NULL;
+    }
+    if (renderer->device5) {
+        ID3D12Device5_Release(renderer->device5);
+        renderer->device5 = NULL;
     }
     if (renderer->device2) {
         ID3D12Device2_Release(renderer->device2);
@@ -3541,8 +3586,8 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
     D3D12Renderer *renderer,
     const SDL_GPUComputePipelineCreateInfo *createInfo)
 {
-    D3D12_ROOT_PARAMETER rootParameters[13];    // 1 sampler + 3 srvs + 2 uavs + 4 cbvs + 3 bindless tables
-    D3D12_DESCRIPTOR_RANGE descriptorRanges[9]; // 1 sampler + 3 srvs + 2 uavs + 3 bindless ranges
+    D3D12_ROOT_PARAMETER rootParameters[14];    // 1 sampler + 4 srvs + 2 uavs + 4 cbvs + 3 bindless tables
+    D3D12_DESCRIPTOR_RANGE descriptorRanges[10]; // 1 sampler + 4 srvs + 2 uavs + 3 bindless ranges
     Uint32 parameterCount = 0;
     Uint32 rangeCount = 0;
     D3D12_DESCRIPTOR_RANGE descriptorRange;
@@ -3561,6 +3606,7 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
     d3d12ComputeRootSignature->samplerTextureRootIndex = -1;
     d3d12ComputeRootSignature->readOnlyStorageTextureRootIndex = -1;
     d3d12ComputeRootSignature->readOnlyStorageBufferRootIndex = -1;
+    d3d12ComputeRootSignature->accelerationStructureRootIndex = -1;
     d3d12ComputeRootSignature->readWriteStorageTextureRootIndex = -1;
     d3d12ComputeRootSignature->readWriteStorageBufferRootIndex = -1;
     d3d12ComputeRootSignature->bindlessTextureRootIndex = -1;
@@ -3641,6 +3687,31 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
         parameterCount += 1;
     }
 
+    const Uint32 numAccelerationStructures = (Uint32)SDL_GetNumberProperty(
+        createInfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER,
+        0);
+    if (numAccelerationStructures > 0) {
+        descriptorRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        descriptorRange.NumDescriptors = numAccelerationStructures;
+        descriptorRange.BaseShaderRegister =
+            createInfo->num_samplers +
+            createInfo->num_readonly_storage_textures +
+            createInfo->num_readonly_storage_buffers;
+        descriptorRange.RegisterSpace = 0;
+        descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        descriptorRanges[rangeCount] = descriptorRange;
+
+        rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+        rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+        rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rootParameters[parameterCount] = rootParameter;
+        d3d12ComputeRootSignature->accelerationStructureRootIndex = parameterCount;
+        rangeCount += 1;
+        parameterCount += 1;
+    }
+
     if (createInfo->num_readwrite_storage_textures) {
         descriptorRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         descriptorRange.NumDescriptors = createInfo->num_readwrite_storage_textures;
@@ -3696,8 +3767,8 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
     HRESULT res;
 
     if (usesResourceTable && renderer->pD3D12SerializeVersionedRootSignature != NULL) {
-        D3D12_ROOT_PARAMETER1 params1[13];
-        D3D12_DESCRIPTOR_RANGE1 ranges1[9];
+        D3D12_ROOT_PARAMETER1 params1[14];
+        D3D12_DESCRIPTOR_RANGE1 ranges1[10];
         SDL_zeroa(params1);
         SDL_zeroa(ranges1);
         Uint32 range1Count = 0;
@@ -3881,6 +3952,10 @@ static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
     computePipeline->header.numSamplers = createinfo->num_samplers;
     computePipeline->header.numReadonlyStorageTextures = createinfo->num_readonly_storage_textures;
     computePipeline->header.numReadonlyStorageBuffers = createinfo->num_readonly_storage_buffers;
+    computePipeline->header.numAccelerationStructures = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER,
+        0);
     computePipeline->header.numReadWriteStorageTextures = createinfo->num_readwrite_storage_textures;
     computePipeline->header.numReadWriteStorageBuffers = createinfo->num_readwrite_storage_buffers;
     computePipeline->header.numUniformBuffers = createinfo->num_uniform_buffers;
@@ -4738,7 +4813,8 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
         return NULL;
     }
 
-    if (usageFlags & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE) {
+    if (usageFlags & (SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
+                      SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH)) {
         resourceFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
 #if (defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
@@ -7085,6 +7161,7 @@ static void D3D12_BindComputePipeline(
     d3d12CommandBuffer->needComputeSamplerBind = true;
     d3d12CommandBuffer->needComputeReadOnlyStorageTextureBind = true;
     d3d12CommandBuffer->needComputeReadOnlyStorageBufferBind = true;
+    d3d12CommandBuffer->needComputeAccelerationStructureBind = true;
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         d3d12CommandBuffer->needComputeUniformBufferBind[i] = true;
@@ -7350,6 +7427,28 @@ static void D3D12_INTERNAL_BindComputeResources(
                 gpuDescriptorHandle);
         }
         commandBuffer->needComputeReadOnlyStorageBufferBind = false;
+    }
+
+    if (commandBuffer->needComputeAccelerationStructureBind) {
+        if (computePipeline->header.numAccelerationStructures > 0 &&
+            computePipeline->rootSignature->accelerationStructureRootIndex >= 0) {
+            for (Uint32 i = 0; i < computePipeline->header.numAccelerationStructures; i += 1) {
+                cpuHandles[i] = commandBuffer->computeAccelerationStructureDescriptorHandles[i];
+            }
+
+            D3D12_INTERNAL_WriteGPUDescriptors(
+                commandBuffer,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                cpuHandles,
+                computePipeline->header.numAccelerationStructures,
+                &gpuDescriptorHandle);
+
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                computePipeline->rootSignature->accelerationStructureRootIndex,
+                gpuDescriptorHandle);
+        }
+        commandBuffer->needComputeAccelerationStructureBind = false;
     }
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
@@ -9022,12 +9121,26 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
             (void **)&commandBuffer->graphicsCommandList1))) {
         commandBuffer->graphicsCommandList1 = NULL;
     }
+    commandBuffer->graphicsCommandList4 = NULL;
+    if (FAILED(ID3D12GraphicsCommandList_QueryInterface(
+            commandList,
+            D3D_GUID(D3D_IID_ID3D12GraphicsCommandList4),
+            (void **)&commandBuffer->graphicsCommandList4))) {
+        commandBuffer->graphicsCommandList4 = NULL;
+    }
     commandBuffer->graphicsCommandList5 = NULL;
     if (FAILED(ID3D12GraphicsCommandList_QueryInterface(
             commandList,
             D3D_GUID(D3D_IID_ID3D12GraphicsCommandList5),
             (void **)&commandBuffer->graphicsCommandList5))) {
-        commandBuffer->graphicsCommandList5 = NULL;
+        commandBuffer->graphicsCommandList4 = NULL;
+    if (FAILED(ID3D12GraphicsCommandList_QueryInterface(
+            commandList,
+            D3D_GUID(D3D_IID_ID3D12GraphicsCommandList4),
+            (void **)&commandBuffer->graphicsCommandList4))) {
+        commandBuffer->graphicsCommandList4 = NULL;
+    }
+    commandBuffer->graphicsCommandList5 = NULL;
     }
 
     commandBuffer->renderer = renderer;
@@ -9434,6 +9547,483 @@ static void D3D12_BindComputeResourceTable(
     d3d12CommandBuffer->needBindComputeResourceTable = (resourceTable != NULL);
 }
 
+// Ray Tracing Acceleration Structures
+
+static void D3D12_INTERNAL_TrackAccelerationStructure(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12AccelerationStructure *as)
+{
+    TRACK_RESOURCE(
+        as,
+        D3D12AccelerationStructure *,
+        usedAccelerationStructures,
+        usedAccelerationStructureCount,
+        usedAccelerationStructureCapacity)
+}
+
+static void D3D12_INTERNAL_DestroyAccelerationStructure(
+    D3D12AccelerationStructure *as)
+{
+    if (as == NULL) {
+        return;
+    }
+    D3D12_INTERNAL_ReleaseStagingDescriptorHandle(&as->srvDescriptor);
+    if (as->resource != NULL) {
+        ID3D12Resource_Release(as->resource);
+        as->resource = NULL;
+    }
+    SDL_free(as);
+}
+
+static D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS SDLToD3D12_ASBuildFlags(
+    SDL_GPUAccelerationStructureBuildFlags flags,
+    SDL_GPUAccelerationStructureBuildMode mode)
+{
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS out = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_PREFER_FAST_TRACE) {
+        out |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_PREFER_FAST_BUILD) {
+        out |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_UPDATE) {
+        out |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_COMPACTION) {
+        out |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    }
+    if (mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_UPDATE) {
+        out |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    }
+    return out;
+}
+
+static D3D12_RAYTRACING_GEOMETRY_FLAGS SDLToD3D12_ASGeometryFlags(
+    SDL_GPUAccelerationStructureGeometryFlags flags)
+{
+    D3D12_RAYTRACING_GEOMETRY_FLAGS out = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_OPAQUE) {
+        out |= D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_NO_DUPLICATE_ANY_HIT) {
+        out |= D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
+    }
+    return out;
+}
+
+static UINT SDLToD3D12_ASInstanceFlags(
+    SDL_GPUAccelerationStructureInstanceFlags flags)
+{
+    UINT out = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FACING_CULL_DISABLE) {
+        out |= D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FLIP_FACING) {
+        out |= D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_OPAQUE) {
+        out |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_NO_OPAQUE) {
+        out |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+    }
+    return out;
+}
+
+static bool D3D12_GetAccelerationStructureBuildSizes(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructureSizes *sizes)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    if (!renderer->supportsRayTracing || renderer->device5 == NULL) {
+        SET_STRING_ERROR_AND_RETURN("Inline ray tracing is not supported by this D3D12 device", false);
+    }
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs;
+    SDL_zero(inputs);
+    inputs.Flags = SDLToD3D12_ASBuildFlags(buildinfo->flags, buildinfo->mode);
+    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+
+    D3D12_RAYTRACING_GEOMETRY_DESC *geomDescs = NULL;
+    if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+        inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        inputs.NumDescs = buildinfo->num_geometries;
+        if (buildinfo->num_geometries > 0) {
+            geomDescs = (D3D12_RAYTRACING_GEOMETRY_DESC *)SDL_calloc(
+                buildinfo->num_geometries, sizeof(D3D12_RAYTRACING_GEOMETRY_DESC));
+            if (geomDescs == NULL) {
+                return false;
+            }
+            for (Uint32 i = 0; i < buildinfo->num_geometries; i += 1) {
+                const SDL_GPUAccelerationStructureGeometryTriangles *g = &buildinfo->geometries[i];
+                geomDescs[i].Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                geomDescs[i].Flags = SDLToD3D12_ASGeometryFlags(g->flags);
+                geomDescs[i].Triangles.VertexBuffer.StartAddress = 0;
+                geomDescs[i].Triangles.VertexBuffer.StrideInBytes = g->vertex_stride;
+                geomDescs[i].Triangles.VertexCount = g->vertex_count;
+                geomDescs[i].Triangles.VertexFormat = SDLToD3D12_VertexFormat[g->vertex_format];
+                if (g->index_count > 0) {
+                    geomDescs[i].Triangles.IndexCount = g->index_count;
+                    geomDescs[i].Triangles.IndexFormat =
+                        (g->index_element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT) ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+                } else {
+                    geomDescs[i].Triangles.IndexCount = 0;
+                    geomDescs[i].Triangles.IndexFormat = DXGI_FORMAT_UNKNOWN;
+                }
+            }
+            inputs.pGeometryDescs = geomDescs;
+        }
+    } else {
+        inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        inputs.NumDescs = buildinfo->num_instances;
+    }
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuildInfo;
+    SDL_zero(prebuildInfo);
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(
+        renderer->device5,
+        &inputs,
+        &prebuildInfo);
+
+    SDL_free(geomDescs);
+
+    sizes->acceleration_structure_size = (Uint64)prebuildInfo.ResultDataMaxSizeInBytes;
+    sizes->build_scratch_size = (Uint64)prebuildInfo.ScratchDataSizeInBytes;
+    sizes->update_scratch_size = (Uint64)prebuildInfo.UpdateScratchDataSizeInBytes;
+    return true;
+}
+
+static SDL_GPUAccelerationStructure *D3D12_CreateAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    if (!renderer->supportsRayTracing || renderer->device5 == NULL) {
+        SET_STRING_ERROR_AND_RETURN("Inline ray tracing is not supported by this D3D12 device", NULL);
+    }
+
+    D3D12_HEAP_PROPERTIES heapProps;
+    SDL_zero(heapProps);
+    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC desc;
+    SDL_zero(desc);
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    desc.Width = createinfo->size;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    ID3D12Resource *resource = NULL;
+    HRESULT res = ID3D12Device_CreateCommittedResource(
+        renderer->device,
+        &heapProps,
+        D3D12_HEAP_FLAG_NONE,
+        &desc,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        NULL,
+        D3D_GUID(D3D_IID_ID3D12Resource),
+        (void **)&resource);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Could not create D3D12 acceleration structure resource", res);
+        return NULL;
+    }
+
+    D3D12AccelerationStructure *as =
+        (D3D12AccelerationStructure *)SDL_calloc(1, sizeof(D3D12AccelerationStructure));
+    if (as == NULL) {
+        ID3D12Resource_Release(resource);
+        return NULL;
+    }
+
+    as->header.type = createinfo->type;
+    as->header.size = createinfo->size;
+    as->resource = resource;
+    as->gpuVirtualAddress = ID3D12Resource_GetGPUVirtualAddress(resource);
+    SDL_SetAtomicInt(&as->referenceCount, 0);
+
+    if (createinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL) {
+        if (!D3D12_INTERNAL_AssignStagingDescriptorHandle(
+                renderer,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                &as->srvDescriptor)) {
+            D3D12_INTERNAL_DestroyAccelerationStructure(as);
+            SET_STRING_ERROR_AND_RETURN("Failed to allocate D3D12 staging descriptor for TLAS SRV", NULL);
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
+        SDL_zero(srvDesc);
+        srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.RaytracingAccelerationStructure.Location = as->gpuVirtualAddress;
+        // D3D12 spec requires pResource == NULL for RAYTRACING_ACCELERATION_STRUCTURE SRVs.
+        ID3D12Device_CreateShaderResourceView(renderer->device, NULL, &srvDesc, as->srvDescriptor.cpuHandle);
+    }
+
+    if (renderer->debug_mode &&
+        SDL_HasProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING)) {
+        D3D12_INTERNAL_SetResourceName(
+            renderer,
+            as->resource,
+            SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING, NULL));
+    }
+
+    return (SDL_GPUAccelerationStructure *)as;
+}
+
+static void D3D12_ReleaseAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12AccelerationStructure *as = (D3D12AccelerationStructure *)accelerationStructure;
+
+    SDL_LockMutex(renderer->disposeLock);
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->accelerationStructuresToDestroy,
+        D3D12AccelerationStructure *,
+        renderer->accelerationStructuresToDestroyCount + 1,
+        renderer->accelerationStructuresToDestroyCapacity,
+        renderer->accelerationStructuresToDestroyCapacity ? renderer->accelerationStructuresToDestroyCapacity * 2 : 4);
+    renderer->accelerationStructuresToDestroy[renderer->accelerationStructuresToDestroyCount] = as;
+    renderer->accelerationStructuresToDestroyCount += 1;
+    SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static void D3D12_BeginAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12_INTERNAL_BeginPassTimestamps(d3d12CommandBuffer);
+    d3d12CommandBuffer->asPassTransitionedScratchBufferCount = 0;
+}
+
+static void D3D12_BuildAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratchBuffer,
+    Uint64 scratchOffset)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
+    if (d3d12CommandBuffer->graphicsCommandList4 == NULL) {
+        return;
+    }
+
+    D3D12AccelerationStructure *dstAS = (D3D12AccelerationStructure *)dst;
+    D3D12AccelerationStructure *srcAS = (D3D12AccelerationStructure *)(src != NULL ? src : dst);
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc;
+    SDL_zero(buildDesc);
+    buildDesc.DestAccelerationStructureData = dstAS->gpuVirtualAddress;
+    if (buildinfo->mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_UPDATE) {
+        buildDesc.SourceAccelerationStructureData = srcAS->gpuVirtualAddress;
+    }
+    buildDesc.Inputs.Flags = SDLToD3D12_ASBuildFlags(buildinfo->flags, buildinfo->mode);
+    buildDesc.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+
+    if (scratchBuffer != NULL) {
+        D3D12Buffer *sb = ((D3D12BufferContainer *)scratchBuffer)->activeBuffer;
+        bool alreadyTransitioned = false;
+        for (Uint32 i = 0; i < d3d12CommandBuffer->asPassTransitionedScratchBufferCount; i += 1) {
+            if (d3d12CommandBuffer->asPassTransitionedScratchBuffers[i] == sb) {
+                alreadyTransitioned = true;
+                break;
+            }
+        }
+        if (!alreadyTransitioned && !sb->isUploadHeap) {
+            D3D12_RESOURCE_BARRIER barrier;
+            SDL_zero(barrier);
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = sb->handle;
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            ID3D12GraphicsCommandList_ResourceBarrier(d3d12CommandBuffer->graphicsCommandList, 1, &barrier);
+
+            EXPAND_ARRAY_IF_NEEDED(
+                d3d12CommandBuffer->asPassTransitionedScratchBuffers,
+                D3D12Buffer *,
+                d3d12CommandBuffer->asPassTransitionedScratchBufferCount + 1,
+                d3d12CommandBuffer->asPassTransitionedScratchBufferCapacity,
+                d3d12CommandBuffer->asPassTransitionedScratchBufferCapacity ? d3d12CommandBuffer->asPassTransitionedScratchBufferCapacity * 2 : 4);
+            d3d12CommandBuffer->asPassTransitionedScratchBuffers[d3d12CommandBuffer->asPassTransitionedScratchBufferCount] = sb;
+            d3d12CommandBuffer->asPassTransitionedScratchBufferCount += 1;
+        }
+        D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, sb);
+        buildDesc.ScratchAccelerationStructureData = sb->virtualAddress + scratchOffset;
+    }
+
+    D3D12_INTERNAL_TrackAccelerationStructure(d3d12CommandBuffer, dstAS);
+    if (srcAS != dstAS) {
+        D3D12_INTERNAL_TrackAccelerationStructure(d3d12CommandBuffer, srcAS);
+    }
+
+    D3D12_RAYTRACING_GEOMETRY_DESC *geomDescs = NULL;
+    if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+        buildDesc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        buildDesc.Inputs.NumDescs = buildinfo->num_geometries;
+        if (buildinfo->num_geometries > 0) {
+            geomDescs = (D3D12_RAYTRACING_GEOMETRY_DESC *)SDL_calloc(
+                buildinfo->num_geometries, sizeof(D3D12_RAYTRACING_GEOMETRY_DESC));
+            if (geomDescs == NULL) {
+                return;
+            }
+            for (Uint32 i = 0; i < buildinfo->num_geometries; i += 1) {
+                const SDL_GPUAccelerationStructureGeometryTriangles *g = &buildinfo->geometries[i];
+                D3D12Buffer *vb = ((D3D12BufferContainer *)g->vertex_buffer)->activeBuffer;
+                D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, vb);
+
+                geomDescs[i].Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                geomDescs[i].Flags = SDLToD3D12_ASGeometryFlags(g->flags);
+                geomDescs[i].Triangles.VertexBuffer.StartAddress = vb->virtualAddress + g->vertex_offset;
+                geomDescs[i].Triangles.VertexBuffer.StrideInBytes = g->vertex_stride;
+                geomDescs[i].Triangles.VertexCount = g->vertex_count;
+                geomDescs[i].Triangles.VertexFormat = SDLToD3D12_VertexFormat[g->vertex_format];
+                if (g->index_count > 0) {
+                    D3D12Buffer *ib = ((D3D12BufferContainer *)g->index_buffer)->activeBuffer;
+                    D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, ib);
+                    geomDescs[i].Triangles.IndexBuffer = ib->virtualAddress + g->index_offset;
+                    geomDescs[i].Triangles.IndexCount = g->index_count;
+                    geomDescs[i].Triangles.IndexFormat =
+                        (g->index_element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT) ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+                } else {
+                    geomDescs[i].Triangles.IndexBuffer = 0;
+                    geomDescs[i].Triangles.IndexCount = 0;
+                    geomDescs[i].Triangles.IndexFormat = DXGI_FORMAT_UNKNOWN;
+                }
+            }
+            buildDesc.Inputs.pGeometryDescs = geomDescs;
+        }
+    } else {
+        buildDesc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        buildDesc.Inputs.NumDescs = buildinfo->num_instances;
+        if (buildinfo->num_instances > 0) {
+            const Uint32 stagingSize = buildinfo->num_instances * (Uint32)sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+            D3D12Buffer *staging = D3D12_INTERNAL_CreateBuffer(
+                renderer,
+                0,
+                stagingSize,
+                D3D12_BUFFER_TYPE_UPLOAD,
+                "SDL_GPU TLAS Instances");
+            if (staging == NULL) {
+                return;
+            }
+            EXPAND_ARRAY_IF_NEEDED(
+                d3d12CommandBuffer->transientRTStagingBuffers,
+                D3D12Buffer *,
+                d3d12CommandBuffer->transientRTStagingBufferCount + 1,
+                d3d12CommandBuffer->transientRTStagingBufferCapacity,
+                d3d12CommandBuffer->transientRTStagingBufferCapacity ? d3d12CommandBuffer->transientRTStagingBufferCapacity * 2 : 4);
+            d3d12CommandBuffer->transientRTStagingBuffers[d3d12CommandBuffer->transientRTStagingBufferCount] = staging;
+            d3d12CommandBuffer->transientRTStagingBufferCount += 1;
+
+            D3D12_RAYTRACING_INSTANCE_DESC *dstInsts = (D3D12_RAYTRACING_INSTANCE_DESC *)staging->mapPointer;
+            for (Uint32 i = 0; i < buildinfo->num_instances; i += 1) {
+                const SDL_GPUAccelerationStructureInstance *inst = &buildinfo->instances[i];
+                D3D12AccelerationStructure *blas = (D3D12AccelerationStructure *)inst->blas;
+                D3D12_INTERNAL_TrackAccelerationStructure(d3d12CommandBuffer, blas);
+
+                SDL_zero(dstInsts[i]);
+                SDL_memcpy(dstInsts[i].Transform, inst->transform, sizeof(inst->transform));
+                dstInsts[i].InstanceID = inst->instance_id & 0xFFFFFFu;
+                dstInsts[i].InstanceMask = inst->mask;
+                dstInsts[i].InstanceContributionToHitGroupIndex = 0;
+                dstInsts[i].Flags = SDLToD3D12_ASInstanceFlags(inst->flags);
+                dstInsts[i].AccelerationStructure = blas->gpuVirtualAddress;
+            }
+            buildDesc.Inputs.InstanceDescs = ID3D12Resource_GetGPUVirtualAddress(staging->handle);
+        }
+    }
+
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(
+        d3d12CommandBuffer->graphicsCommandList4,
+        &buildDesc,
+        0,
+        NULL);
+
+    SDL_free(geomDescs);
+
+    D3D12_RESOURCE_BARRIER uavBarrier;
+    SDL_zero(uavBarrier);
+    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBarrier.UAV.pResource = NULL;
+    ID3D12GraphicsCommandList_ResourceBarrier(d3d12CommandBuffer->graphicsCommandList, 1, &uavBarrier);
+}
+
+static void D3D12_CopyAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUAccelerationStructureCopyMode mode)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    if (d3d12CommandBuffer->graphicsCommandList4 == NULL) {
+        return;
+    }
+
+    D3D12AccelerationStructure *srcAS = (D3D12AccelerationStructure *)src;
+    D3D12AccelerationStructure *dstAS = (D3D12AccelerationStructure *)dst;
+    D3D12_INTERNAL_TrackAccelerationStructure(d3d12CommandBuffer, srcAS);
+    D3D12_INTERNAL_TrackAccelerationStructure(d3d12CommandBuffer, dstAS);
+
+    ID3D12GraphicsCommandList4_CopyRaytracingAccelerationStructure(
+        d3d12CommandBuffer->graphicsCommandList4,
+        dstAS->gpuVirtualAddress,
+        srcAS->gpuVirtualAddress,
+        (mode == SDL_GPU_ACCELERATIONSTRUCTURECOPYMODE_COMPACT)
+            ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+            : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+
+    D3D12_RESOURCE_BARRIER uavBarrier;
+    SDL_zero(uavBarrier);
+    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBarrier.UAV.pResource = NULL;
+    ID3D12GraphicsCommandList_ResourceBarrier(d3d12CommandBuffer->graphicsCommandList, 1, &uavBarrier);
+}
+
+static void D3D12_EndAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < d3d12CommandBuffer->asPassTransitionedScratchBufferCount; i += 1) {
+        D3D12Buffer *sb = d3d12CommandBuffer->asPassTransitionedScratchBuffers[i];
+        D3D12_RESOURCE_BARRIER barrier;
+        SDL_zero(barrier);
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = sb->handle;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        ID3D12GraphicsCommandList_ResourceBarrier(d3d12CommandBuffer->graphicsCommandList, 1, &barrier);
+    }
+    d3d12CommandBuffer->asPassTransitionedScratchBufferCount = 0;
+    D3D12_INTERNAL_EndPassTimestamps(d3d12CommandBuffer);
+}
+
+static void D3D12_BindComputeAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    Uint32 firstSlot,
+    SDL_GPUAccelerationStructure *const *accelerationStructures,
+    Uint32 numBindings)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < numBindings; i += 1) {
+        D3D12AccelerationStructure *as = (D3D12AccelerationStructure *)accelerationStructures[i];
+        D3D12_INTERNAL_TrackAccelerationStructure(d3d12CommandBuffer, as);
+        d3d12CommandBuffer->computeAccelerationStructureDescriptorHandles[firstSlot + i] = as->srvDescriptor.cpuHandle;
+    }
+    d3d12CommandBuffer->needComputeAccelerationStructureBind = true;
+}
+
 static bool D3D12_WaitForSwapchain(
     SDL_GPURenderer *driverData,
     SDL_Window *window)
@@ -9657,6 +10247,15 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
         }
     }
 
+    for (Sint32 i = renderer->accelerationStructuresToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->accelerationStructuresToDestroy[i]->referenceCount) == 0) {
+            D3D12_INTERNAL_DestroyAccelerationStructure(renderer->accelerationStructuresToDestroy[i]);
+            renderer->accelerationStructuresToDestroy[i] =
+                renderer->accelerationStructuresToDestroy[renderer->accelerationStructuresToDestroyCount - 1];
+            renderer->accelerationStructuresToDestroyCount -= 1;
+        }
+    }
+
     for (Sint32 i = renderer->graphicsPipelinesToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->graphicsPipelinesToDestroy[i]->referenceCount) == 0) {
             D3D12_INTERNAL_DestroyGraphicsPipeline(
@@ -9822,6 +10421,17 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
         (void)SDL_AtomicDecRef(&commandBuffer->usedComputePipelines[i]->referenceCount);
     }
     commandBuffer->usedComputePipelineCount = 0;
+
+    for (i = 0; i < commandBuffer->usedAccelerationStructureCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedAccelerationStructures[i]->referenceCount);
+    }
+    commandBuffer->usedAccelerationStructureCount = 0;
+
+    for (i = 0; i < commandBuffer->transientRTStagingBufferCount; i += 1) {
+        D3D12_INTERNAL_DestroyBuffer(commandBuffer->transientRTStagingBuffers[i]);
+    }
+    commandBuffer->transientRTStagingBufferCount = 0;
+    commandBuffer->asPassTransitionedScratchBufferCount = 0;
 
     // Reset presentation
     commandBuffer->presentDataCount = 0;
@@ -12063,6 +12673,42 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
             renderer->supportsBindless ? 4096 : 0);
+
+        renderer->supportsRayTracing = false;
+        if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAYTRACING_BOOLEAN, true)) {
+            ID3D12Device5 *device5 = NULL;
+            if (SUCCEEDED(ID3D12Device_QueryInterface(
+                    renderer->device,
+                    D3D_GUID(D3D_IID_ID3D12Device5),
+                    (void **)&device5)) &&
+                device5 != NULL) {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5;
+                SDL_zero(options5);
+                if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(
+                        renderer->device,
+                        D3D12_FEATURE_D3D12_OPTIONS5,
+                        &options5,
+                        sizeof(options5))) &&
+                    options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1) {
+                    renderer->device5 = device5;
+                    renderer->supportsRayTracing = true;
+                } else {
+                    ID3D12Device5_Release(device5);
+                }
+            }
+        }
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_INLINE_BOOLEAN,
+            renderer->supportsRayTracing);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN,
+            renderer->supportsRayTracing);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
+            renderer->supportsRayTracing ? 256 : 0);
     }
 
     // Create indirect command signatures

@@ -56,7 +56,8 @@
     if (                                                                        \
         ((CommandBufferCommonHeader *)command_buffer)->render_pass.in_progress ||  \
         ((CommandBufferCommonHeader *)command_buffer)->compute_pass.in_progress || \
-        ((CommandBufferCommonHeader *)command_buffer)->copy_pass.in_progress) {    \
+        ((CommandBufferCommonHeader *)command_buffer)->copy_pass.in_progress ||    \
+        ((CommandBufferCommonHeader *)command_buffer)->acceleration_structure_pass.in_progress) { \
         SDL_assert_release(!msg);                                               \
         return retval;                                                          \
     }
@@ -129,6 +130,12 @@
     if (!((Pass *)copy_pass)->in_progress) {                 \
         SDL_assert_release(!"Copy pass not in progress!"); \
         return;                                            \
+    }
+
+#define CHECK_ACCELERATIONSTRUCTUREPASS                                      \
+    if (!((Pass *)as_pass)->in_progress) {                                   \
+        SDL_assert_release(!"Acceleration structure pass not in progress!"); \
+        return;                                                              \
     }
 
 #define CHECK_TEXTUREFORMAT_ENUM_INVALID(enumval, retval)     \
@@ -205,6 +212,12 @@
 
 #define COPYPASS_DEVICE \
     ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->device
+
+#define ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER \
+    ((Pass *)as_pass)->command_buffer
+
+#define ACCELERATIONSTRUCTUREPASS_DEVICE \
+    ((CommandBufferCommonHeader *)ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER)->device
 
 static bool TextureFormatIsComputeWritable[] = {
     false, // INVALID
@@ -600,6 +613,11 @@ static void SDL_GPU_CheckComputeBindings(SDL_GPUComputePass *compute_pass)
             SDL_assert_release(!"Missing compute read-write storage buffer bbinding!");
         }
     }
+    for (Uint32 i = 0; i < pipeline->numAccelerationStructures; i += 1) {
+        if (!cp->acceleration_structure_bound[i]) {
+            SDL_assert_release(!"Missing compute acceleration structure binding!");
+        }
+    }
 }
 
 // Driver Functions
@@ -784,6 +802,21 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
                 result->bindless_max_textures = (maxTex > 0) ? (Uint32)maxTex : 0;
                 result->bindless_max_samplers = (maxSmp > 0) ? (Uint32)maxSmp : 0;
                 result->bindless_max_buffers = (maxBuf > 0) ? (Uint32)maxBuf : 0;
+            }
+            result->supports_raytracing_inline = SDL_GetBooleanProperty(
+                deviceProps,
+                SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_INLINE_BOOLEAN,
+                false);
+            result->supports_raytracing_compaction = SDL_GetBooleanProperty(
+                deviceProps,
+                SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN,
+                false);
+            if (result->supports_raytracing_inline) {
+                Sint64 scratchAlign = SDL_GetNumberProperty(
+                    deviceProps,
+                    SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
+                    0);
+                result->raytracing_scratch_alignment = (scratchAlign > 0) ? (Uint32)scratchAlign : 1u;
             }
             {
                 Sint64 maxMultiviewViews = SDL_GetNumberProperty(
@@ -1393,6 +1426,21 @@ SDL_GPUComputePipeline *SDL_CreateGPUComputePipeline(
         !device->supports_bindless) {
         SDL_SetError("Bindless resource tables are not supported by this device");
         return NULL;
+    }
+
+    {
+        Sint64 numAS = SDL_GetNumberProperty(
+            createinfo->props,
+            SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER,
+            0);
+        if (numAS < 0 || numAS > MAX_COMPUTE_ACCELERATION_STRUCTURES) {
+            SDL_SetError("Compute pipeline acceleration structure count out of range (max %d)", MAX_COMPUTE_ACCELERATION_STRUCTURES);
+            return NULL;
+        }
+        if (numAS > 0 && !device->supports_raytracing_inline) {
+            SDL_SetError("Inline ray tracing is not supported by this device");
+            return NULL;
+        }
     }
 
     return device->CreateComputePipeline(
@@ -2330,6 +2378,7 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
     commandBufferHeader->render_pass.command_buffer = command_buffer;
     commandBufferHeader->compute_pass.command_buffer = command_buffer;
     commandBufferHeader->copy_pass.command_buffer = command_buffer;
+    commandBufferHeader->acceleration_structure_pass.command_buffer = command_buffer;
     commandBufferHeader->submitted = false;
     commandBufferHeader->pre_submit_callback_count = 0;
 
@@ -2340,6 +2389,7 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
         commandBufferHeader->compute_pass.in_progress = false;
         commandBufferHeader->compute_pass.compute_pipeline = NULL;
         commandBufferHeader->copy_pass.in_progress = false;
+        commandBufferHeader->acceleration_structure_pass.in_progress = false;
         commandBufferHeader->swapchain_texture_acquired = false;
         commandBufferHeader->ignore_render_pass_texture_validation = false;
         SDL_zeroa(commandBufferHeader->render_pass.vertex_sampler_bound);
@@ -2353,6 +2403,7 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
         SDL_zeroa(commandBufferHeader->compute_pass.read_only_storage_buffer_bound);
         SDL_zeroa(commandBufferHeader->compute_pass.read_write_storage_texture_bound);
         SDL_zeroa(commandBufferHeader->compute_pass.read_write_storage_buffer_bound);
+        SDL_zeroa(commandBufferHeader->compute_pass.acceleration_structure_bound);
     }
 
     return command_buffer;
@@ -4164,6 +4215,7 @@ void SDL_EndGPUComputePass(
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_only_storage_buffer_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_write_storage_texture_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_write_storage_buffer_bound);
+        SDL_zeroa(commandBufferCommonHeader->compute_pass.acceleration_structure_bound);
     }
 }
 
@@ -4905,7 +4957,8 @@ bool SDL_SubmitGPUCommandBuffer(
         if (
             commandBufferHeader->render_pass.in_progress ||
             commandBufferHeader->compute_pass.in_progress ||
-            commandBufferHeader->copy_pass.in_progress) {
+            commandBufferHeader->copy_pass.in_progress ||
+            commandBufferHeader->acceleration_structure_pass.in_progress) {
             SDL_assert_release(!"Cannot submit command buffer while a pass is in progress!");
             return false;
         }
@@ -4932,7 +4985,8 @@ SDL_GPUFence *SDL_SubmitGPUCommandBufferAndAcquireFence(
         if (
             commandBufferHeader->render_pass.in_progress ||
             commandBufferHeader->compute_pass.in_progress ||
-            commandBufferHeader->copy_pass.in_progress) {
+            commandBufferHeader->copy_pass.in_progress ||
+            commandBufferHeader->acceleration_structure_pass.in_progress) {
             SDL_assert_release(!"Cannot submit command buffer while a pass is in progress!");
             return NULL;
         }
@@ -5531,4 +5585,313 @@ void SDL_BindGPUComputeResourceTable(
         CHECK_COMPUTEPASS
     }
     COMPUTEPASS_DEVICE->BindComputeResourceTable(COMPUTEPASS_COMMAND_BUFFER, table);
+}
+
+bool SDL_GetGPUAccelerationStructureBuildSizes(
+    SDL_GPUDevice *device,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructureSizes *sizes)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+    CHECK_PARAM(buildinfo == NULL) {
+        SDL_InvalidParamError("buildinfo");
+        return false;
+    }
+    CHECK_PARAM(sizes == NULL) {
+        SDL_InvalidParamError("sizes");
+        return false;
+    }
+    if (!device->supports_raytracing_inline) {
+        SDL_SetError("Inline ray tracing is not supported by this device");
+        return false;
+    }
+    if (buildinfo->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL &&
+        buildinfo->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL) {
+        SDL_InvalidParamError("buildinfo->type");
+        return false;
+    }
+    if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+        if (buildinfo->num_geometries > 0 && buildinfo->geometries == NULL) {
+            SDL_InvalidParamError("buildinfo->geometries");
+            return false;
+        }
+        for (Uint32 i = 0; i < buildinfo->num_geometries; i += 1) {
+            if (buildinfo->geometries[i].index_count > 0 && (buildinfo->geometries[i].index_count % 3) != 0) {
+                SDL_SetError("Triangle geometry index_count must be a multiple of 3");
+                return false;
+            }
+        }
+    }
+    return device->GetAccelerationStructureBuildSizes(device->driverData, buildinfo, sizes);
+}
+
+SDL_GPUAccelerationStructure *SDL_CreateGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+    CHECK_PARAM(createinfo == NULL) {
+        SDL_InvalidParamError("createinfo");
+        return NULL;
+    }
+    if (!device->supports_raytracing_inline) {
+        SDL_SetError("Inline ray tracing is not supported by this device");
+        return NULL;
+    }
+    if (createinfo->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL &&
+        createinfo->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL) {
+        SDL_InvalidParamError("createinfo->type");
+        return NULL;
+    }
+    if (createinfo->size == 0) {
+        SDL_SetError("Acceleration structure size must be greater than 0");
+        return NULL;
+    }
+    return device->CreateAccelerationStructure(device->driverData, createinfo);
+}
+
+void SDL_ReleaseGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    SDL_GPUAccelerationStructure *acceleration_structure)
+{
+    CHECK_DEVICE_MAGIC(device, );
+    if (acceleration_structure == NULL) {
+        return;
+    }
+    device->ReleaseAccelerationStructure(device->driverData, acceleration_structure);
+}
+
+SDL_GPUAccelerationStructurePass *SDL_BeginGPUAccelerationStructurePass(
+    SDL_GPUCommandBuffer *command_buffer)
+{
+    CommandBufferCommonHeader *commandBufferHeader;
+
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return NULL;
+    }
+
+    if (!COMMAND_BUFFER_DEVICE->supports_raytracing_inline) {
+        SDL_SetError("Inline ray tracing is not supported by this device");
+        return NULL;
+    }
+
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        CHECK_COMMAND_BUFFER_RETURN_NULL
+        CHECK_ANY_PASS_IN_PROGRESS("Cannot begin acceleration structure pass during another pass!", NULL)
+    }
+
+    COMMAND_BUFFER_DEVICE->BeginAccelerationStructurePass(command_buffer);
+
+    commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
+    commandBufferHeader->acceleration_structure_pass.command_buffer = command_buffer;
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        commandBufferHeader->acceleration_structure_pass.in_progress = true;
+    }
+
+    return (SDL_GPUAccelerationStructurePass *)&(commandBufferHeader->acceleration_structure_pass);
+}
+
+void SDL_BuildGPUAccelerationStructure(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratch_buffer,
+    Uint64 scratch_offset)
+{
+    CHECK_PARAM(as_pass == NULL) {
+        SDL_InvalidParamError("as_pass");
+        return;
+    }
+    CHECK_PARAM(buildinfo == NULL) {
+        SDL_InvalidParamError("buildinfo");
+        return;
+    }
+    CHECK_PARAM(dst == NULL) {
+        SDL_InvalidParamError("dst");
+        return;
+    }
+
+    if (ACCELERATIONSTRUCTUREPASS_DEVICE->debug_mode) {
+        CHECK_ACCELERATIONSTRUCTUREPASS
+        AccelerationStructureCommonHeader *dstHeader = (AccelerationStructureCommonHeader *)dst;
+        if (buildinfo->type != dstHeader->type) {
+            SDL_assert_release(!"Acceleration structure buildinfo type must match destination type!");
+            return;
+        }
+        if (src != NULL && ((AccelerationStructureCommonHeader *)src)->type != dstHeader->type) {
+            SDL_assert_release(!"Source and destination acceleration structure types must match!");
+            return;
+        }
+        if (buildinfo->mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_BUILD && scratch_buffer == NULL) {
+            SDL_assert_release(!"Scratch buffer cannot be NULL for acceleration structure BUILD!");
+            return;
+        }
+        if (scratch_buffer != NULL) {
+            BufferCommonHeader *scratchHeader = (BufferCommonHeader *)scratch_buffer;
+            if (!(scratchHeader->usage & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH)) {
+                SDL_assert_release(!"Scratch buffer must be created with SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH!");
+                return;
+            }
+            Uint32 align = ACCELERATIONSTRUCTUREPASS_DEVICE->raytracing_scratch_alignment;
+            if (align > 1 && (scratch_offset % align) != 0) {
+                SDL_assert_release(!"Scratch buffer offset is not aligned to device raytracing scratch alignment!");
+                return;
+            }
+        }
+        if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+            if (buildinfo->num_geometries > 0 && buildinfo->geometries == NULL) {
+                SDL_assert_release(!"BLAS geometries cannot be NULL when num_geometries > 0!");
+                return;
+            }
+            for (Uint32 i = 0; i < buildinfo->num_geometries; i += 1) {
+                const SDL_GPUAccelerationStructureGeometryTriangles *g = &buildinfo->geometries[i];
+                if (g->vertex_buffer == NULL) {
+                    SDL_assert_release(!"BLAS triangle geometry vertex_buffer cannot be NULL!");
+                    return;
+                }
+                if (!(((BufferCommonHeader *)g->vertex_buffer)->usage & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT)) {
+                    SDL_assert_release(!"BLAS vertex_buffer must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT!");
+                    return;
+                }
+                if (g->vertex_stride == 0) {
+                    SDL_assert_release(!"BLAS triangle geometry vertex_stride must be > 0!");
+                    return;
+                }
+                if (g->index_count > 0) {
+                    if (g->index_buffer == NULL) {
+                        SDL_assert_release(!"BLAS triangle geometry index_buffer cannot be NULL when index_count > 0!");
+                        return;
+                    }
+                    if (!(((BufferCommonHeader *)g->index_buffer)->usage & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT)) {
+                        SDL_assert_release(!"BLAS index_buffer must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT!");
+                        return;
+                    }
+                    if ((g->index_count % 3) != 0) {
+                        SDL_assert_release(!"BLAS triangle geometry index_count must be a multiple of 3!");
+                        return;
+                    }
+                }
+            }
+        } else {
+            if (buildinfo->num_instances > 0 && buildinfo->instances == NULL) {
+                SDL_assert_release(!"TLAS instances cannot be NULL when num_instances > 0!");
+                return;
+            }
+            for (Uint32 i = 0; i < buildinfo->num_instances; i += 1) {
+                if (buildinfo->instances[i].blas == NULL) {
+                    SDL_assert_release(!"TLAS instance blas cannot be NULL!");
+                    return;
+                }
+                if (((AccelerationStructureCommonHeader *)buildinfo->instances[i].blas)->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+                    SDL_assert_release(!"TLAS instance blas must be a BOTTOM_LEVEL acceleration structure!");
+                    return;
+                }
+            }
+        }
+    }
+
+    ACCELERATIONSTRUCTUREPASS_DEVICE->BuildAccelerationStructure(
+        ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER,
+        buildinfo,
+        src,
+        dst,
+        scratch_buffer,
+        scratch_offset);
+}
+
+void SDL_CopyGPUAccelerationStructure(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUAccelerationStructureCopyMode mode)
+{
+    CHECK_PARAM(as_pass == NULL) {
+        SDL_InvalidParamError("as_pass");
+        return;
+    }
+    CHECK_PARAM(src == NULL) {
+        SDL_InvalidParamError("src");
+        return;
+    }
+    CHECK_PARAM(dst == NULL) {
+        SDL_InvalidParamError("dst");
+        return;
+    }
+
+    if (ACCELERATIONSTRUCTUREPASS_DEVICE->debug_mode) {
+        CHECK_ACCELERATIONSTRUCTUREPASS
+        if (((AccelerationStructureCommonHeader *)src)->type != ((AccelerationStructureCommonHeader *)dst)->type) {
+            SDL_assert_release(!"Source and destination acceleration structure types must match!");
+            return;
+        }
+    }
+
+    ACCELERATIONSTRUCTUREPASS_DEVICE->CopyAccelerationStructure(
+        ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER,
+        src,
+        dst,
+        mode);
+}
+
+void SDL_EndGPUAccelerationStructurePass(
+    SDL_GPUAccelerationStructurePass *as_pass)
+{
+    CHECK_PARAM(as_pass == NULL) {
+        SDL_InvalidParamError("as_pass");
+        return;
+    }
+
+    if (ACCELERATIONSTRUCTUREPASS_DEVICE->debug_mode) {
+        CHECK_ACCELERATIONSTRUCTUREPASS
+    }
+
+    ACCELERATIONSTRUCTUREPASS_DEVICE->EndAccelerationStructurePass(
+        ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER);
+
+    if (ACCELERATIONSTRUCTUREPASS_DEVICE->debug_mode) {
+        ((CommandBufferCommonHeader *)ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER)->acceleration_structure_pass.in_progress = false;
+    }
+}
+
+void SDL_BindGPUComputeAccelerationStructures(
+    SDL_GPUComputePass *compute_pass,
+    Uint32 first_slot,
+    SDL_GPUAccelerationStructure *const *acceleration_structures,
+    Uint32 num_bindings)
+{
+    CHECK_PARAM(compute_pass == NULL) {
+        SDL_InvalidParamError("compute_pass");
+        return;
+    }
+    CHECK_PARAM(acceleration_structures == NULL && num_bindings > 0) {
+        SDL_InvalidParamError("acceleration_structures");
+        return;
+    }
+    CHECK_PARAM(first_slot + num_bindings > MAX_COMPUTE_ACCELERATION_STRUCTURES) {
+        SDL_SetError("first_slot + num_bindings exceeds MAX_COMPUTE_ACCELERATION_STRUCTURES");
+        return;
+    }
+
+    if (COMPUTEPASS_DEVICE->debug_mode) {
+        CHECK_COMPUTEPASS
+        for (Uint32 i = 0; i < num_bindings; i += 1) {
+            if (acceleration_structures[i] == NULL) {
+                SDL_assert_release(!"Bound compute acceleration structure cannot be NULL!");
+                return;
+            }
+            if (((AccelerationStructureCommonHeader *)acceleration_structures[i])->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL) {
+                SDL_assert_release(!"Only TOP_LEVEL acceleration structures can be bound to compute!");
+                return;
+            }
+            ((ComputePass *)compute_pass)->acceleration_structure_bound[first_slot + i] = true;
+        }
+    }
+
+    COMPUTEPASS_DEVICE->BindComputeAccelerationStructures(
+        COMPUTEPASS_COMMAND_BUFFER,
+        first_slot,
+        acceleration_structures,
+        num_bindings);
 }

@@ -549,6 +549,16 @@ typedef struct MetalResourceTable
     SDL_Mutex *lock;
 } MetalResourceTable;
 
+typedef struct MetalAccelerationStructure
+{
+    AccelerationStructureCommonHeader header;
+    id handle; /* id<MTLAccelerationStructure> */
+    void **retainedBlases;
+    __unsafe_unretained id<MTLResource> *residentBlasResources;
+    Uint32 residentBlasCount;
+    SDL_AtomicInt referenceCount;
+} MetalAccelerationStructure;
+
 typedef struct MetalComputePipeline
 {
     ComputePipelineCommonHeader header;
@@ -646,6 +656,9 @@ typedef struct MetalCommandBuffer
     id<MTLComputeCommandEncoder> computeEncoder;
     MetalComputePipeline *compute_pipeline;
 
+    // Acceleration Structure Pass
+    id asEncoder; /* id<MTLAccelerationStructureCommandEncoder> */
+
     // Resource slot state
     bool needVertexBufferBind;
     bool needVertexSamplerBind;
@@ -662,6 +675,7 @@ typedef struct MetalCommandBuffer
     bool needComputeReadOnlyStorageTextureBind;
     bool needComputeReadOnlyStorageBufferBind;
     bool needComputeUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
+    bool needComputeAccelerationStructureBind;
 
     id<MTLBuffer> vertexBuffers[MAX_VERTEX_BUFFERS];
     Uint32 vertexBufferOffsets[MAX_VERTEX_BUFFERS];
@@ -711,6 +725,15 @@ typedef struct MetalCommandBuffer
     MetalResourceTable *boundComputeResourceTable;
     bool needBindRenderResourceTable;
     bool needBindComputeResourceTable;
+
+    MetalAccelerationStructure *computeAccelerationStructures[MAX_COMPUTE_ACCELERATION_STRUCTURES];
+    MetalAccelerationStructure **usedAccelerationStructures;
+    Uint32 usedAccelerationStructureCount;
+    Uint32 usedAccelerationStructureCapacity;
+
+    void **transientBuffers;
+    Uint32 transientBufferCount;
+    Uint32 transientBufferCapacity;
 } MetalCommandBuffer;
 
 typedef struct MetalSampler
@@ -742,6 +765,8 @@ struct MetalRenderer
     Uint32 maxViewports;
     SDL_GPUFoveationCapabilities foveationCaps;
     bool supportsBindless;
+    bool supportsRayTracing;
+    Uint32 rtScratchAlignment;
 
     bool debugMode;
     SDL_PropertiesID props;
@@ -784,6 +809,10 @@ struct MetalRenderer
     MetalResourceTable **resourceTablesToDestroy;
     Uint32 resourceTablesToDestroyCount;
     Uint32 resourceTablesToDestroyCapacity;
+
+    MetalAccelerationStructure **accelerationStructuresToDestroy;
+    Uint32 accelerationStructuresToDestroyCount;
+    Uint32 accelerationStructuresToDestroyCapacity;
 
     // Blit
     SDL_GPUShader *blitVertexShader;
@@ -862,6 +891,7 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     SDL_free(renderer->bufferContainersToDestroy);
     SDL_free(renderer->textureContainersToDestroy);
     SDL_free(renderer->resourceTablesToDestroy);
+    SDL_free(renderer->accelerationStructuresToDestroy);
 
     // Release command buffer infrastructure
     for (Uint32 i = 0; i < renderer->availableCommandBufferCount; i += 1) {
@@ -869,6 +899,13 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(commandBuffer->usedBuffers);
         SDL_free(commandBuffer->usedTextures);
         SDL_free(commandBuffer->usedResourceTables);
+        SDL_free(commandBuffer->usedAccelerationStructures);
+        for (Uint32 j = 0; j < commandBuffer->transientBufferCount; j += 1) {
+            if (commandBuffer->transientBuffers[j] != NULL) {
+                CFBridgingRelease(commandBuffer->transientBuffers[j]);
+            }
+        }
+        SDL_free(commandBuffer->transientBuffers);
         SDL_free(commandBuffer->usedUniformBuffers);
         SDL_free(commandBuffer->windowDatas);
         METAL_INTERNAL_ClearExternalPresents(commandBuffer);
@@ -968,6 +1005,64 @@ static void METAL_INTERNAL_TrackResourceTable(
         usedResourceTables,
         usedResourceTableCount,
         usedResourceTableCapacity);
+}
+
+static void METAL_INTERNAL_TrackAccelerationStructure(
+    MetalCommandBuffer *commandBuffer,
+    MetalAccelerationStructure *as)
+{
+    TRACK_RESOURCE(
+        as,
+        MetalAccelerationStructure *,
+        usedAccelerationStructures,
+        usedAccelerationStructureCount,
+        usedAccelerationStructureCapacity);
+}
+
+static void METAL_INTERNAL_TrackTransientBuffer(
+    MetalCommandBuffer *commandBuffer,
+    id<MTLBuffer> buffer)
+{
+    if (buffer == nil) {
+        return;
+    }
+    EXPAND_ARRAY_IF_NEEDED(
+        commandBuffer->transientBuffers,
+        void *,
+        commandBuffer->transientBufferCount + 1,
+        commandBuffer->transientBufferCapacity,
+        commandBuffer->transientBufferCapacity ? commandBuffer->transientBufferCapacity * 2 : 4);
+    commandBuffer->transientBuffers[commandBuffer->transientBufferCount] = (void *)CFBridgingRetain(buffer);
+    commandBuffer->transientBufferCount += 1;
+}
+
+static void METAL_INTERNAL_ClearAccelerationStructureBlasList(
+    MetalAccelerationStructure *as)
+{
+    if (as->retainedBlases != NULL) {
+        for (Uint32 i = 0; i < as->residentBlasCount; i += 1) {
+            if (as->retainedBlases[i] != NULL) {
+                CFBridgingRelease(as->retainedBlases[i]);
+                as->retainedBlases[i] = NULL;
+            }
+        }
+        SDL_free(as->retainedBlases);
+        as->retainedBlases = NULL;
+    }
+    SDL_free(as->residentBlasResources);
+    as->residentBlasResources = NULL;
+    as->residentBlasCount = 0;
+}
+
+static void METAL_INTERNAL_DestroyAccelerationStructure(
+    MetalAccelerationStructure *as)
+{
+    if (as == NULL) {
+        return;
+    }
+    METAL_INTERNAL_ClearAccelerationStructureBlasList(as);
+    as->handle = nil;
+    SDL_free(as);
 }
 
 static void METAL_INTERNAL_DestroyResourceTable(
@@ -1323,6 +1418,10 @@ static SDL_GPUComputePipeline *METAL_CreateComputePipeline(
             createinfo->props,
             SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN,
             false);
+        pipeline->header.numAccelerationStructures = (Uint32)SDL_GetNumberProperty(
+            createinfo->props,
+            SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER,
+            0);
         pipeline->threadcountX = createinfo->threadcount_x;
         pipeline->threadcountY = createinfo->threadcount_y;
         pipeline->threadcountZ = createinfo->threadcount_z;
@@ -4015,6 +4114,33 @@ static void METAL_INTERNAL_BindComputeResources(
         SDL_UnlockMutex(table->lock);
         commandBuffer->needBindComputeResourceTable = false;
     }
+
+    // Ray Tracing Acceleration Structures
+    if (commandBuffer->needComputeAccelerationStructureBind) {
+        if (computePipeline->header.numAccelerationStructures > 0) {
+            if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+                const NSUInteger baseSlot =
+                    computePipeline->header.numUniformBuffers +
+                    computePipeline->header.numReadonlyStorageBuffers +
+                    computePipeline->header.numReadWriteStorageBuffers;
+                for (Uint32 i = 0; i < computePipeline->header.numAccelerationStructures; i += 1) {
+                    MetalAccelerationStructure *tlas = commandBuffer->computeAccelerationStructures[i];
+                    if (tlas != NULL && tlas->handle != nil) {
+                        [commandBuffer->computeEncoder
+                            setAccelerationStructure:(id<MTLAccelerationStructure>)tlas->handle
+                                       atBufferIndex:baseSlot + i];
+                        if (tlas->residentBlasCount > 0 && tlas->residentBlasResources != NULL) {
+                            [commandBuffer->computeEncoder
+                                useResources:tlas->residentBlasResources
+                                       count:tlas->residentBlasCount
+                                       usage:MTLResourceUsageRead];
+                        }
+                    }
+                }
+            }
+        }
+        commandBuffer->needComputeAccelerationStructureBind = false;
+    }
 }
 
 static void METAL_DrawIndexedPrimitives(
@@ -4424,6 +4550,7 @@ static void METAL_BindComputePipeline(
         metalCommandBuffer->needComputeReadOnlyStorageTextureBind = true;
         metalCommandBuffer->needComputeReadOnlyStorageBufferBind = true;
         metalCommandBuffer->needBindComputeResourceTable = true;
+        metalCommandBuffer->needComputeAccelerationStructureBind = true;
 
         // Bind write-only resources
         if (pipeline->header.numReadWriteStorageTextures > 0) {
@@ -4614,6 +4741,10 @@ static void METAL_EndComputePass(
         for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
             metalCommandBuffer->computeReadOnlyBuffers[i] = nil;
         }
+        for (Uint32 i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+            metalCommandBuffer->computeAccelerationStructures[i] = NULL;
+        }
+        metalCommandBuffer->needComputeAccelerationStructureBind = false;
     }
 }
 
@@ -4710,6 +4841,24 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     commandBuffer->boundComputeResourceTable = NULL;
     commandBuffer->needBindRenderResourceTable = false;
     commandBuffer->needBindComputeResourceTable = false;
+
+    for (i = 0; i < commandBuffer->usedAccelerationStructureCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedAccelerationStructures[i]->referenceCount);
+    }
+    commandBuffer->usedAccelerationStructureCount = 0;
+    for (i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+        commandBuffer->computeAccelerationStructures[i] = NULL;
+    }
+    commandBuffer->needComputeAccelerationStructureBind = false;
+    commandBuffer->asEncoder = nil;
+
+    for (i = 0; i < commandBuffer->transientBufferCount; i += 1) {
+        if (commandBuffer->transientBuffers[i] != NULL) {
+            CFBridgingRelease(commandBuffer->transientBuffers[i]);
+            commandBuffer->transientBuffers[i] = NULL;
+        }
+    }
+    commandBuffer->transientBufferCount = 0;
 
     // Reset presentation
     commandBuffer->windowDataCount = 0;
@@ -4843,6 +4992,14 @@ static void METAL_INTERNAL_PerformPendingDestroys(
             METAL_INTERNAL_DestroyResourceTable(renderer->resourceTablesToDestroy[i]);
             renderer->resourceTablesToDestroy[i] = renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount - 1];
             renderer->resourceTablesToDestroyCount -= 1;
+        }
+    }
+
+    for (i = renderer->accelerationStructuresToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->accelerationStructuresToDestroy[i]->referenceCount) == 0) {
+            METAL_INTERNAL_DestroyAccelerationStructure(renderer->accelerationStructuresToDestroy[i]);
+            renderer->accelerationStructuresToDestroy[i] = renderer->accelerationStructuresToDestroy[renderer->accelerationStructuresToDestroyCount - 1];
+            renderer->accelerationStructuresToDestroyCount -= 1;
         }
     }
 
@@ -5063,6 +5220,458 @@ static void METAL_BindComputeResourceTable(
     MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
     metalCommandBuffer->boundComputeResourceTable = (MetalResourceTable *)resourceTable;
     metalCommandBuffer->needBindComputeResourceTable = (resourceTable != NULL);
+}
+
+// Ray Tracing Acceleration Structures
+
+static MTLAccelerationStructureUsage SDLToMetal_ASBuildFlags(
+    SDL_GPUAccelerationStructureBuildFlags flags) API_AVAILABLE(macos(11.0), ios(14.0), tvos(16.0))
+{
+    MTLAccelerationStructureUsage usage = MTLAccelerationStructureUsageNone;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_UPDATE) {
+        usage |= MTLAccelerationStructureUsageRefit;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_PREFER_FAST_BUILD) {
+        usage |= MTLAccelerationStructureUsagePreferFastBuild;
+    }
+    return usage;
+}
+
+static MTLAttributeFormat SDLToMetal_AttributeFormat(
+    SDL_GPUVertexElementFormat format)
+{
+    switch (format) {
+    case SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2:
+        return MTLAttributeFormatFloat2;
+    case SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3:
+        return MTLAttributeFormatFloat3;
+    case SDL_GPU_VERTEXELEMENTFORMAT_HALF2:
+        return MTLAttributeFormatHalf2;
+    case SDL_GPU_VERTEXELEMENTFORMAT_HALF4:
+        return MTLAttributeFormatHalf4;
+    default:
+        return MTLAttributeFormatFloat3;
+    }
+}
+
+static MTLAccelerationStructureInstanceOptions SDLToMetal_InstanceFlags(
+    SDL_GPUAccelerationStructureInstanceFlags flags) API_AVAILABLE(macos(11.0), ios(14.0), tvos(16.0))
+{
+    MTLAccelerationStructureInstanceOptions options = MTLAccelerationStructureInstanceOptionNone;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FACING_CULL_DISABLE) {
+        options |= MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FLIP_FACING) {
+        options |= MTLAccelerationStructureInstanceOptionTriangleFrontFacingWindingCounterClockwise;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_OPAQUE) {
+        options |= MTLAccelerationStructureInstanceOptionOpaque;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_NO_OPAQUE) {
+        options |= MTLAccelerationStructureInstanceOptionNonOpaque;
+    }
+    return options;
+}
+
+static MTLPrimitiveAccelerationStructureDescriptor *METAL_INTERNAL_BuildPrimitiveASDescriptor(
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    MetalCommandBuffer *commandBuffer) API_AVAILABLE(macos(12.0), ios(15.0), tvos(16.0))
+{
+    MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.usage = SDLToMetal_ASBuildFlags(buildinfo->flags);
+
+    NSMutableArray<MTLAccelerationStructureGeometryDescriptor *> *geomDescs =
+        [NSMutableArray arrayWithCapacity:buildinfo->num_geometries];
+
+    for (Uint32 i = 0; i < buildinfo->num_geometries; i += 1) {
+        const SDL_GPUAccelerationStructureGeometryTriangles *src = &buildinfo->geometries[i];
+        MTLAccelerationStructureTriangleGeometryDescriptor *tri =
+            [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+
+        if (src->vertex_buffer != NULL) {
+            MetalBuffer *vb = ((MetalBufferContainer *)src->vertex_buffer)->activeBuffer;
+            tri.vertexBuffer = vb->handle;
+            tri.vertexBufferOffset = src->vertex_offset;
+            if (commandBuffer != NULL) {
+                METAL_INTERNAL_TrackBuffer(commandBuffer, vb);
+            }
+        }
+        tri.vertexStride = src->vertex_stride;
+        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+            tri.vertexFormat = SDLToMetal_AttributeFormat(src->vertex_format);
+        }
+
+        if (src->index_count > 0) {
+            tri.triangleCount = src->index_count / 3;
+            tri.indexType = (src->index_element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT)
+                ? MTLIndexTypeUInt16
+                : MTLIndexTypeUInt32;
+            if (src->index_buffer != NULL) {
+                MetalBuffer *ib = ((MetalBufferContainer *)src->index_buffer)->activeBuffer;
+                tri.indexBuffer = ib->handle;
+                tri.indexBufferOffset = src->index_offset;
+                if (commandBuffer != NULL) {
+                    METAL_INTERNAL_TrackBuffer(commandBuffer, ib);
+                }
+            }
+        } else {
+            tri.triangleCount = src->vertex_count / 3;
+            tri.indexBuffer = nil;
+        }
+
+        tri.opaque = (src->flags & SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_OPAQUE) != 0;
+        tri.allowDuplicateIntersectionFunctionInvocation =
+            (src->flags & SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_NO_DUPLICATE_ANY_HIT) == 0;
+
+        [geomDescs addObject:tri];
+    }
+
+    desc.geometryDescriptors = geomDescs;
+    return desc;
+}
+
+static bool METAL_GetAccelerationStructureBuildSizes(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructureSizes *sizes)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        if (!renderer->supportsRayTracing) {
+            SET_STRING_ERROR_AND_RETURN("Inline ray tracing is not supported by this Metal device", false);
+        }
+        if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+            MTLAccelerationStructureDescriptor *desc = nil;
+            if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+                desc = METAL_INTERNAL_BuildPrimitiveASDescriptor(buildinfo, NULL);
+            } else {
+                MTLInstanceAccelerationStructureDescriptor *instDesc =
+                    [MTLInstanceAccelerationStructureDescriptor descriptor];
+                instDesc.usage = SDLToMetal_ASBuildFlags(buildinfo->flags);
+                instDesc.instanceCount = buildinfo->num_instances;
+                instDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+                instDesc.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+                desc = instDesc;
+            }
+            MTLAccelerationStructureSizes mtlSizes =
+                [renderer->device accelerationStructureSizesWithDescriptor:desc];
+            sizes->acceleration_structure_size = (Uint64)mtlSizes.accelerationStructureSize;
+            sizes->build_scratch_size = (Uint64)mtlSizes.buildScratchBufferSize;
+            sizes->update_scratch_size = (Uint64)mtlSizes.refitScratchBufferSize;
+            return true;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal ray tracing requires macOS 12+ / iOS 15+", false);
+    }
+}
+
+static SDL_GPUAccelerationStructure *METAL_CreateAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        if (!renderer->supportsRayTracing) {
+            SET_STRING_ERROR_AND_RETURN("Inline ray tracing is not supported by this Metal device", NULL);
+        }
+        if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+            id<MTLAccelerationStructure> handle =
+                [renderer->device newAccelerationStructureWithSize:(NSUInteger)createinfo->size];
+            if (handle == nil) {
+                SET_STRING_ERROR_AND_RETURN("Failed to allocate Metal acceleration structure", NULL);
+            }
+            if (renderer->debugMode &&
+                SDL_HasProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING)) {
+                const char *name = SDL_GetStringProperty(
+                    createinfo->props,
+                    SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING,
+                    NULL);
+                if (name != NULL) {
+                    handle.label = @(name);
+                }
+            }
+            MetalAccelerationStructure *as =
+                (MetalAccelerationStructure *)SDL_calloc(1, sizeof(MetalAccelerationStructure));
+            if (as == NULL) {
+                return NULL;
+            }
+            as->header.type = createinfo->type;
+            as->header.size = createinfo->size;
+            as->handle = handle;
+            SDL_SetAtomicInt(&as->referenceCount, 0);
+            return (SDL_GPUAccelerationStructure *)as;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal ray tracing requires macOS 12+ / iOS 15+", NULL);
+    }
+}
+
+static void METAL_ReleaseAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        MetalAccelerationStructure *as = (MetalAccelerationStructure *)accelerationStructure;
+
+        SDL_LockMutex(renderer->disposeLock);
+        EXPAND_ARRAY_IF_NEEDED(
+            renderer->accelerationStructuresToDestroy,
+            MetalAccelerationStructure *,
+            renderer->accelerationStructuresToDestroyCount + 1,
+            renderer->accelerationStructuresToDestroyCapacity,
+            renderer->accelerationStructuresToDestroyCapacity ? renderer->accelerationStructuresToDestroyCapacity * 2 : 4);
+        renderer->accelerationStructuresToDestroy[renderer->accelerationStructuresToDestroyCount] = as;
+        renderer->accelerationStructuresToDestroyCount += 1;
+        SDL_UnlockMutex(renderer->disposeLock);
+    }
+}
+
+static void METAL_BeginAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+            if (metalCommandBuffer->pendingTimestampPool != NULL) {
+                MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
+                const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
+                const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+
+                metalCommandBuffer->pendingTimestampPool = NULL;
+                metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+                metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
+                if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+                    MTLAccelerationStructurePassDescriptor *passDesc =
+                        [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+                    passDesc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
+                    passDesc.sampleBufferAttachments[0].startOfEncoderSampleIndex =
+                        (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
+                    passDesc.sampleBufferAttachments[0].endOfEncoderSampleIndex =
+                        (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
+                    metalCommandBuffer->asEncoder =
+                        [metalCommandBuffer->handle accelerationStructureCommandEncoderWithDescriptor:passDesc];
+                } else {
+                    metalCommandBuffer->asEncoder = [metalCommandBuffer->handle accelerationStructureCommandEncoder];
+                }
+            } else {
+                metalCommandBuffer->asEncoder = [metalCommandBuffer->handle accelerationStructureCommandEncoder];
+            }
+        }
+    }
+}
+
+static void METAL_BuildAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratchBuffer,
+    Uint64 scratchOffset)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalRenderer *renderer = metalCommandBuffer->renderer;
+        MetalAccelerationStructure *dstAS = (MetalAccelerationStructure *)dst;
+        MetalAccelerationStructure *srcAS = (MetalAccelerationStructure *)(src != NULL ? src : dst);
+
+        if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+            id<MTLAccelerationStructureCommandEncoder> encoder =
+                (id<MTLAccelerationStructureCommandEncoder>)metalCommandBuffer->asEncoder;
+            MTLAccelerationStructureDescriptor *desc = nil;
+
+            if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+                desc = METAL_INTERNAL_BuildPrimitiveASDescriptor(buildinfo, metalCommandBuffer);
+            } else {
+                MTLInstanceAccelerationStructureDescriptor *instDesc =
+                    [MTLInstanceAccelerationStructureDescriptor descriptor];
+                instDesc.usage = SDLToMetal_ASBuildFlags(buildinfo->flags);
+                instDesc.instanceCount = buildinfo->num_instances;
+                instDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+                instDesc.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+
+                NSMutableArray<id<MTLAccelerationStructure>> *uniqueBlases =
+                    [NSMutableArray array];
+                MetalAccelerationStructure **uniqueBlasPtrs = NULL;
+                Uint32 uniqueBlasCount = 0;
+                Uint32 uniqueBlasCapacity = 0;
+
+                if (buildinfo->num_instances > 0) {
+                    const NSUInteger stagingSize =
+                        (NSUInteger)buildinfo->num_instances * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+                    id<MTLBuffer> stagingBuffer = [renderer->device newBufferWithLength:stagingSize
+                                                                                options:MTLResourceStorageModeShared];
+                    if (stagingBuffer == nil) {
+                        SDL_SetError("Failed to allocate Metal TLAS instance staging buffer");
+                        return;
+                    }
+                    METAL_INTERNAL_TrackTransientBuffer(metalCommandBuffer, stagingBuffer);
+
+                    MTLAccelerationStructureUserIDInstanceDescriptor *dstInstances =
+                        (MTLAccelerationStructureUserIDInstanceDescriptor *)stagingBuffer.contents;
+
+                    for (Uint32 i = 0; i < buildinfo->num_instances; i += 1) {
+                        const SDL_GPUAccelerationStructureInstance *inst = &buildinfo->instances[i];
+                        MetalAccelerationStructure *blas = (MetalAccelerationStructure *)inst->blas;
+
+                        Uint32 blasIndex = uniqueBlasCount;
+                        for (Uint32 j = 0; j < uniqueBlasCount; j += 1) {
+                            if (uniqueBlasPtrs[j] == blas) {
+                                blasIndex = j;
+                                break;
+                            }
+                        }
+                        if (blasIndex == uniqueBlasCount) {
+                            EXPAND_ARRAY_IF_NEEDED(
+                                uniqueBlasPtrs,
+                                MetalAccelerationStructure *,
+                                uniqueBlasCount + 1,
+                                uniqueBlasCapacity,
+                                uniqueBlasCapacity ? uniqueBlasCapacity * 2 : 8);
+                            uniqueBlasPtrs[uniqueBlasCount] = blas;
+                            uniqueBlasCount += 1;
+                            [uniqueBlases addObject:(id<MTLAccelerationStructure>)blas->handle];
+                            METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, blas);
+                        }
+
+                        MTLAccelerationStructureUserIDInstanceDescriptor *outInst = &dstInstances[i];
+                        // Transpose neutral row-major 3x4 to Metal column-major MTLPackedFloat4x3.
+                        outInst->transformationMatrix.columns[0] = MTLPackedFloat3Make(
+                            inst->transform[0][0], inst->transform[1][0], inst->transform[2][0]);
+                        outInst->transformationMatrix.columns[1] = MTLPackedFloat3Make(
+                            inst->transform[0][1], inst->transform[1][1], inst->transform[2][1]);
+                        outInst->transformationMatrix.columns[2] = MTLPackedFloat3Make(
+                            inst->transform[0][2], inst->transform[1][2], inst->transform[2][2]);
+                        outInst->transformationMatrix.columns[3] = MTLPackedFloat3Make(
+                            inst->transform[0][3], inst->transform[1][3], inst->transform[2][3]);
+                        outInst->options = SDLToMetal_InstanceFlags(inst->flags);
+                        outInst->mask = (uint32_t)inst->mask;
+                        outInst->intersectionFunctionTableOffset = 0;
+                        outInst->accelerationStructureIndex = blasIndex;
+                        outInst->userID = inst->instance_id & 0xFFFFFFu;
+                    }
+
+                    instDesc.instanceDescriptorBuffer = stagingBuffer;
+                    instDesc.instanceDescriptorBufferOffset = 0;
+                }
+
+                instDesc.instancedAccelerationStructures = uniqueBlases;
+
+                // Retain deduplicated BLAS list on the TLAS for automatic compute useResources: residency.
+                METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
+                if (uniqueBlasCount > 0) {
+                    dstAS->retainedBlases = (void **)SDL_calloc(uniqueBlasCount, sizeof(void *));
+                    dstAS->residentBlasResources =
+                        (__unsafe_unretained id<MTLResource> *)SDL_calloc(uniqueBlasCount, sizeof(id<MTLResource>));
+                    dstAS->residentBlasCount = uniqueBlasCount;
+                    for (Uint32 i = 0; i < uniqueBlasCount; i += 1) {
+                        id<MTLAccelerationStructure> blasHandle = (id<MTLAccelerationStructure>)uniqueBlasPtrs[i]->handle;
+                        dstAS->retainedBlases[i] = (void *)CFBridgingRetain(blasHandle);
+                        dstAS->residentBlasResources[i] = blasHandle;
+                    }
+                }
+                SDL_free(uniqueBlasPtrs);
+
+                desc = instDesc;
+            }
+
+            id<MTLBuffer> scratchHandle = nil;
+            if (scratchBuffer != NULL) {
+                MetalBuffer *sb = ((MetalBufferContainer *)scratchBuffer)->activeBuffer;
+                scratchHandle = sb->handle;
+                METAL_INTERNAL_TrackBuffer(metalCommandBuffer, sb);
+            }
+
+            METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, dstAS);
+            if (srcAS != dstAS) {
+                METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, srcAS);
+            }
+
+            if (buildinfo->mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_UPDATE) {
+                [encoder refitAccelerationStructure:(id<MTLAccelerationStructure>)srcAS->handle
+                                         descriptor:desc
+                                        destination:(id<MTLAccelerationStructure>)dstAS->handle
+                                      scratchBuffer:scratchHandle
+                                scratchBufferOffset:(NSUInteger)scratchOffset];
+            } else {
+                [encoder buildAccelerationStructure:(id<MTLAccelerationStructure>)dstAS->handle
+                                         descriptor:desc
+                                      scratchBuffer:scratchHandle
+                                scratchBufferOffset:(NSUInteger)scratchOffset];
+            }
+        }
+    }
+}
+
+static void METAL_CopyAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUAccelerationStructureCopyMode mode)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalAccelerationStructure *srcAS = (MetalAccelerationStructure *)src;
+        MetalAccelerationStructure *dstAS = (MetalAccelerationStructure *)dst;
+
+        if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+            id<MTLAccelerationStructureCommandEncoder> encoder =
+                (id<MTLAccelerationStructureCommandEncoder>)metalCommandBuffer->asEncoder;
+
+            METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, srcAS);
+            METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, dstAS);
+
+            // Propagate retained BLAS residency list if copying a TLAS.
+            METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
+            if (srcAS->residentBlasCount > 0 && srcAS->residentBlasResources != NULL) {
+                dstAS->retainedBlases = (void **)SDL_calloc(srcAS->residentBlasCount, sizeof(void *));
+                dstAS->residentBlasResources =
+                    (__unsafe_unretained id<MTLResource> *)SDL_calloc(srcAS->residentBlasCount, sizeof(id<MTLResource>));
+                dstAS->residentBlasCount = srcAS->residentBlasCount;
+                for (Uint32 i = 0; i < srcAS->residentBlasCount; i += 1) {
+                    id<MTLResource> res = srcAS->residentBlasResources[i];
+                    dstAS->retainedBlases[i] = (void *)CFBridgingRetain(res);
+                    dstAS->residentBlasResources[i] = res;
+                }
+            }
+
+            if (mode == SDL_GPU_ACCELERATIONSTRUCTURECOPYMODE_COMPACT) {
+                [encoder copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)srcAS->handle
+                                     toAccelerationStructure:(id<MTLAccelerationStructure>)dstAS->handle];
+            } else {
+                [encoder copyAccelerationStructure:(id<MTLAccelerationStructure>)srcAS->handle
+                           toAccelerationStructure:(id<MTLAccelerationStructure>)dstAS->handle];
+            }
+        }
+    }
+}
+
+static void METAL_EndAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+            id<MTLAccelerationStructureCommandEncoder> encoder =
+                (id<MTLAccelerationStructureCommandEncoder>)metalCommandBuffer->asEncoder;
+            [encoder endEncoding];
+            metalCommandBuffer->asEncoder = nil;
+        }
+    }
+}
+
+static void METAL_BindComputeAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    Uint32 firstSlot,
+    SDL_GPUAccelerationStructure *const *accelerationStructures,
+    Uint32 numBindings)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < numBindings; i += 1) {
+        MetalAccelerationStructure *as = (MetalAccelerationStructure *)accelerationStructures[i];
+        METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, as);
+        metalCommandBuffer->computeAccelerationStructures[firstSlot + i] = as;
+    }
+    metalCommandBuffer->needComputeAccelerationStructureBind = true;
 }
 
 // Fences
@@ -7089,6 +7698,26 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
             renderer->supportsBindless ? (Sint64)METAL_BINDLESS_MAX_BUFFERS : 0);
+        if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAYTRACING_BOOLEAN, true)) {
+            if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+                if (renderer->device.supportsRaytracing) {
+                    renderer->supportsRayTracing = true;
+                    renderer->rtScratchAlignment = 256;
+                }
+            }
+        }
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_INLINE_BOOLEAN,
+            renderer->supportsRayTracing);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN,
+            renderer->supportsRayTracing);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
+            renderer->supportsRayTracing ? (Sint64)renderer->rtScratchAlignment : 0);
         SDL_SetPointerProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER,

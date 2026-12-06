@@ -34,6 +34,7 @@
 #define MAX_UNIFORM_BUFFERS_PER_STAGE  4
 #define MAX_COMPUTE_WRITE_TEXTURES     8
 #define MAX_COMPUTE_WRITE_BUFFERS      8
+#define MAX_COMPUTE_ACCELERATION_STRUCTURES 4
 #define UNIFORM_BUFFER_SIZE            32768
 #define MAX_VERTEX_BUFFERS             16
 #define MAX_VERTEX_ATTRIBUTES          16
@@ -62,6 +63,7 @@ typedef struct ComputePass
     bool read_only_storage_buffer_bound[MAX_STORAGE_BUFFERS_PER_STAGE];
     bool read_write_storage_texture_bound[MAX_COMPUTE_WRITE_TEXTURES];
     bool read_write_storage_buffer_bound[MAX_COMPUTE_WRITE_BUFFERS];
+    bool acceleration_structure_bound[MAX_COMPUTE_ACCELERATION_STRUCTURES];
 } ComputePass;
 
 typedef struct RenderPass
@@ -103,6 +105,7 @@ typedef struct CommandBufferCommonHeader
     ComputePass compute_pass;
 
     Pass copy_pass;
+    Pass acceleration_structure_pass;
     bool swapchain_texture_acquired;
     bool submitted;
     // used to avoid tripping assert on GenerateMipmaps
@@ -168,6 +171,12 @@ typedef struct ResourceTableCommonHeader
     Uint32 max_storage_buffers;
 } ResourceTableCommonHeader;
 
+typedef struct AccelerationStructureCommonHeader
+{
+    SDL_GPUAccelerationStructureType type;
+    Uint64 size;
+} AccelerationStructureCommonHeader;
+
 typedef struct GraphicsPipelineCommonHeader
 {
     Uint32 num_vertex_samplers;
@@ -196,6 +205,7 @@ typedef struct ComputePipelineCommonHeader
     Uint32 numUniformBuffers;
     Uint32 subsampled_sampler_mask;
     bool uses_resource_table;
+    Uint32 numAccelerationStructures;
 } ComputePipelineCommonHeader;
 
 typedef struct RasterizationRateMapCommonHeader
@@ -1398,6 +1408,47 @@ struct SDL_GPUDevice
         SDL_GPUCommandBuffer *commandBuffer,
         SDL_GPUResourceTable *table);
 
+    // Ray Tracing Acceleration Structures
+
+    bool (*GetAccelerationStructureBuildSizes)(
+        SDL_GPURenderer *driverData,
+        const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+        SDL_GPUAccelerationStructureSizes *sizes);
+
+    SDL_GPUAccelerationStructure *(*CreateAccelerationStructure)(
+        SDL_GPURenderer *driverData,
+        const SDL_GPUAccelerationStructureCreateInfo *createinfo);
+
+    void (*ReleaseAccelerationStructure)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUAccelerationStructure *accelerationStructure);
+
+    void (*BeginAccelerationStructurePass)(
+        SDL_GPUCommandBuffer *commandBuffer);
+
+    void (*BuildAccelerationStructure)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+        SDL_GPUAccelerationStructure *src,
+        SDL_GPUAccelerationStructure *dst,
+        SDL_GPUBuffer *scratchBuffer,
+        Uint64 scratchOffset);
+
+    void (*CopyAccelerationStructure)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUAccelerationStructure *src,
+        SDL_GPUAccelerationStructure *dst,
+        SDL_GPUAccelerationStructureCopyMode mode);
+
+    void (*EndAccelerationStructurePass)(
+        SDL_GPUCommandBuffer *commandBuffer);
+
+    void (*BindComputeAccelerationStructures)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        Uint32 firstSlot,
+        SDL_GPUAccelerationStructure *const *accelerationStructures,
+        Uint32 numBindings);
+
     // Optional Metal interop / external drawable present hooks (NULL on non-Metal backends)
 
     void *(*GetMetalCommandBuffer)(
@@ -1438,6 +1489,9 @@ struct SDL_GPUDevice
     Uint32 bindless_max_textures;
     Uint32 bindless_max_samplers;
     Uint32 bindless_max_buffers;
+    bool supports_raytracing_inline;
+    bool supports_raytracing_compaction;
+    Uint32 raytracing_scratch_alignment;
 };
 
 #define ASSIGN_DRIVER_FUNC(func, name) \
@@ -1559,7 +1613,15 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(UpdateResourceTableSamplers, name)          \
     ASSIGN_DRIVER_FUNC(UpdateResourceTableStorageBuffers, name)    \
     ASSIGN_DRIVER_FUNC(BindRenderPassResourceTable, name)          \
-    ASSIGN_DRIVER_FUNC(BindComputeResourceTable, name)
+    ASSIGN_DRIVER_FUNC(BindComputeResourceTable, name)             \
+    ASSIGN_DRIVER_FUNC(GetAccelerationStructureBuildSizes, name)   \
+    ASSIGN_DRIVER_FUNC(CreateAccelerationStructure, name)          \
+    ASSIGN_DRIVER_FUNC(ReleaseAccelerationStructure, name)         \
+    ASSIGN_DRIVER_FUNC(BeginAccelerationStructurePass, name)       \
+    ASSIGN_DRIVER_FUNC(BuildAccelerationStructure, name)           \
+    ASSIGN_DRIVER_FUNC(CopyAccelerationStructure, name)            \
+    ASSIGN_DRIVER_FUNC(EndAccelerationStructurePass, name)         \
+    ASSIGN_DRIVER_FUNC(BindComputeAccelerationStructures, name)
 
 typedef struct SDL_GPUBootstrap
 {

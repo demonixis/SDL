@@ -80,6 +80,10 @@ typedef struct VulkanExtensions
     Uint8 EXT_texture_compression_astc_hdr;
     // Enables GPU-driven draw counts (promoted to Vulkan 1.2)
     Uint8 KHR_draw_indirect_count;
+    // Inline ray tracing extensions (Vulkan 1.2+)
+    Uint8 KHR_acceleration_structure;
+    Uint8 KHR_ray_query;
+    Uint8 KHR_deferred_host_operations;
 } VulkanExtensions;
 
 // Defines
@@ -830,6 +834,7 @@ typedef struct DescriptorSetLayoutHashTableKey
     Uint32 samplerCount;
     Uint32 storageBufferCount;
     Uint32 storageTextureCount;
+    Uint32 accelerationStructureCount;
     Uint32 subsampledSamplerMask;
     Uint32 subsampledNearestMask;
     Uint32 subsampledCoarseMask;
@@ -851,6 +856,7 @@ typedef struct DescriptorSetLayout
     Uint32 samplerCount;
     Uint32 storageBufferCount;
     Uint32 storageTextureCount;
+    Uint32 accelerationStructureCount;
     // Category 2: write resources
     Uint32 writeStorageBufferCount;
     Uint32 writeStorageTextureCount;
@@ -921,6 +927,7 @@ typedef struct ComputePipelineResourceLayoutHashTableKey
     Uint32 samplerCount;
     Uint32 readonlyStorageTextureCount;
     Uint32 readonlyStorageBufferCount;
+    Uint32 accelerationStructureCount;
     Uint32 readWriteStorageTextureCount;
     Uint32 readWriteStorageBufferCount;
     Uint32 uniformBufferCount;
@@ -936,7 +943,7 @@ typedef struct VulkanComputePipelineResourceLayout
 
     /*
      * Descriptor set layout is as follows:
-     * 0: samplers, then read-only textures, then read-only buffers
+     * 0: samplers, then read-only textures, then read-only buffers, then acceleration structures
      * 1: write-only textures, then write-only buffers
      * 2: uniform buffers
      * 3: empty padding set (when usesResourceTable)
@@ -948,10 +955,20 @@ typedef struct VulkanComputePipelineResourceLayout
     Uint32 numSamplers;
     Uint32 numReadonlyStorageTextures;
     Uint32 numReadonlyStorageBuffers;
+    Uint32 numAccelerationStructures;
     Uint32 numReadWriteStorageTextures;
     Uint32 numReadWriteStorageBuffers;
     Uint32 numUniformBuffers;
 } VulkanComputePipelineResourceLayout;
+
+typedef struct VulkanAccelerationStructure
+{
+    AccelerationStructureCommonHeader header;
+    VkAccelerationStructureKHR handle;
+    VulkanBuffer *backingBuffer;
+    VkDeviceAddress deviceAddress;
+    SDL_AtomicInt referenceCount;
+} VulkanAccelerationStructure;
 
 typedef struct VulkanComputePipeline
 {
@@ -1126,6 +1143,7 @@ typedef struct VulkanCommandBuffer
     VkSampler computeSamplerBindings[MAX_TEXTURE_SAMPLERS_PER_STAGE];
     VkImageView readOnlyComputeStorageTextureViewBindings[MAX_STORAGE_TEXTURES_PER_STAGE];
     VkBuffer readOnlyComputeStorageBufferBindings[MAX_STORAGE_BUFFERS_PER_STAGE];
+    VkAccelerationStructureKHR computeAccelerationStructureBindings[MAX_COMPUTE_ACCELERATION_STRUCTURES];
 
     // Track these separately because barriers can happen mid compute pass
     VulkanTexture *readOnlyComputeStorageTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
@@ -1180,6 +1198,17 @@ typedef struct VulkanCommandBuffer
     bool needBindRenderResourceTable;
     bool needBindComputeResourceTable;
 
+    VulkanAccelerationStructure **usedAccelerationStructures;
+    Sint32 usedAccelerationStructureCount;
+    Sint32 usedAccelerationStructureCapacity;
+
+    VulkanBuffer **transientRTStagingBuffers;
+    Sint32 transientRTStagingBufferCount;
+    Sint32 transientRTStagingBufferCapacity;
+
+    bool asPassHasPendingWrite;
+    VkBuffer asPassLastScratchBuffer;
+
     VulkanGraphicsPipeline **usedGraphicsPipelines;
     Sint32 usedGraphicsPipelineCount;
     Sint32 usedGraphicsPipelineCapacity;
@@ -1219,6 +1248,7 @@ typedef struct VulkanFeatures
     Uint32 desiredApiVersion;
     bool requestFoveation;
     bool requestBindless;
+    bool requestRayTracing;
     VkPhysicalDeviceFeatures desiredVulkan10DeviceFeatures;
     VkPhysicalDeviceVulkan11Features desiredVulkan11DeviceFeatures;
     VkPhysicalDeviceVulkan12Features desiredVulkan12DeviceFeatures;
@@ -1366,6 +1396,21 @@ struct VulkanRenderer
     Uint32 bindlessMaxSamplers;
     Uint32 bindlessMaxBuffers;
     VkDescriptorSetLayout bindlessDescriptorSetLayout;
+
+    bool supportsRayTracing;
+    bool supportsBufferDeviceAddress;
+    Uint32 rtScratchAlignment;
+    PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress;
+    PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizesKHR;
+    PFN_vkCreateAccelerationStructureKHR vkCreateAccelerationStructureKHR;
+    PFN_vkDestroyAccelerationStructureKHR vkDestroyAccelerationStructureKHR;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR;
+    PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructuresKHR;
+    PFN_vkCmdCopyAccelerationStructureKHR vkCmdCopyAccelerationStructureKHR;
+
+    VulkanAccelerationStructure **accelerationStructuresToDestroy;
+    Uint32 accelerationStructuresToDestroyCount;
+    Uint32 accelerationStructuresToDestroyCapacity;
 
     VulkanGraphicsPipeline **graphicsPipelinesToDestroy;
     Uint32 graphicsPipelinesToDestroyCount;
@@ -2026,6 +2071,13 @@ static Uint8 VULKAN_INTERNAL_AllocateMemory(
     allocator->allocations[allocator->allocationCount - 1] = allocation;
 
     allocInfo.pNext = NULL;
+    VkMemoryAllocateFlagsInfo allocFlagsInfo;
+    if (renderer->supportsBufferDeviceAddress) {
+        SDL_zero(allocFlagsInfo);
+        allocFlagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        allocFlagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        allocInfo.pNext = &allocFlagsInfo;
+    }
     allocation->availableForAllocation = 1;
 
     allocation->usedRegions = SDL_malloc(sizeof(VulkanMemoryUsedRegion *));
@@ -2468,6 +2520,7 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForBuffer(
     VkDeviceSize size,
     VulkanBufferType type,
     bool dedicated,
+    bool forcePin,
     VulkanMemoryUsedRegion **usedRegion)
 {
     Uint8 bindResult = 0;
@@ -2582,7 +2635,7 @@ static Uint8 VULKAN_INTERNAL_BindMemoryForBuffer(
         &memoryRequirements,
         &memoryTypeCount);
 
-    bool pinAllocation = (type == VULKAN_BUFFER_TYPE_PERSISTENT_MAP);
+    bool pinAllocation = forcePin || (type == VULKAN_BUFFER_TYPE_PERSISTENT_MAP);
 
     for (i = 0; i < memoryTypeCount; i += 1) {
         bindResult = VULKAN_INTERNAL_BindResourceMemory(
@@ -2782,6 +2835,19 @@ static void VULKAN_INTERNAL_TrackResourceTable(
         usedResourceTableCount,
         usedResourceTableCapacity,
         table->referenceCount);
+}
+
+static void VULKAN_INTERNAL_TrackAccelerationStructure(
+    VulkanCommandBuffer *commandBuffer,
+    VulkanAccelerationStructure *as)
+{
+    TRACK_RESOURCE(
+        as,
+        VulkanAccelerationStructure *,
+        usedAccelerationStructures,
+        usedAccelerationStructureCount,
+        usedAccelerationStructureCapacity,
+        as->referenceCount);
 }
 
 static void VULKAN_INTERNAL_DestroyResourceTable(
@@ -3615,6 +3681,8 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
         SDL_free(commandBuffer->usedSamplers);
         SDL_free(commandBuffer->usedTimestampQueryPools);
         SDL_free(commandBuffer->usedResourceTables);
+        SDL_free(commandBuffer->usedAccelerationStructures);
+        SDL_free(commandBuffer->transientRTStagingBuffers);
         SDL_free(commandBuffer->usedGraphicsPipelines);
         SDL_free(commandBuffer->usedComputePipelines);
         SDL_free(commandBuffer->usedFramebuffers);
@@ -4179,6 +4247,7 @@ static bool VULKAN_INTERNAL_AllocateDescriptorsFromPool(
         MAX_TEXTURE_SAMPLERS_PER_STAGE +
         MAX_STORAGE_TEXTURES_PER_STAGE +
         MAX_STORAGE_BUFFERS_PER_STAGE +
+        MAX_COMPUTE_ACCELERATION_STRUCTURES +
         MAX_COMPUTE_WRITE_TEXTURES +
         MAX_COMPUTE_WRITE_BUFFERS +
         MAX_UNIFORM_BUFFERS_PER_STAGE];
@@ -4199,6 +4268,13 @@ static bool VULKAN_INTERNAL_AllocateDescriptorsFromPool(
 
     for (Uint32 i = descriptorSetLayout->samplerCount + descriptorSetLayout->storageTextureCount; i < descriptorSetLayout->samplerCount + descriptorSetLayout->storageTextureCount + descriptorSetLayout->storageBufferCount; i += 1) {
         descriptorPoolSizes[i].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        descriptorPoolSizes[i].descriptorCount = DESCRIPTOR_POOL_SIZE;
+    }
+
+    for (Uint32 i = descriptorSetLayout->samplerCount + descriptorSetLayout->storageTextureCount + descriptorSetLayout->storageBufferCount;
+         i < descriptorSetLayout->samplerCount + descriptorSetLayout->storageTextureCount + descriptorSetLayout->storageBufferCount + descriptorSetLayout->accelerationStructureCount;
+         i += 1) {
+        descriptorPoolSizes[i].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
         descriptorPoolSizes[i].descriptorCount = DESCRIPTOR_POOL_SIZE;
     }
 
@@ -4227,6 +4303,7 @@ static bool VULKAN_INTERNAL_AllocateDescriptorsFromPool(
         descriptorSetLayout->samplerCount +
         descriptorSetLayout->storageTextureCount +
         descriptorSetLayout->storageBufferCount +
+        descriptorSetLayout->accelerationStructureCount +
         descriptorSetLayout->writeStorageTextureCount +
         descriptorSetLayout->writeStorageBufferCount +
         descriptorSetLayout->uniformBufferCount;
@@ -4347,6 +4424,7 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
     Uint32 samplerCount,
     Uint32 storageTextureCount,
     Uint32 storageBufferCount,
+    Uint32 accelerationStructureCount,
     Uint32 subsampledSamplerMask,
     Uint32 subsampledNearestMask,
     Uint32 subsampledCoarseMask,
@@ -4364,6 +4442,7 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
     key.samplerCount = samplerCount;
     key.storageTextureCount = storageTextureCount;
     key.storageBufferCount = storageBufferCount;
+    key.accelerationStructureCount = accelerationStructureCount;
     key.subsampledSamplerMask = subsampledSamplerMask;
     key.subsampledNearestMask = subsampledNearestMask;
     key.subsampledCoarseMask = subsampledCoarseMask;
@@ -4386,6 +4465,7 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
         MAX_TEXTURE_SAMPLERS_PER_STAGE +
         MAX_STORAGE_TEXTURES_PER_STAGE +
         MAX_STORAGE_BUFFERS_PER_STAGE +
+        MAX_COMPUTE_ACCELERATION_STRUCTURES +
         MAX_COMPUTE_WRITE_TEXTURES +
         MAX_COMPUTE_WRITE_BUFFERS];
     VkSampler immutableSamplers[MAX_TEXTURE_SAMPLERS_PER_STAGE];
@@ -4433,6 +4513,16 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
         descriptorSetLayoutBindings[i].pImmutableSamplers = NULL;
     }
 
+    for (Uint32 i = samplerCount + storageTextureCount + storageBufferCount;
+         i < samplerCount + storageTextureCount + storageBufferCount + accelerationStructureCount;
+         i += 1) {
+        descriptorSetLayoutBindings[i].binding = i;
+        descriptorSetLayoutBindings[i].descriptorCount = 1;
+        descriptorSetLayoutBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        descriptorSetLayoutBindings[i].stageFlags = shaderStage;
+        descriptorSetLayoutBindings[i].pImmutableSamplers = NULL;
+    }
+
     // Category 2
     for (Uint32 i = 0; i < writeStorageTextureCount; i += 1) {
         descriptorSetLayoutBindings[i].binding = i;
@@ -4464,6 +4554,7 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
         samplerCount +
         storageTextureCount +
         storageBufferCount +
+        accelerationStructureCount +
         writeStorageTextureCount +
         writeStorageBufferCount +
         uniformBufferCount;
@@ -4485,6 +4576,7 @@ static DescriptorSetLayout *VULKAN_INTERNAL_FetchDescriptorSetLayout(
     layout->samplerCount = samplerCount;
     layout->storageBufferCount = storageBufferCount;
     layout->storageTextureCount = storageTextureCount;
+    layout->accelerationStructureCount = accelerationStructureCount;
     layout->writeStorageBufferCount = writeStorageBufferCount;
     layout->writeStorageTextureCount = writeStorageTextureCount;
     layout->uniformBufferCount = uniformBufferCount;
@@ -4555,11 +4647,13 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
         0,
         0,
         0,
+        0,
         0);
 
     pipelineResourceLayout->descriptorSetLayouts[1] = VULKAN_INTERNAL_FetchDescriptorSetLayout(
         renderer,
         VK_SHADER_STAGE_VERTEX_BIT,
+        0,
         0,
         0,
         0,
@@ -4576,6 +4670,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
         fragmentShader->numSamplers,
         fragmentShader->numStorageTextures,
         fragmentShader->numStorageBuffers,
+        0,
         fragmentSubsampledSamplerMask,
         fragmentSubsampledNearestMask,
         fragmentSubsampledCoarseMask,
@@ -4586,6 +4681,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     pipelineResourceLayout->descriptorSetLayouts[3] = VULKAN_INTERNAL_FetchDescriptorSetLayout(
         renderer,
         VK_SHADER_STAGE_FRAGMENT_BIT,
+        0,
         0,
         0,
         0,
@@ -4671,9 +4767,15 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     SDL_zero(key);
     VulkanComputePipelineResourceLayout *pipelineResourceLayout = NULL;
 
+    const Uint32 numAccelerationStructures = (Uint32)SDL_GetNumberProperty(
+        createinfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER,
+        0);
+
     key.samplerCount = createinfo->num_samplers;
     key.readonlyStorageTextureCount = createinfo->num_readonly_storage_textures;
     key.readonlyStorageBufferCount = createinfo->num_readonly_storage_buffers;
+    key.accelerationStructureCount = numAccelerationStructures;
     key.readWriteStorageTextureCount = createinfo->num_readwrite_storage_textures;
     key.readWriteStorageBufferCount = createinfo->num_readwrite_storage_buffers;
     key.uniformBufferCount = createinfo->num_uniform_buffers;
@@ -4707,6 +4809,7 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
         createinfo->num_samplers,
         createinfo->num_readonly_storage_textures,
         createinfo->num_readonly_storage_buffers,
+        numAccelerationStructures,
         subsampledSamplerMask,
         subsampledNearestMask,
         subsampledCoarseMask,
@@ -4723,6 +4826,7 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
         0,
         0,
         0,
+        0,
         createinfo->num_readwrite_storage_textures,
         createinfo->num_readwrite_storage_buffers,
         0);
@@ -4730,6 +4834,7 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     pipelineResourceLayout->descriptorSetLayouts[2] = VULKAN_INTERNAL_FetchDescriptorSetLayout(
         renderer,
         VK_SHADER_STAGE_COMPUTE_BIT,
+        0,
         0,
         0,
         0,
@@ -4757,7 +4862,7 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
         DescriptorSetLayout *emptyLayout = VULKAN_INTERNAL_FetchDescriptorSetLayout(
             renderer,
             VK_SHADER_STAGE_COMPUTE_BIT,
-            0, 0, 0, 0, 0, 0, 0, 0, 0);
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         if (!emptyLayout) {
             SDL_free(pipelineResourceLayout);
             SDL_UnlockMutex(renderer->computePipelineLayoutFetchLock);
@@ -4771,6 +4876,7 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     pipelineResourceLayout->numSamplers = createinfo->num_samplers;
     pipelineResourceLayout->numReadonlyStorageTextures = createinfo->num_readonly_storage_textures;
     pipelineResourceLayout->numReadonlyStorageBuffers = createinfo->num_readonly_storage_buffers;
+    pipelineResourceLayout->numAccelerationStructures = numAccelerationStructures;
     pipelineResourceLayout->numReadWriteStorageTextures = createinfo->num_readwrite_storage_textures;
     pipelineResourceLayout->numReadWriteStorageBuffers = createinfo->num_readwrite_storage_buffers;
     pipelineResourceLayout->numUniformBuffers = createinfo->num_uniform_buffers;
@@ -4843,6 +4949,20 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
         vulkanUsageFlags |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     }
 
+    bool forcePin = false;
+    if (renderer->supportsRayTracing) {
+        if (usageFlags & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT) {
+            vulkanUsageFlags |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            forcePin = true;
+        }
+        if (usageFlags & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH) {
+            vulkanUsageFlags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            forcePin = true;
+        }
+    }
+
     if (type == VULKAN_BUFFER_TYPE_UNIFORM) {
         vulkanUsageFlags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     } else {
@@ -4887,6 +5007,7 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
         buffer->size,
         buffer->type,
         dedicated,
+        forcePin,
         &buffer->usedRegion);
 
     if (bindResult != 1) {
@@ -5759,6 +5880,7 @@ static void VULKAN_DestroyDevice(
     SDL_free(renderer->samplersToDestroy);
     SDL_free(renderer->timestampQueryPoolsToDestroy);
     SDL_free(renderer->resourceTablesToDestroy);
+    SDL_free(renderer->accelerationStructuresToDestroy);
     SDL_free(renderer->framebuffersToDestroy);
     SDL_free(renderer->allocationsToDefrag);
 
@@ -7944,6 +8066,7 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
     vulkanComputePipeline->header.numSamplers = vulkanComputePipeline->resourceLayout->numSamplers;
     vulkanComputePipeline->header.numReadonlyStorageTextures = vulkanComputePipeline->resourceLayout->numReadonlyStorageTextures;
     vulkanComputePipeline->header.numReadonlyStorageBuffers = vulkanComputePipeline->resourceLayout->numReadonlyStorageBuffers;
+    vulkanComputePipeline->header.numAccelerationStructures = vulkanComputePipeline->resourceLayout->numAccelerationStructures;
     vulkanComputePipeline->header.numReadWriteStorageTextures = vulkanComputePipeline->resourceLayout->numReadWriteStorageTextures;
     vulkanComputePipeline->header.numReadWriteStorageBuffers = vulkanComputePipeline->resourceLayout->numReadWriteStorageBuffers;
     vulkanComputePipeline->header.numUniformBuffers = vulkanComputePipeline->resourceLayout->numUniformBuffers;
@@ -10179,11 +10302,14 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
         MAX_TEXTURE_SAMPLERS_PER_STAGE +
         MAX_STORAGE_TEXTURES_PER_STAGE +
         MAX_STORAGE_BUFFERS_PER_STAGE +
+        MAX_COMPUTE_ACCELERATION_STRUCTURES +
         MAX_COMPUTE_WRITE_TEXTURES +
         MAX_COMPUTE_WRITE_BUFFERS +
         MAX_UNIFORM_BUFFERS_PER_STAGE];
     VkDescriptorBufferInfo bufferInfos[MAX_STORAGE_BUFFERS_PER_STAGE + MAX_COMPUTE_WRITE_BUFFERS + MAX_UNIFORM_BUFFERS_PER_STAGE];
     VkDescriptorImageInfo imageInfos[MAX_TEXTURE_SAMPLERS_PER_STAGE + MAX_STORAGE_TEXTURES_PER_STAGE + MAX_COMPUTE_WRITE_TEXTURES];
+    VkWriteDescriptorSetAccelerationStructureKHR asWrites[MAX_COMPUTE_ACCELERATION_STRUCTURES];
+    VkAccelerationStructureKHR asHandles[MAX_COMPUTE_ACCELERATION_STRUCTURES];
     Uint32 dynamicOffsets[MAX_UNIFORM_BUFFERS_PER_STAGE];
     Uint32 writeCount = 0;
     Uint32 bufferInfoCount = 0;
@@ -10280,6 +10406,31 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
 
             writeCount += 1;
             bufferInfoCount += 1;
+        }
+
+        for (Uint32 i = 0; i < resourceLayout->numAccelerationStructures; i += 1) {
+            VkWriteDescriptorSet *currentWriteDescriptorSet = &writeDescriptorSets[writeCount];
+            asHandles[i] = commandBuffer->computeAccelerationStructureBindings[i];
+            SDL_zero(asWrites[i]);
+            asWrites[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+            asWrites[i].accelerationStructureCount = 1;
+            asWrites[i].pAccelerationStructures = &asHandles[i];
+
+            currentWriteDescriptorSet->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            currentWriteDescriptorSet->pNext = &asWrites[i];
+            currentWriteDescriptorSet->descriptorCount = 1;
+            currentWriteDescriptorSet->descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            currentWriteDescriptorSet->dstArrayElement = 0;
+            currentWriteDescriptorSet->dstBinding =
+                resourceLayout->numSamplers +
+                resourceLayout->numReadonlyStorageTextures +
+                resourceLayout->numReadonlyStorageBuffers + i;
+            currentWriteDescriptorSet->dstSet = commandBuffer->computeReadOnlyDescriptorSet;
+            currentWriteDescriptorSet->pTexelBufferView = NULL;
+            currentWriteDescriptorSet->pImageInfo = NULL;
+            currentWriteDescriptorSet->pBufferInfo = NULL;
+
+            writeCount += 1;
         }
 
         commandBuffer->needNewComputeReadOnlyDescriptorSet = false;
@@ -12077,6 +12228,671 @@ static void VULKAN_BindComputeResourceTable(
     vulkanCommandBuffer->needBindComputeResourceTable = (resourceTable != NULL);
 }
 
+// Ray Tracing Acceleration Structures
+
+static VulkanBuffer *VULKAN_INTERNAL_CreateAccelerationStructureBackingBuffer(
+    VulkanRenderer *renderer,
+    VkDeviceSize size,
+    const char *debugName)
+{
+    VulkanBuffer *buffer;
+    VkResult vulkanResult;
+    VkBufferCreateInfo createinfo;
+    Uint8 bindResult;
+
+    buffer = SDL_calloc(1, sizeof(VulkanBuffer));
+    if (buffer == NULL) {
+        return NULL;
+    }
+
+    buffer->size = size;
+    buffer->usage = 0;
+    buffer->type = VULKAN_BUFFER_TYPE_GPU;
+    buffer->markedForDestroy = false;
+    buffer->transitioned = false;
+
+    SDL_zero(createinfo);
+    createinfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    createinfo.size = size;
+    createinfo.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    createinfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    createinfo.queueFamilyIndexCount = 1;
+    createinfo.pQueueFamilyIndices = &renderer->queueFamilyIndex;
+
+    vulkanResult = renderer->vkCreateBuffer(
+        renderer->logicalDevice,
+        &createinfo,
+        NULL,
+        &buffer->buffer);
+    if (vulkanResult != VK_SUCCESS) {
+        SDL_free(buffer);
+        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateBuffer, NULL);
+    }
+
+    bindResult = VULKAN_INTERNAL_BindMemoryForBuffer(
+        renderer,
+        buffer->buffer,
+        buffer->size,
+        VULKAN_BUFFER_TYPE_GPU,
+        false,
+        true,
+        &buffer->usedRegion);
+    if (bindResult != 1) {
+        renderer->vkDestroyBuffer(renderer->logicalDevice, buffer->buffer, NULL);
+        SDL_free(buffer);
+        SET_STRING_ERROR_AND_RETURN("Failed to bind pinned memory for acceleration structure buffer!", NULL);
+    }
+
+    buffer->usedRegion->vulkanBuffer = buffer;
+    SDL_SetAtomicInt(&buffer->referenceCount, 0);
+
+    if (renderer->debugMode && renderer->supportsDebugUtils && debugName != NULL) {
+        VkDebugUtilsObjectNameInfoEXT nameInfo;
+        SDL_zero(nameInfo);
+        nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+        nameInfo.pObjectName = debugName;
+        nameInfo.objectType = VK_OBJECT_TYPE_BUFFER;
+        nameInfo.objectHandle = (uint64_t)buffer->buffer;
+        renderer->vkSetDebugUtilsObjectNameEXT(renderer->logicalDevice, &nameInfo);
+    }
+
+    return buffer;
+}
+
+static VkDeviceAddress VULKAN_INTERNAL_GetBufferDeviceAddress(
+    VulkanRenderer *renderer,
+    VkBuffer buffer)
+{
+    VkBufferDeviceAddressInfo info;
+    SDL_zero(info);
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    info.buffer = buffer;
+    return renderer->vkGetBufferDeviceAddress(renderer->logicalDevice, &info);
+}
+
+static VkBuildAccelerationStructureFlagsKHR SDLToVk_ASBuildFlags(
+    SDL_GPUAccelerationStructureBuildFlags flags)
+{
+    VkBuildAccelerationStructureFlagsKHR out = 0;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_PREFER_FAST_TRACE) {
+        out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_PREFER_FAST_BUILD) {
+        out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_UPDATE) {
+        out |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_COMPACTION) {
+        out |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    }
+    return out;
+}
+
+static VkGeometryFlagsKHR SDLToVk_ASGeometryFlags(
+    SDL_GPUAccelerationStructureGeometryFlags flags)
+{
+    VkGeometryFlagsKHR out = 0;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_OPAQUE) {
+        out |= VK_GEOMETRY_OPAQUE_BIT_KHR;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREGEOMETRY_NO_DUPLICATE_ANY_HIT) {
+        out |= VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+    }
+    return out;
+}
+
+static VkGeometryInstanceFlagsKHR SDLToVk_ASInstanceFlags(
+    SDL_GPUAccelerationStructureInstanceFlags flags)
+{
+    VkGeometryInstanceFlagsKHR out = 0;
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FACING_CULL_DISABLE) {
+        out |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_TRIANGLE_FLIP_FACING) {
+        out |= VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_OPAQUE) {
+        out |= VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+    }
+    if (flags & SDL_GPU_ACCELERATIONSTRUCTUREINSTANCE_FORCE_NO_OPAQUE) {
+        out |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+    }
+    return out;
+}
+
+static void VULKAN_INTERNAL_DestroyAccelerationStructure(
+    VulkanRenderer *renderer,
+    VulkanAccelerationStructure *as)
+{
+    if (as == NULL) {
+        return;
+    }
+    if (as->handle != VK_NULL_HANDLE && renderer->vkDestroyAccelerationStructureKHR != NULL) {
+        renderer->vkDestroyAccelerationStructureKHR(renderer->logicalDevice, as->handle, NULL);
+        as->handle = VK_NULL_HANDLE;
+    }
+    if (as->backingBuffer != NULL) {
+        VULKAN_INTERNAL_DestroyBuffer(renderer, as->backingBuffer);
+        as->backingBuffer = NULL;
+    }
+    SDL_free(as);
+}
+
+static bool VULKAN_GetAccelerationStructureBuildSizes(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructureSizes *sizes)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    if (!renderer->supportsRayTracing) {
+        SET_STRING_ERROR_AND_RETURN("Inline ray tracing is not supported by this Vulkan device", false);
+    }
+
+    VkAccelerationStructureBuildGeometryInfoKHR vkBuildInfo;
+    SDL_zero(vkBuildInfo);
+    vkBuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    vkBuildInfo.type = (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL)
+        ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+        : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    vkBuildInfo.flags = SDLToVk_ASBuildFlags(buildinfo->flags);
+    vkBuildInfo.mode = (buildinfo->mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_UPDATE)
+        ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+        : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+
+    VkAccelerationStructureBuildSizesInfoKHR vkSizes;
+    SDL_zero(vkSizes);
+    vkSizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+
+    if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+        const Uint32 count = buildinfo->num_geometries;
+        VkAccelerationStructureGeometryKHR *vkGeoms = NULL;
+        Uint32 *maxPrimCounts = NULL;
+        if (count > 0) {
+            vkGeoms = (VkAccelerationStructureGeometryKHR *)SDL_calloc(count, sizeof(VkAccelerationStructureGeometryKHR));
+            maxPrimCounts = (Uint32 *)SDL_calloc(count, sizeof(Uint32));
+            if (vkGeoms == NULL || maxPrimCounts == NULL) {
+                SDL_free(vkGeoms);
+                SDL_free(maxPrimCounts);
+                return false;
+            }
+            for (Uint32 i = 0; i < count; i += 1) {
+                const SDL_GPUAccelerationStructureGeometryTriangles *src = &buildinfo->geometries[i];
+                vkGeoms[i].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+                vkGeoms[i].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                vkGeoms[i].flags = SDLToVk_ASGeometryFlags(src->flags);
+                vkGeoms[i].geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+                vkGeoms[i].geometry.triangles.vertexFormat = SDLToVK_VertexFormat[src->vertex_format];
+                vkGeoms[i].geometry.triangles.vertexStride = src->vertex_stride;
+                vkGeoms[i].geometry.triangles.maxVertex = (src->vertex_count > 0) ? (src->vertex_count - 1) : 0;
+                if (src->index_count > 0) {
+                    vkGeoms[i].geometry.triangles.indexType =
+                        (src->index_element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+                    maxPrimCounts[i] = src->index_count / 3;
+                } else {
+                    vkGeoms[i].geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+                    maxPrimCounts[i] = src->vertex_count / 3;
+                }
+            }
+        }
+        vkBuildInfo.geometryCount = count;
+        vkBuildInfo.pGeometries = vkGeoms;
+
+        renderer->vkGetAccelerationStructureBuildSizesKHR(
+            renderer->logicalDevice,
+            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+            &vkBuildInfo,
+            maxPrimCounts,
+            &vkSizes);
+
+        SDL_free(vkGeoms);
+        SDL_free(maxPrimCounts);
+    } else {
+        VkAccelerationStructureGeometryKHR vkGeom;
+        SDL_zero(vkGeom);
+        vkGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        vkGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        vkGeom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        vkGeom.geometry.instances.arrayOfPointers = VK_FALSE;
+
+        Uint32 maxInstances = buildinfo->num_instances;
+        vkBuildInfo.geometryCount = 1;
+        vkBuildInfo.pGeometries = &vkGeom;
+
+        renderer->vkGetAccelerationStructureBuildSizesKHR(
+            renderer->logicalDevice,
+            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+            &vkBuildInfo,
+            &maxInstances,
+            &vkSizes);
+    }
+
+    sizes->acceleration_structure_size = (Uint64)vkSizes.accelerationStructureSize;
+    sizes->build_scratch_size = (Uint64)vkSizes.buildScratchSize;
+    sizes->update_scratch_size = (Uint64)vkSizes.updateScratchSize;
+    return true;
+}
+
+static SDL_GPUAccelerationStructure *VULKAN_CreateAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    if (!renderer->supportsRayTracing) {
+        SET_STRING_ERROR_AND_RETURN("Inline ray tracing is not supported by this Vulkan device", NULL);
+    }
+
+    const char *debugName = (renderer->debugMode &&
+                             SDL_HasProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING))
+        ? SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_NAME_STRING, NULL)
+        : NULL;
+
+    VulkanBuffer *backingBuffer = VULKAN_INTERNAL_CreateAccelerationStructureBackingBuffer(
+        renderer,
+        (VkDeviceSize)createinfo->size,
+        debugName);
+    if (backingBuffer == NULL) {
+        return NULL;
+    }
+
+    VkAccelerationStructureCreateInfoKHR vkCreateInfo;
+    SDL_zero(vkCreateInfo);
+    vkCreateInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+    vkCreateInfo.buffer = backingBuffer->buffer;
+    vkCreateInfo.offset = 0;
+    vkCreateInfo.size = (VkDeviceSize)createinfo->size;
+    vkCreateInfo.type = (createinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL)
+        ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+        : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+
+    VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+    VkResult vulkanResult = renderer->vkCreateAccelerationStructureKHR(
+        renderer->logicalDevice,
+        &vkCreateInfo,
+        NULL,
+        &handle);
+    if (vulkanResult != VK_SUCCESS) {
+        VULKAN_INTERNAL_DestroyBuffer(renderer, backingBuffer);
+        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateAccelerationStructureKHR, NULL);
+    }
+
+    VkAccelerationStructureDeviceAddressInfoKHR addrInfo;
+    SDL_zero(addrInfo);
+    addrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+    addrInfo.accelerationStructure = handle;
+    VkDeviceAddress deviceAddress = renderer->vkGetAccelerationStructureDeviceAddressKHR(
+        renderer->logicalDevice,
+        &addrInfo);
+
+    VulkanAccelerationStructure *as =
+        (VulkanAccelerationStructure *)SDL_calloc(1, sizeof(VulkanAccelerationStructure));
+    if (as == NULL) {
+        renderer->vkDestroyAccelerationStructureKHR(renderer->logicalDevice, handle, NULL);
+        VULKAN_INTERNAL_DestroyBuffer(renderer, backingBuffer);
+        return NULL;
+    }
+
+    as->header.type = createinfo->type;
+    as->header.size = createinfo->size;
+    as->handle = handle;
+    as->backingBuffer = backingBuffer;
+    as->deviceAddress = deviceAddress;
+    SDL_SetAtomicInt(&as->referenceCount, 0);
+
+    if (renderer->debugMode && renderer->supportsDebugUtils && debugName != NULL) {
+        VkDebugUtilsObjectNameInfoEXT nameInfo;
+        SDL_zero(nameInfo);
+        nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+        nameInfo.pObjectName = debugName;
+        nameInfo.objectType = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+        nameInfo.objectHandle = (uint64_t)handle;
+        renderer->vkSetDebugUtilsObjectNameEXT(renderer->logicalDevice, &nameInfo);
+    }
+
+    return (SDL_GPUAccelerationStructure *)as;
+}
+
+static void VULKAN_ReleaseAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanAccelerationStructure *as = (VulkanAccelerationStructure *)accelerationStructure;
+
+    SDL_LockMutex(renderer->disposeLock);
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->accelerationStructuresToDestroy,
+        VulkanAccelerationStructure *,
+        renderer->accelerationStructuresToDestroyCount + 1,
+        renderer->accelerationStructuresToDestroyCapacity,
+        renderer->accelerationStructuresToDestroyCapacity ? renderer->accelerationStructuresToDestroyCapacity * 2 : 4);
+    renderer->accelerationStructuresToDestroy[renderer->accelerationStructuresToDestroyCount] = as;
+    renderer->accelerationStructuresToDestroyCount += 1;
+    SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static void VULKAN_BeginAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+
+    VULKAN_INTERNAL_BeginPassTimestamps(renderer, vulkanCommandBuffer);
+
+    VkMemoryBarrier barrier;
+    SDL_zero(barrier);
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT |
+                            VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                            VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                            VK_ACCESS_SHADER_READ_BIT;
+
+    renderer->vkCmdPipelineBarrier(
+        vulkanCommandBuffer->commandBuffer,
+        VK_PIPELINE_STAGE_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        0,
+        1,
+        &barrier,
+        0,
+        NULL,
+        0,
+        NULL);
+
+    vulkanCommandBuffer->asPassHasPendingWrite = false;
+    vulkanCommandBuffer->asPassLastScratchBuffer = VK_NULL_HANDLE;
+}
+
+static void VULKAN_BuildAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratchBuffer,
+    Uint64 scratchOffset)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanAccelerationStructure *dstAS = (VulkanAccelerationStructure *)dst;
+    VulkanAccelerationStructure *srcAS = (VulkanAccelerationStructure *)(src != NULL ? src : dst);
+    VulkanBuffer *vkScratch = (scratchBuffer != NULL) ? ((VulkanBufferContainer *)scratchBuffer)->activeBuffer : NULL;
+
+    if (vulkanCommandBuffer->asPassHasPendingWrite &&
+        (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL ||
+         (vkScratch != NULL && vkScratch->buffer == vulkanCommandBuffer->asPassLastScratchBuffer))) {
+        VkMemoryBarrier barrier;
+        SDL_zero(barrier);
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        renderer->vkCmdPipelineBarrier(
+            vulkanCommandBuffer->commandBuffer,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            0,
+            1,
+            &barrier,
+            0,
+            NULL,
+            0,
+            NULL);
+    }
+
+    VkAccelerationStructureBuildGeometryInfoKHR vkBuildInfo;
+    SDL_zero(vkBuildInfo);
+    vkBuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    vkBuildInfo.type = (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL)
+        ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+        : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    vkBuildInfo.flags = SDLToVk_ASBuildFlags(buildinfo->flags);
+    vkBuildInfo.mode = (buildinfo->mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_UPDATE)
+        ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+        : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    vkBuildInfo.srcAccelerationStructure =
+        (buildinfo->mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_UPDATE) ? srcAS->handle : VK_NULL_HANDLE;
+    vkBuildInfo.dstAccelerationStructure = dstAS->handle;
+    if (vkScratch != NULL) {
+        vkBuildInfo.scratchData.deviceAddress =
+            VULKAN_INTERNAL_GetBufferDeviceAddress(renderer, vkScratch->buffer) + scratchOffset;
+        VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vkScratch);
+    }
+
+    VULKAN_INTERNAL_TrackAccelerationStructure(vulkanCommandBuffer, dstAS);
+    if (srcAS != dstAS) {
+        VULKAN_INTERNAL_TrackAccelerationStructure(vulkanCommandBuffer, srcAS);
+    }
+
+    if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+        const Uint32 count = buildinfo->num_geometries;
+        VkAccelerationStructureGeometryKHR *vkGeoms = NULL;
+        VkAccelerationStructureBuildRangeInfoKHR *vkRanges = NULL;
+        if (count > 0) {
+            vkGeoms = (VkAccelerationStructureGeometryKHR *)SDL_calloc(count, sizeof(VkAccelerationStructureGeometryKHR));
+            vkRanges = (VkAccelerationStructureBuildRangeInfoKHR *)SDL_calloc(count, sizeof(VkAccelerationStructureBuildRangeInfoKHR));
+            if (vkGeoms == NULL || vkRanges == NULL) {
+                SDL_free(vkGeoms);
+                SDL_free(vkRanges);
+                return;
+            }
+            for (Uint32 i = 0; i < count; i += 1) {
+                const SDL_GPUAccelerationStructureGeometryTriangles *g = &buildinfo->geometries[i];
+                VulkanBuffer *vb = ((VulkanBufferContainer *)g->vertex_buffer)->activeBuffer;
+                VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vb);
+
+                vkGeoms[i].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+                vkGeoms[i].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                vkGeoms[i].flags = SDLToVk_ASGeometryFlags(g->flags);
+                vkGeoms[i].geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+                vkGeoms[i].geometry.triangles.vertexFormat = SDLToVK_VertexFormat[g->vertex_format];
+                vkGeoms[i].geometry.triangles.vertexData.deviceAddress =
+                    VULKAN_INTERNAL_GetBufferDeviceAddress(renderer, vb->buffer) + g->vertex_offset;
+                vkGeoms[i].geometry.triangles.vertexStride = g->vertex_stride;
+                vkGeoms[i].geometry.triangles.maxVertex = (g->vertex_count > 0) ? (g->vertex_count - 1) : 0;
+
+                if (g->index_count > 0) {
+                    VulkanBuffer *ib = ((VulkanBufferContainer *)g->index_buffer)->activeBuffer;
+                    VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, ib);
+                    vkGeoms[i].geometry.triangles.indexType =
+                        (g->index_element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+                    vkGeoms[i].geometry.triangles.indexData.deviceAddress =
+                        VULKAN_INTERNAL_GetBufferDeviceAddress(renderer, ib->buffer) + g->index_offset;
+                    vkRanges[i].primitiveCount = g->index_count / 3;
+                } else {
+                    vkGeoms[i].geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+                    vkRanges[i].primitiveCount = g->vertex_count / 3;
+                }
+            }
+        }
+        vkBuildInfo.geometryCount = count;
+        vkBuildInfo.pGeometries = vkGeoms;
+
+        const VkAccelerationStructureBuildRangeInfoKHR *pRanges = vkRanges;
+        renderer->vkCmdBuildAccelerationStructuresKHR(
+            vulkanCommandBuffer->commandBuffer,
+            1,
+            &vkBuildInfo,
+            &pRanges);
+
+        SDL_free(vkGeoms);
+        SDL_free(vkRanges);
+    } else {
+        VkDeviceAddress instanceAddr = 0;
+        if (buildinfo->num_instances > 0) {
+            const VkDeviceSize stagingSize =
+                (VkDeviceSize)buildinfo->num_instances * sizeof(VkAccelerationStructureInstanceKHR);
+            VulkanBuffer *staging = VULKAN_INTERNAL_CreateBuffer(
+                renderer,
+                stagingSize,
+                SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT,
+                VULKAN_BUFFER_TYPE_PERSISTENT_MAP,
+                false,
+                "SDL_GPU TLAS Instances");
+            if (staging == NULL) {
+                return;
+            }
+            EXPAND_ARRAY_IF_NEEDED(
+                vulkanCommandBuffer->transientRTStagingBuffers,
+                VulkanBuffer *,
+                vulkanCommandBuffer->transientRTStagingBufferCount + 1,
+                vulkanCommandBuffer->transientRTStagingBufferCapacity,
+                vulkanCommandBuffer->transientRTStagingBufferCapacity ? vulkanCommandBuffer->transientRTStagingBufferCapacity * 2 : 4);
+            vulkanCommandBuffer->transientRTStagingBuffers[vulkanCommandBuffer->transientRTStagingBufferCount] = staging;
+            vulkanCommandBuffer->transientRTStagingBufferCount += 1;
+
+            VkAccelerationStructureInstanceKHR *dstInsts =
+                (VkAccelerationStructureInstanceKHR *)((Uint8 *)staging->usedRegion->allocation->mapPointer + staging->usedRegion->offset);
+            for (Uint32 i = 0; i < buildinfo->num_instances; i += 1) {
+                const SDL_GPUAccelerationStructureInstance *inst = &buildinfo->instances[i];
+                VulkanAccelerationStructure *blas = (VulkanAccelerationStructure *)inst->blas;
+                VULKAN_INTERNAL_TrackAccelerationStructure(vulkanCommandBuffer, blas);
+
+                SDL_zero(dstInsts[i]);
+                SDL_memcpy(dstInsts[i].transform.matrix, inst->transform, sizeof(inst->transform));
+                dstInsts[i].instanceCustomIndex = inst->instance_id & 0xFFFFFFu;
+                dstInsts[i].mask = inst->mask;
+                dstInsts[i].instanceShaderBindingTableRecordOffset = 0;
+                dstInsts[i].flags = SDLToVk_ASInstanceFlags(inst->flags);
+                dstInsts[i].accelerationStructureReference = blas->deviceAddress;
+            }
+            if (!staging->usedRegion->allocation->isHostCoherent) {
+                VkMappedMemoryRange range;
+                SDL_zero(range);
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = staging->usedRegion->allocation->memory;
+                range.offset = staging->usedRegion->offset;
+                range.size = VK_WHOLE_SIZE;
+                renderer->vkFlushMappedMemoryRanges(renderer->logicalDevice, 1, &range);
+            }
+            instanceAddr = VULKAN_INTERNAL_GetBufferDeviceAddress(renderer, staging->buffer);
+        }
+
+        VkAccelerationStructureGeometryKHR vkGeom;
+        SDL_zero(vkGeom);
+        vkGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        vkGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        vkGeom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        vkGeom.geometry.instances.arrayOfPointers = VK_FALSE;
+        vkGeom.geometry.instances.data.deviceAddress = instanceAddr;
+
+        VkAccelerationStructureBuildRangeInfoKHR vkRange;
+        SDL_zero(vkRange);
+        vkRange.primitiveCount = buildinfo->num_instances;
+
+        vkBuildInfo.geometryCount = 1;
+        vkBuildInfo.pGeometries = &vkGeom;
+        const VkAccelerationStructureBuildRangeInfoKHR *pRange = &vkRange;
+
+        renderer->vkCmdBuildAccelerationStructuresKHR(
+            vulkanCommandBuffer->commandBuffer,
+            1,
+            &vkBuildInfo,
+            &pRange);
+    }
+
+    vulkanCommandBuffer->asPassHasPendingWrite = true;
+    vulkanCommandBuffer->asPassLastScratchBuffer = (vkScratch != NULL) ? vkScratch->buffer : VK_NULL_HANDLE;
+}
+
+static void VULKAN_CopyAccelerationStructure(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUAccelerationStructureCopyMode mode)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanAccelerationStructure *srcAS = (VulkanAccelerationStructure *)src;
+    VulkanAccelerationStructure *dstAS = (VulkanAccelerationStructure *)dst;
+
+    if (vulkanCommandBuffer->asPassHasPendingWrite) {
+        VkMemoryBarrier barrier;
+        SDL_zero(barrier);
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        renderer->vkCmdPipelineBarrier(
+            vulkanCommandBuffer->commandBuffer,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            0,
+            1,
+            &barrier,
+            0,
+            NULL,
+            0,
+            NULL);
+    }
+
+    VULKAN_INTERNAL_TrackAccelerationStructure(vulkanCommandBuffer, srcAS);
+    VULKAN_INTERNAL_TrackAccelerationStructure(vulkanCommandBuffer, dstAS);
+
+    VkCopyAccelerationStructureInfoKHR copyInfo;
+    SDL_zero(copyInfo);
+    copyInfo.sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR;
+    copyInfo.src = srcAS->handle;
+    copyInfo.dst = dstAS->handle;
+    copyInfo.mode = (mode == SDL_GPU_ACCELERATIONSTRUCTURECOPYMODE_COMPACT)
+        ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
+        : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
+
+    renderer->vkCmdCopyAccelerationStructureKHR(vulkanCommandBuffer->commandBuffer, &copyInfo);
+    vulkanCommandBuffer->asPassHasPendingWrite = true;
+}
+
+static void VULKAN_EndAccelerationStructurePass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+
+    VkMemoryBarrier barrier;
+    SDL_zero(barrier);
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                            VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                            VK_ACCESS_SHADER_READ_BIT;
+
+    renderer->vkCmdPipelineBarrier(
+        vulkanCommandBuffer->commandBuffer,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        0,
+        1,
+        &barrier,
+        0,
+        NULL,
+        0,
+        NULL);
+
+    VULKAN_INTERNAL_EndPassTimestamps(renderer, vulkanCommandBuffer);
+}
+
+static void VULKAN_BindComputeAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    Uint32 firstSlot,
+    SDL_GPUAccelerationStructure *const *accelerationStructures,
+    Uint32 numBindings)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < numBindings; i += 1) {
+        VulkanAccelerationStructure *as = (VulkanAccelerationStructure *)accelerationStructures[i];
+        VULKAN_INTERNAL_TrackAccelerationStructure(vulkanCommandBuffer, as);
+        if (vulkanCommandBuffer->computeAccelerationStructureBindings[firstSlot + i] != as->handle) {
+            vulkanCommandBuffer->computeAccelerationStructureBindings[firstSlot + i] = as->handle;
+            vulkanCommandBuffer->needNewComputeReadOnlyDescriptorSet = true;
+        }
+    }
+}
+
 static void VULKAN_INTERNAL_ReturnFenceToPool(
     VulkanRenderer *renderer,
     VulkanFenceHandle *fenceHandle)
@@ -12889,6 +13705,18 @@ static void VULKAN_INTERNAL_PerformPendingDestroys(
         }
     }
 
+    for (Sint32 i = renderer->accelerationStructuresToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->accelerationStructuresToDestroy[i]->referenceCount) == 0) {
+            VULKAN_INTERNAL_DestroyAccelerationStructure(
+                renderer,
+                renderer->accelerationStructuresToDestroy[i]);
+
+            renderer->accelerationStructuresToDestroy[i] =
+                renderer->accelerationStructuresToDestroy[renderer->accelerationStructuresToDestroyCount - 1];
+            renderer->accelerationStructuresToDestroyCount -= 1;
+        }
+    }
+
     for (Sint32 i = renderer->framebuffersToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->framebuffersToDestroy[i]->referenceCount) == 0) {
             VULKAN_INTERNAL_DestroyFramebuffer(
@@ -12975,6 +13803,18 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
     commandBuffer->boundComputeResourceTable = NULL;
     commandBuffer->needBindRenderResourceTable = false;
     commandBuffer->needBindComputeResourceTable = false;
+
+    for (Sint32 i = 0; i < commandBuffer->usedAccelerationStructureCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedAccelerationStructures[i]->referenceCount);
+    }
+    commandBuffer->usedAccelerationStructureCount = 0;
+    for (Sint32 i = 0; i < commandBuffer->transientRTStagingBufferCount; i += 1) {
+        VULKAN_INTERNAL_DestroyBuffer(renderer, commandBuffer->transientRTStagingBuffers[i]);
+    }
+    commandBuffer->transientRTStagingBufferCount = 0;
+    for (Uint32 i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+        commandBuffer->computeAccelerationStructureBindings[i] = VK_NULL_HANDLE;
+    }
     commandBuffer->pendingTimestampPool = NULL;
     commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
     commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
@@ -13676,6 +14516,7 @@ static inline Uint8 CheckDeviceExtensions(
         CHECK(KHR_swapchain)
         else CHECK(KHR_create_renderpass2) else CHECK(KHR_fragment_shading_rate) else CHECK(EXT_fragment_density_map) else CHECK(EXT_fragment_density_map2) else CHECK(EXT_fragment_density_map_offset) else CHECK(QCOM_fragment_density_map_offset) else CHECK(KHR_maintenance2)
         else CHECK(KHR_maintenance1) else CHECK(KHR_multiview) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr) else CHECK(KHR_draw_indirect_count)
+        else CHECK(KHR_acceleration_structure) else CHECK(KHR_ray_query) else CHECK(KHR_deferred_host_operations)
 #undef CHECK
     }
 
@@ -14385,7 +15226,7 @@ static Uint8 VULKAN_INTERNAL_CreateInstance(VulkanRenderer *renderer, VulkanFeat
     appInfo.pEngineName = "SDLGPU";
     appInfo.engineVersion = SDL_VERSION;
     appInfo.apiVersion = SDL_max(features->desiredApiVersion, renderer->minimumVkVersion);
-    if (!features->usesCustomVulkanOptions && features->requestBindless && appInfo.apiVersion < VK_API_VERSION_1_2) {
+    if (!features->usesCustomVulkanOptions && (features->requestBindless || features->requestRayTracing) && appInfo.apiVersion < VK_API_VERSION_1_2) {
         PFN_vkEnumerateInstanceVersion enumerateVersion =
             (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
         if (enumerateVersion != NULL) {
@@ -15110,6 +15951,56 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
             }
         }
     }
+
+    renderer->supportsRayTracing = false;
+    renderer->supportsBufferDeviceAddress = false;
+    renderer->rtScratchAlignment = 0;
+    if (features->requestRayTracing &&
+        renderer->physicalDeviceProperties.properties.apiVersion >= VK_API_VERSION_1_2 &&
+        renderer->supports.KHR_acceleration_structure &&
+        renderer->supports.KHR_ray_query &&
+        renderer->supports.KHR_deferred_host_operations) {
+        PFN_vkGetPhysicalDeviceFeatures2 getFeatures2 =
+            (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(renderer->instance, "vkGetPhysicalDeviceFeatures2");
+        PFN_vkGetPhysicalDeviceProperties2 getProperties2 =
+            (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(renderer->instance, "vkGetPhysicalDeviceProperties2");
+        if (getFeatures2 != NULL && getProperties2 != NULL) {
+            VkPhysicalDeviceBufferDeviceAddressFeatures bdaQuery;
+            VkPhysicalDeviceAccelerationStructureFeaturesKHR asQuery;
+            VkPhysicalDeviceRayQueryFeaturesKHR rqQuery;
+            VkPhysicalDeviceFeatures2 features2;
+            SDL_zero(bdaQuery);
+            SDL_zero(asQuery);
+            SDL_zero(rqQuery);
+            SDL_zero(features2);
+            bdaQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+            asQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+            rqQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+            features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            features2.pNext = &bdaQuery;
+            bdaQuery.pNext = &asQuery;
+            asQuery.pNext = &rqQuery;
+            getFeatures2(renderer->physicalDevice, &features2);
+
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps;
+            VkPhysicalDeviceProperties2 props2;
+            SDL_zero(asProps);
+            SDL_zero(props2);
+            asProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &asProps;
+            getProperties2(renderer->physicalDevice, &props2);
+
+            if (bdaQuery.bufferDeviceAddress && asQuery.accelerationStructure && rqQuery.rayQuery) {
+                renderer->supportsRayTracing = true;
+                renderer->supportsBufferDeviceAddress = true;
+                renderer->rtScratchAlignment =
+                    (asProps.minAccelerationStructureScratchOffsetAlignment > 0)
+                        ? asProps.minAccelerationStructureScratchOffsetAlignment
+                        : 256u;
+            }
+        }
+    }
     // creating the logical device
 
     deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -15147,7 +16038,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
 
     deviceExtensions = SDL_stack_alloc(
         const char *,
-        extensionCount + features->additionalDeviceExtensionCount + 8);
+        extensionCount + features->additionalDeviceExtensionCount + 16);
 
     CreateDeviceExtensionArray(&renderer->supports, deviceExtensions);
     for (i = 0; i < features->additionalDeviceExtensionCount; ++i) {
@@ -15168,6 +16059,14 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         features->desiredVulkan12DeviceFeatures.runtimeDescriptorArray = VK_TRUE;
         features->desiredVulkan12DeviceFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         features->desiredVulkan12DeviceFeatures.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+    }
+    if (usesVulkan12Features && renderer->supportsRayTracing) {
+        features->desiredVulkan12DeviceFeatures.bufferDeviceAddress = VK_TRUE;
+    }
+    if (renderer->supportsRayTracing) {
+        VULKAN_INTERNAL_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        VULKAN_INTERNAL_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        VULKAN_INTERNAL_AppendDeviceExtension(deviceExtensions, &extensionCount, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     }
     const bool coreDrawIndirectCount =
         usesVulkan12Features &&
@@ -15299,6 +16198,27 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         bindlessFeatures.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
         bindlessFeatures.pNext = (void *)deviceCreateInfo.pNext;
         deviceCreateInfo.pNext = &bindlessFeatures;
+    }
+
+    VkPhysicalDeviceBufferDeviceAddressFeatures bdaEnableFeatures = { 0 };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asEnableFeatures = { 0 };
+    VkPhysicalDeviceRayQueryFeaturesKHR rqEnableFeatures = { 0 };
+    if (renderer->supportsRayTracing) {
+        if (!usesVulkan12Features) {
+            bdaEnableFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+            bdaEnableFeatures.bufferDeviceAddress = VK_TRUE;
+            bdaEnableFeatures.pNext = (void *)deviceCreateInfo.pNext;
+            deviceCreateInfo.pNext = &bdaEnableFeatures;
+        }
+        asEnableFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        asEnableFeatures.accelerationStructure = VK_TRUE;
+        asEnableFeatures.pNext = (void *)deviceCreateInfo.pNext;
+        deviceCreateInfo.pNext = &asEnableFeatures;
+
+        rqEnableFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        rqEnableFeatures.rayQuery = VK_TRUE;
+        rqEnableFeatures.pNext = (void *)deviceCreateInfo.pNext;
+        deviceCreateInfo.pNext = &rqEnableFeatures;
     }
 
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT densityFeatures = { 0 };
@@ -15448,6 +16368,33 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     renderer->supportsDrawIndirectCount =
         (renderer->drawIndirectCount != NULL && renderer->drawIndexedIndirectCount != NULL);
 
+    if (renderer->supportsRayTracing) {
+        renderer->vkGetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkGetBufferDeviceAddress");
+        renderer->vkGetAccelerationStructureBuildSizesKHR = (PFN_vkGetAccelerationStructureBuildSizesKHR)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkGetAccelerationStructureBuildSizesKHR");
+        renderer->vkCreateAccelerationStructureKHR = (PFN_vkCreateAccelerationStructureKHR)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkCreateAccelerationStructureKHR");
+        renderer->vkDestroyAccelerationStructureKHR = (PFN_vkDestroyAccelerationStructureKHR)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkDestroyAccelerationStructureKHR");
+        renderer->vkGetAccelerationStructureDeviceAddressKHR = (PFN_vkGetAccelerationStructureDeviceAddressKHR)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkGetAccelerationStructureDeviceAddressKHR");
+        renderer->vkCmdBuildAccelerationStructuresKHR = (PFN_vkCmdBuildAccelerationStructuresKHR)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkCmdBuildAccelerationStructuresKHR");
+        renderer->vkCmdCopyAccelerationStructureKHR = (PFN_vkCmdCopyAccelerationStructureKHR)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkCmdCopyAccelerationStructureKHR");
+        if (!renderer->vkGetBufferDeviceAddress ||
+            !renderer->vkGetAccelerationStructureBuildSizesKHR ||
+            !renderer->vkCreateAccelerationStructureKHR ||
+            !renderer->vkDestroyAccelerationStructureKHR ||
+            !renderer->vkGetAccelerationStructureDeviceAddressKHR ||
+            !renderer->vkCmdBuildAccelerationStructuresKHR ||
+            !renderer->vkCmdCopyAccelerationStructureKHR) {
+            renderer->supportsRayTracing = false;
+            renderer->rtScratchAlignment = 0;
+        }
+    }
+
     renderer->vkGetDeviceQueue(
         renderer->logicalDevice,
         renderer->queueFamilyIndex,
@@ -15525,6 +16472,10 @@ static bool VULKAN_INTERNAL_PrepareVulkan(
     features->requestBindless = SDL_GetBooleanProperty(
         props,
         SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN,
+        true);
+    features->requestRayTracing = SDL_GetBooleanProperty(
+        props,
+        SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAYTRACING_BOOLEAN,
         true);
 
     // Opt out device features (higher compatibility in exchange for reduced functionality)
@@ -16591,6 +17542,18 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
         (Sint64)renderer->bindlessMaxBuffers);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_INLINE_BOOLEAN,
+        renderer->supportsRayTracing);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN,
+        renderer->supportsRayTracing);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
+        renderer->supportsRayTracing ? (Sint64)renderer->rtScratchAlignment : 0);
     VULKAN_INTERNAL_CreatePipelineCache(renderer, props);
 
     // FIXME: just move this into this function
