@@ -5895,3 +5895,85 @@ void SDL_BindGPUComputeAccelerationStructures(
         acceleration_structures,
         num_bindings);
 }
+
+SDL_GPUScaler *SDL_CreateGPUScaler(
+    SDL_GPUDevice *device,
+    const SDL_GPUScalerCreateInfo *createinfo)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+    CHECK_PARAM(createinfo == NULL) {
+        SDL_InvalidParamError("createinfo");
+        return NULL;
+    }
+    CHECK_PARAM(createinfo->input_width == 0 || createinfo->input_height == 0 ||
+                createinfo->output_width == 0 || createinfo->output_height == 0) {
+        SDL_SetError("Scaler input and output dimensions must be non-zero");
+        return NULL;
+    }
+    CHECK_PARAM(createinfo->input_width > createinfo->output_width ||
+                createinfo->input_height > createinfo->output_height) {
+        SDL_SetError("Scaler output dimensions must be >= input dimensions");
+        return NULL;
+    }
+    CHECK_PARAM(createinfo->color_format == SDL_GPU_TEXTUREFORMAT_INVALID ||
+                createinfo->output_format == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        SDL_SetError("Scaler color_format and output_format must be valid");
+        return NULL;
+    }
+    if (createinfo->mode == SDL_GPU_SCALERMODE_TEMPORAL) {
+        CHECK_PARAM(createinfo->depth_format == SDL_GPU_TEXTUREFORMAT_INVALID ||
+                    createinfo->motion_format == SDL_GPU_TEXTUREFORMAT_INVALID) {
+            SDL_SetError("Temporal scaler requires valid depth_format and motion_format");
+            return NULL;
+        }
+    }
+    return device->CreateScaler(device->driverData, createinfo);
+}
+
+void SDL_ReleaseGPUScaler(
+    SDL_GPUDevice *device,
+    SDL_GPUScaler *scaler)
+{
+    CHECK_DEVICE_MAGIC(device, );
+    if (scaler == NULL) {
+        return;
+    }
+    device->ReleaseScaler(device->driverData, scaler);
+}
+
+bool SDL_EncodeGPUScaler(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUScaler *scaler,
+    const SDL_GPUScalerEncodeInfo *encodeinfo)
+{
+    CHECK_COMMAND_BUFFER_RETURN_FALSE
+    CHECK_PARAM(scaler == NULL) {
+        SDL_InvalidParamError("scaler");
+        return false;
+    }
+    CHECK_PARAM(encodeinfo == NULL) {
+        SDL_InvalidParamError("encodeinfo");
+        return false;
+    }
+    CHECK_PARAM(encodeinfo->color_texture == NULL || encodeinfo->output_texture == NULL) {
+        SDL_SetError("Scaler encode requires non-NULL color_texture and output_texture");
+        return false;
+    }
+    const ScalerCommonHeader *header = (const ScalerCommonHeader *)scaler;
+    if (header->mode == SDL_GPU_SCALERMODE_TEMPORAL) {
+        CHECK_PARAM(encodeinfo->depth_texture == NULL || encodeinfo->motion_texture == NULL) {
+            SDL_SetError("Temporal scaler encode requires non-NULL depth_texture and motion_texture");
+            return false;
+        }
+    }
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        if (((CommandBufferCommonHeader *)command_buffer)->render_pass.in_progress ||
+            ((CommandBufferCommonHeader *)command_buffer)->compute_pass.in_progress ||
+            ((CommandBufferCommonHeader *)command_buffer)->copy_pass.in_progress ||
+            ((CommandBufferCommonHeader *)command_buffer)->acceleration_structure_pass.in_progress) {
+            SDL_SetError("Cannot encode GPU scaler while another GPU pass is active");
+            return false;
+        }
+    }
+    return COMMAND_BUFFER_DEVICE->EncodeScaler(command_buffer, scaler, encodeinfo);
+}

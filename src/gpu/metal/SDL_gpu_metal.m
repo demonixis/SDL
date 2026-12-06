@@ -25,6 +25,12 @@
 
 #include <Metal/Metal.h>
 #include <QuartzCore/CoreAnimation.h>
+#if defined(SDL_FRAMEWORK_METALFX) && defined(__has_include)
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
+#define SDL_GPU_METAL_HAS_METALFX 1
+#endif
+#endif
 
 #include "../../video/SDL_sysvideo.h" // For SDL_IsWindowLiveResizing()
 
@@ -610,6 +616,15 @@ typedef struct MetalRasterizationRateMap
     id handle; /* id<MTLRasterizationRateMap> */
 } MetalRasterizationRateMap;
 
+typedef struct MetalScaler
+{
+    ScalerCommonHeader header;
+    id handle; /* id<MTLFXSpatialScaler> or id<MTLFXTemporalScaler> */
+    bool isTemporal;
+    bool reactiveMaskEnabled;
+    SDL_AtomicInt referenceCount;
+} MetalScaler;
+
 typedef struct MetalPresentCallbackEntry
 {
     SDL_GPUMetalPresentCallback callback;
@@ -731,6 +746,10 @@ typedef struct MetalCommandBuffer
     Uint32 usedAccelerationStructureCount;
     Uint32 usedAccelerationStructureCapacity;
 
+    MetalScaler **usedScalers;
+    Uint32 usedScalerCount;
+    Uint32 usedScalerCapacity;
+
     void **transientBuffers;
     Uint32 transientBufferCount;
     Uint32 transientBufferCapacity;
@@ -767,6 +786,11 @@ struct MetalRenderer
     bool supportsBindless;
     bool supportsRayTracing;
     Uint32 rtScratchAlignment;
+    bool supportsSpatialScaler;
+    bool supportsTemporalScaler;
+    bool supportsTemporalScalerReactiveMask;
+    float temporalScalerMinScale;
+    float temporalScalerMaxScale;
 
     bool debugMode;
     SDL_PropertiesID props;
@@ -813,6 +837,10 @@ struct MetalRenderer
     MetalAccelerationStructure **accelerationStructuresToDestroy;
     Uint32 accelerationStructuresToDestroyCount;
     Uint32 accelerationStructuresToDestroyCapacity;
+
+    MetalScaler **scalersToDestroy;
+    Uint32 scalersToDestroyCount;
+    Uint32 scalersToDestroyCapacity;
 
     // Blit
     SDL_GPUShader *blitVertexShader;
@@ -892,6 +920,7 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     SDL_free(renderer->textureContainersToDestroy);
     SDL_free(renderer->resourceTablesToDestroy);
     SDL_free(renderer->accelerationStructuresToDestroy);
+    SDL_free(renderer->scalersToDestroy);
 
     // Release command buffer infrastructure
     for (Uint32 i = 0; i < renderer->availableCommandBufferCount; i += 1) {
@@ -900,6 +929,7 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(commandBuffer->usedTextures);
         SDL_free(commandBuffer->usedResourceTables);
         SDL_free(commandBuffer->usedAccelerationStructures);
+        SDL_free(commandBuffer->usedScalers);
         for (Uint32 j = 0; j < commandBuffer->transientBufferCount; j += 1) {
             if (commandBuffer->transientBuffers[j] != NULL) {
                 CFBridgingRelease(commandBuffer->transientBuffers[j]);
@@ -1019,6 +1049,18 @@ static void METAL_INTERNAL_TrackAccelerationStructure(
         usedAccelerationStructureCapacity);
 }
 
+static void METAL_INTERNAL_TrackScaler(
+    MetalCommandBuffer *commandBuffer,
+    MetalScaler *scaler)
+{
+    TRACK_RESOURCE(
+        scaler,
+        MetalScaler *,
+        usedScalers,
+        usedScalerCount,
+        usedScalerCapacity);
+}
+
 static void METAL_INTERNAL_TrackTransientBuffer(
     MetalCommandBuffer *commandBuffer,
     id<MTLBuffer> buffer)
@@ -1063,6 +1105,40 @@ static void METAL_INTERNAL_DestroyAccelerationStructure(
     METAL_INTERNAL_ClearAccelerationStructureBlasList(as);
     as->handle = nil;
     SDL_free(as);
+}
+
+static void METAL_INTERNAL_DestroyScaler(
+    MetalScaler *scaler)
+{
+    if (scaler == NULL) {
+        return;
+    }
+#ifdef SDL_GPU_METAL_HAS_METALFX
+    if (scaler->handle != nil) {
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            if (!scaler->isTemporal) {
+                id<MTLFXSpatialScaler> spatial = (id<MTLFXSpatialScaler>)scaler->handle;
+                spatial.colorTexture = nil;
+                spatial.outputTexture = nil;
+            }
+#if !(defined(TARGET_OS_VISION) && TARGET_OS_VISION)
+            else {
+                id<MTLFXTemporalScaler> temporal = (id<MTLFXTemporalScaler>)scaler->handle;
+                temporal.colorTexture = nil;
+                temporal.depthTexture = nil;
+                temporal.motionTexture = nil;
+                temporal.outputTexture = nil;
+                temporal.exposureTexture = nil;
+                if (@available(macOS 14.4, iOS 17.4, *)) {
+                    temporal.reactiveMaskTexture = nil;
+                }
+            }
+#endif
+        }
+    }
+#endif
+    scaler->handle = nil;
+    SDL_free(scaler);
 }
 
 static void METAL_INTERNAL_DestroyResourceTable(
@@ -4852,6 +4928,11 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     commandBuffer->needComputeAccelerationStructureBind = false;
     commandBuffer->asEncoder = nil;
 
+    for (i = 0; i < commandBuffer->usedScalerCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedScalers[i]->referenceCount);
+    }
+    commandBuffer->usedScalerCount = 0;
+
     for (i = 0; i < commandBuffer->transientBufferCount; i += 1) {
         if (commandBuffer->transientBuffers[i] != NULL) {
             CFBridgingRelease(commandBuffer->transientBuffers[i]);
@@ -5000,6 +5081,14 @@ static void METAL_INTERNAL_PerformPendingDestroys(
             METAL_INTERNAL_DestroyAccelerationStructure(renderer->accelerationStructuresToDestroy[i]);
             renderer->accelerationStructuresToDestroy[i] = renderer->accelerationStructuresToDestroy[renderer->accelerationStructuresToDestroyCount - 1];
             renderer->accelerationStructuresToDestroyCount -= 1;
+        }
+    }
+
+    for (i = renderer->scalersToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->scalersToDestroy[i]->referenceCount) == 0) {
+            METAL_INTERNAL_DestroyScaler(renderer->scalersToDestroy[i]);
+            renderer->scalersToDestroy[i] = renderer->scalersToDestroy[renderer->scalersToDestroyCount - 1];
+            renderer->scalersToDestroyCount -= 1;
         }
     }
 
@@ -5672,6 +5761,259 @@ static void METAL_BindComputeAccelerationStructures(
         metalCommandBuffer->computeAccelerationStructures[firstSlot + i] = as;
     }
     metalCommandBuffer->needComputeAccelerationStructureBind = true;
+}
+
+static SDL_GPUScaler *METAL_CreateScaler(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUScalerCreateInfo *createinfo)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+#ifdef SDL_GPU_METAL_HAS_METALFX
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            if (createinfo->mode == SDL_GPU_SCALERMODE_SPATIAL) {
+                if (!renderer->supportsSpatialScaler) {
+                    SET_STRING_ERROR_AND_RETURN("MetalFX spatial scaler is not supported by this Metal device", NULL);
+                }
+                MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+                desc.colorTextureFormat = SDLToMetal_TextureFormat(createinfo->color_format);
+                desc.outputTextureFormat = SDLToMetal_TextureFormat(createinfo->output_format);
+                desc.inputWidth = createinfo->input_width;
+                desc.inputHeight = createinfo->input_height;
+                desc.outputWidth = createinfo->output_width;
+                desc.outputHeight = createinfo->output_height;
+                switch (createinfo->color_mode) {
+                    case SDL_GPU_SCALERCOLORMODE_LINEAR:
+                        desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeLinear;
+                        break;
+                    case SDL_GPU_SCALERCOLORMODE_HDR:
+                        desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
+                        break;
+                    case SDL_GPU_SCALERCOLORMODE_PERCEPTUAL:
+                    default:
+                        desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                        break;
+                }
+                id<MTLFXSpatialScaler> spatial = [desc newSpatialScalerWithDevice:renderer->device];
+                if (spatial == nil) {
+                    SET_STRING_ERROR_AND_RETURN("Failed to create MetalFX spatial scaler", NULL);
+                }
+                MetalScaler *scaler = (MetalScaler *)SDL_calloc(1, sizeof(MetalScaler));
+                if (scaler == NULL) {
+                    return NULL;
+                }
+                scaler->header.mode = createinfo->mode;
+                scaler->header.color_mode = createinfo->color_mode;
+                scaler->header.color_format = createinfo->color_format;
+                scaler->header.output_format = createinfo->output_format;
+                scaler->header.input_width = createinfo->input_width;
+                scaler->header.input_height = createinfo->input_height;
+                scaler->header.output_width = createinfo->output_width;
+                scaler->header.output_height = createinfo->output_height;
+                scaler->handle = spatial;
+                scaler->isTemporal = false;
+                scaler->reactiveMaskEnabled = false;
+                SDL_SetAtomicInt(&scaler->referenceCount, 0);
+                return (SDL_GPUScaler *)scaler;
+            }
+#if !(defined(TARGET_OS_VISION) && TARGET_OS_VISION)
+            if (createinfo->mode == SDL_GPU_SCALERMODE_TEMPORAL) {
+                if (!renderer->supportsTemporalScaler) {
+                    SET_STRING_ERROR_AND_RETURN("MetalFX temporal scaler is not supported by this Metal device", NULL);
+                }
+                MTLFXTemporalScalerDescriptor *desc = [[MTLFXTemporalScalerDescriptor alloc] init];
+                desc.colorTextureFormat = SDLToMetal_TextureFormat(createinfo->color_format);
+                desc.depthTextureFormat = SDLToMetal_TextureFormat(createinfo->depth_format);
+                desc.motionTextureFormat = SDLToMetal_TextureFormat(createinfo->motion_format);
+                desc.outputTextureFormat = SDLToMetal_TextureFormat(createinfo->output_format);
+                desc.inputWidth = createinfo->input_width;
+                desc.inputHeight = createinfo->input_height;
+                desc.outputWidth = createinfo->output_width;
+                desc.outputHeight = createinfo->output_height;
+                desc.autoExposureEnabled = createinfo->enable_auto_exposure ? YES : NO;
+                desc.inputContentPropertiesEnabled = createinfo->enable_dynamic_resolution ? YES : NO;
+                if (createinfo->enable_dynamic_resolution) {
+                    const float devMin = renderer->temporalScalerMinScale > 0.0f ? renderer->temporalScalerMinScale : 0.5f;
+                    const float devMax = renderer->temporalScalerMaxScale > 0.0f ? renderer->temporalScalerMaxScale : 1.0f;
+                    const float minScale = createinfo->min_input_scale > 0.0f ? SDL_clamp(createinfo->min_input_scale, devMin, devMax) : devMin;
+                    const float maxScale = createinfo->max_input_scale > 0.0f ? SDL_clamp(createinfo->max_input_scale, minScale, devMax) : devMax;
+                    desc.inputContentMinScale = minScale;
+                    desc.inputContentMaxScale = maxScale;
+                }
+                bool reactiveEnabled = false;
+                if (createinfo->reactive_format != SDL_GPU_TEXTUREFORMAT_INVALID && renderer->supportsTemporalScalerReactiveMask) {
+                    if (@available(macOS 14.4, iOS 17.4, *)) {
+                        desc.reactiveMaskTextureEnabled = YES;
+                        desc.reactiveMaskTextureFormat = SDLToMetal_TextureFormat(createinfo->reactive_format);
+                        reactiveEnabled = true;
+                    }
+                }
+                id<MTLFXTemporalScaler> temporal = [desc newTemporalScalerWithDevice:renderer->device];
+                if (temporal == nil) {
+                    SET_STRING_ERROR_AND_RETURN("Failed to create MetalFX temporal scaler", NULL);
+                }
+                MetalScaler *scaler = (MetalScaler *)SDL_calloc(1, sizeof(MetalScaler));
+                if (scaler == NULL) {
+                    return NULL;
+                }
+                scaler->header.mode = createinfo->mode;
+                scaler->header.color_mode = createinfo->color_mode;
+                scaler->header.color_format = createinfo->color_format;
+                scaler->header.output_format = createinfo->output_format;
+                scaler->header.depth_format = createinfo->depth_format;
+                scaler->header.motion_format = createinfo->motion_format;
+                scaler->header.reactive_format = reactiveEnabled ? createinfo->reactive_format : SDL_GPU_TEXTUREFORMAT_INVALID;
+                scaler->header.input_width = createinfo->input_width;
+                scaler->header.input_height = createinfo->input_height;
+                scaler->header.output_width = createinfo->output_width;
+                scaler->header.output_height = createinfo->output_height;
+                scaler->header.enable_auto_exposure = createinfo->enable_auto_exposure;
+                scaler->header.enable_dynamic_resolution = createinfo->enable_dynamic_resolution;
+                scaler->handle = temporal;
+                scaler->isTemporal = true;
+                scaler->reactiveMaskEnabled = reactiveEnabled;
+                SDL_SetAtomicInt(&scaler->referenceCount, 0);
+                return (SDL_GPUScaler *)scaler;
+            }
+#endif
+        }
+#endif
+        (void)renderer;
+        (void)createinfo;
+        SET_STRING_ERROR_AND_RETURN("MetalFX scaler is not available on this platform or OS version", NULL);
+    }
+}
+
+static void METAL_ReleaseScaler(
+    SDL_GPURenderer *driverData,
+    SDL_GPUScaler *scaler)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        MetalScaler *metalScaler = (MetalScaler *)scaler;
+
+        SDL_LockMutex(renderer->disposeLock);
+        EXPAND_ARRAY_IF_NEEDED(
+            renderer->scalersToDestroy,
+            MetalScaler *,
+            renderer->scalersToDestroyCount + 1,
+            renderer->scalersToDestroyCapacity,
+            renderer->scalersToDestroyCapacity ? renderer->scalersToDestroyCapacity * 2 : 4);
+        renderer->scalersToDestroy[renderer->scalersToDestroyCount] = metalScaler;
+        renderer->scalersToDestroyCount += 1;
+        SDL_UnlockMutex(renderer->disposeLock);
+    }
+}
+
+static bool METAL_EncodeScaler(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUScaler *scaler,
+    const SDL_GPUScalerEncodeInfo *encodeinfo)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalRenderer *renderer = metalCommandBuffer->renderer;
+        MetalScaler *metalScaler = (MetalScaler *)scaler;
+#ifdef SDL_GPU_METAL_HAS_METALFX
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            MetalTextureContainer *colorContainer = (MetalTextureContainer *)encodeinfo->color_texture;
+            MetalTextureContainer *outputContainer = (MetalTextureContainer *)encodeinfo->output_texture;
+            id<MTLTexture> colorTex = colorContainer->activeTexture->handle;
+            id<MTLTexture> outputTex = outputContainer->activeTexture->handle;
+            const Uint32 contentWidth = encodeinfo->input_content_width ? encodeinfo->input_content_width : metalScaler->header.input_width;
+            const Uint32 contentHeight = encodeinfo->input_content_height ? encodeinfo->input_content_height : metalScaler->header.input_height;
+
+            METAL_INTERNAL_TrackScaler(metalCommandBuffer, metalScaler);
+            METAL_INTERNAL_TrackTexture(metalCommandBuffer, colorContainer->activeTexture);
+            METAL_INTERNAL_TrackTexture(metalCommandBuffer, outputContainer->activeTexture);
+
+            if (!metalScaler->isTemporal) {
+                id<MTLFXSpatialScaler> spatial = (id<MTLFXSpatialScaler>)metalScaler->handle;
+                if (renderer->debugMode) {
+                    if ((colorTex.usage & spatial.colorTextureUsage) != spatial.colorTextureUsage) {
+                        SET_STRING_ERROR_AND_RETURN("MetalFX spatial color_texture lacks required MTLTextureUsage bits", false);
+                    }
+                    if ((outputTex.usage & spatial.outputTextureUsage) != spatial.outputTextureUsage) {
+                        SET_STRING_ERROR_AND_RETURN("MetalFX spatial output_texture lacks required MTLTextureUsage bits (include COLOR_TARGET | SAMPLER | COMPUTE_STORAGE_WRITE)", false);
+                    }
+                }
+                spatial.colorTexture = colorTex;
+                spatial.outputTexture = outputTex;
+                spatial.inputContentWidth = contentWidth;
+                spatial.inputContentHeight = contentHeight;
+                [spatial encodeToCommandBuffer:metalCommandBuffer->handle];
+                return true;
+            }
+#if !(defined(TARGET_OS_VISION) && TARGET_OS_VISION)
+            else {
+                id<MTLFXTemporalScaler> temporal = (id<MTLFXTemporalScaler>)metalScaler->handle;
+                MetalTextureContainer *depthContainer = (MetalTextureContainer *)encodeinfo->depth_texture;
+                MetalTextureContainer *motionContainer = (MetalTextureContainer *)encodeinfo->motion_texture;
+                id<MTLTexture> depthTex = depthContainer->activeTexture->handle;
+                id<MTLTexture> motionTex = motionContainer->activeTexture->handle;
+                METAL_INTERNAL_TrackTexture(metalCommandBuffer, depthContainer->activeTexture);
+                METAL_INTERNAL_TrackTexture(metalCommandBuffer, motionContainer->activeTexture);
+
+                id<MTLTexture> reactiveTex = nil;
+                if (metalScaler->reactiveMaskEnabled && encodeinfo->reactive_texture != NULL) {
+                    MetalTextureContainer *reactiveContainer = (MetalTextureContainer *)encodeinfo->reactive_texture;
+                    reactiveTex = reactiveContainer->activeTexture->handle;
+                    METAL_INTERNAL_TrackTexture(metalCommandBuffer, reactiveContainer->activeTexture);
+                }
+                id<MTLTexture> exposureTex = nil;
+                if (!metalScaler->header.enable_auto_exposure && encodeinfo->exposure_texture != NULL) {
+                    MetalTextureContainer *exposureContainer = (MetalTextureContainer *)encodeinfo->exposure_texture;
+                    exposureTex = exposureContainer->activeTexture->handle;
+                    METAL_INTERNAL_TrackTexture(metalCommandBuffer, exposureContainer->activeTexture);
+                }
+
+                if (renderer->debugMode) {
+                    if ((colorTex.usage & temporal.colorTextureUsage) != temporal.colorTextureUsage) {
+                        SET_STRING_ERROR_AND_RETURN("MetalFX temporal color_texture lacks required MTLTextureUsage bits", false);
+                    }
+                    if ((depthTex.usage & temporal.depthTextureUsage) != temporal.depthTextureUsage) {
+                        SET_STRING_ERROR_AND_RETURN("MetalFX temporal depth_texture lacks required MTLTextureUsage bits", false);
+                    }
+                    if ((motionTex.usage & temporal.motionTextureUsage) != temporal.motionTextureUsage) {
+                        SET_STRING_ERROR_AND_RETURN("MetalFX temporal motion_texture lacks required MTLTextureUsage bits", false);
+                    }
+                    if ((outputTex.usage & temporal.outputTextureUsage) != temporal.outputTextureUsage) {
+                        SET_STRING_ERROR_AND_RETURN("MetalFX temporal output_texture lacks required MTLTextureUsage bits (include COLOR_TARGET | SAMPLER | COMPUTE_STORAGE_WRITE)", false);
+                    }
+                }
+
+                temporal.colorTexture = colorTex;
+                temporal.depthTexture = depthTex;
+                temporal.motionTexture = motionTex;
+                temporal.outputTexture = outputTex;
+                if (@available(macOS 14.4, iOS 17.4, *)) {
+                    if (metalScaler->reactiveMaskEnabled) {
+                        temporal.reactiveMaskTexture = reactiveTex;
+                    }
+                }
+                if (!metalScaler->header.enable_auto_exposure) {
+                    temporal.exposureTexture = exposureTex;
+                }
+                temporal.inputContentWidth = contentWidth;
+                temporal.inputContentHeight = contentHeight;
+                temporal.jitterOffsetX = encodeinfo->jitter_offset_x;
+                temporal.jitterOffsetY = encodeinfo->jitter_offset_y;
+                temporal.motionVectorScaleX = encodeinfo->motion_vector_scale_x;
+                temporal.motionVectorScaleY = encodeinfo->motion_vector_scale_y;
+                temporal.preExposure = encodeinfo->pre_exposure > 0.0f ? encodeinfo->pre_exposure : 1.0f;
+                temporal.depthReversed = encodeinfo->depth_reversed ? YES : NO;
+                temporal.reset = encodeinfo->reset ? YES : NO;
+                [temporal encodeToCommandBuffer:metalCommandBuffer->handle];
+                return true;
+            }
+#endif
+        }
+#endif
+        (void)renderer;
+        (void)metalScaler;
+        (void)encodeinfo;
+        SET_STRING_ERROR_AND_RETURN("MetalFX scaler is not available on this platform or OS version", false);
+    }
 }
 
 // Fences
@@ -7718,6 +8060,52 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
             renderer->supportsRayTracing ? (Sint64)renderer->rtScratchAlignment : 0);
+#ifdef SDL_GPU_METAL_HAS_METALFX
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            if ([MTLFXSpatialScalerDescriptor class] != Nil &&
+                [MTLFXSpatialScalerDescriptor supportsDevice:renderer->device]) {
+                renderer->supportsSpatialScaler = true;
+            }
+#if !(defined(TARGET_OS_VISION) && TARGET_OS_VISION)
+            if ([MTLFXTemporalScalerDescriptor class] != Nil &&
+                [MTLFXTemporalScalerDescriptor supportsDevice:renderer->device]) {
+                renderer->supportsTemporalScaler = true;
+                if (@available(macOS 14.0, iOS 17.0, *)) {
+                    renderer->temporalScalerMinScale =
+                        [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:renderer->device];
+                    renderer->temporalScalerMaxScale =
+                        [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:renderer->device];
+                } else {
+                    renderer->temporalScalerMinScale = 0.5f;
+                    renderer->temporalScalerMaxScale = 1.0f;
+                }
+                if (@available(macOS 14.4, iOS 17.4, *)) {
+                    renderer->supportsTemporalScalerReactiveMask = true;
+                }
+            }
+#endif
+        }
+#endif
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_SPATIAL_SCALER_BOOLEAN,
+            renderer->supportsSpatialScaler);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_BOOLEAN,
+            renderer->supportsTemporalScaler);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_REACTIVE_MASK_BOOLEAN,
+            renderer->supportsTemporalScalerReactiveMask);
+        SDL_SetFloatProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MIN_SCALE_FLOAT,
+            renderer->temporalScalerMinScale);
+        SDL_SetFloatProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MAX_SCALE_FLOAT,
+            renderer->temporalScalerMaxScale);
         SDL_SetPointerProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER,

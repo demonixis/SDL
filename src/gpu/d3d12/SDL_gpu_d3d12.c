@@ -10024,6 +10024,36 @@ static void D3D12_BindComputeAccelerationStructures(
     d3d12CommandBuffer->needComputeAccelerationStructureBind = true;
 }
 
+static SDL_GPUScaler *D3D12_CreateScaler(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUScalerCreateInfo *createinfo)
+{
+    (void)driverData;
+    (void)createinfo;
+    SDL_SetError("GPU scaler is not supported on the Direct3D 12 backend");
+    return NULL;
+}
+
+static void D3D12_ReleaseScaler(
+    SDL_GPURenderer *driverData,
+    SDL_GPUScaler *scaler)
+{
+    (void)driverData;
+    (void)scaler;
+}
+
+static bool D3D12_EncodeScaler(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUScaler *scaler,
+    const SDL_GPUScalerEncodeInfo *encodeinfo)
+{
+    (void)commandBuffer;
+    (void)scaler;
+    (void)encodeinfo;
+    SDL_SetError("GPU scaler is not supported on the Direct3D 12 backend");
+    return false;
+}
+
 static bool D3D12_WaitForSwapchain(
     SDL_GPURenderer *driverData,
     SDL_Window *window)
@@ -12709,6 +12739,26 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
             renderer->supportsRayTracing ? 256 : 0);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_SPATIAL_SCALER_BOOLEAN,
+            false);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_BOOLEAN,
+            false);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_REACTIVE_MASK_BOOLEAN,
+            false);
+        SDL_SetFloatProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MIN_SCALE_FLOAT,
+            0.0f);
+        SDL_SetFloatProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MAX_SCALE_FLOAT,
+            0.0f);
     }
 
     // Create indirect command signatures
