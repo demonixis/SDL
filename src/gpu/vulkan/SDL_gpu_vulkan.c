@@ -473,6 +473,14 @@ typedef struct VulkanTimestampQueryPool
     SDL_AtomicInt referenceCount;
 } VulkanTimestampQueryPool;
 
+typedef struct VulkanResourceTable
+{
+    ResourceTableCommonHeader header;
+    VkDescriptorPool descriptorPool;
+    VkDescriptorSet descriptorSet;
+    SDL_AtomicInt referenceCount;
+} VulkanResourceTable;
+
 typedef struct VulkanFenceHandle
 {
     VkFence fence;
@@ -613,6 +621,7 @@ typedef struct VulkanShader
     Uint32 numStorageTextures;
     Uint32 numStorageBuffers;
     Uint32 numUniformBuffers;
+    bool usesResourceTable;
     SDL_AtomicInt referenceCount;
 } VulkanShader;
 
@@ -863,6 +872,7 @@ typedef struct GraphicsPipelineResourceLayoutHashTableKey
     Uint32 fragmentSubsampledSamplerMask;
     Uint32 fragmentSubsampledNearestMask;
     Uint32 fragmentSubsampledCoarseMask;
+    bool usesResourceTable;
 } GraphicsPipelineResourceLayoutHashTableKey;
 
 typedef struct VulkanGraphicsPipelineResourceLayout
@@ -875,8 +885,10 @@ typedef struct VulkanGraphicsPipelineResourceLayout
      * 1: vertex uniform buffers
      * 2: fragment resources
      * 3: fragment uniform buffers
+     * 4: optional bindless resource table
      */
     DescriptorSetLayout *descriptorSetLayouts[4];
+    bool usesResourceTable;
 
     Uint32 vertexSamplerCount;
     Uint32 vertexStorageTextureCount;
@@ -915,6 +927,7 @@ typedef struct ComputePipelineResourceLayoutHashTableKey
     Uint32 subsampledSamplerMask;
     Uint32 subsampledNearestMask;
     Uint32 subsampledCoarseMask;
+    bool usesResourceTable;
 } ComputePipelineResourceLayoutHashTableKey;
 
 typedef struct VulkanComputePipelineResourceLayout
@@ -926,8 +939,11 @@ typedef struct VulkanComputePipelineResourceLayout
      * 0: samplers, then read-only textures, then read-only buffers
      * 1: write-only textures, then write-only buffers
      * 2: uniform buffers
+     * 3: empty padding set (when usesResourceTable)
+     * 4: optional bindless resource table
      */
     DescriptorSetLayout *descriptorSetLayouts[3];
+    bool usesResourceTable;
 
     Uint32 numSamplers;
     Uint32 numReadonlyStorageTextures;
@@ -1155,6 +1171,15 @@ typedef struct VulkanCommandBuffer
     Sint32 usedTimestampQueryPoolCount;
     Sint32 usedTimestampQueryPoolCapacity;
 
+    VulkanResourceTable **usedResourceTables;
+    Sint32 usedResourceTableCount;
+    Sint32 usedResourceTableCapacity;
+
+    VulkanResourceTable *boundRenderResourceTable;
+    VulkanResourceTable *boundComputeResourceTable;
+    bool needBindRenderResourceTable;
+    bool needBindComputeResourceTable;
+
     VulkanGraphicsPipeline **usedGraphicsPipelines;
     Sint32 usedGraphicsPipelineCount;
     Sint32 usedGraphicsPipelineCapacity;
@@ -1193,6 +1218,7 @@ typedef struct VulkanFeatures
 {
     Uint32 desiredApiVersion;
     bool requestFoveation;
+    bool requestBindless;
     VkPhysicalDeviceFeatures desiredVulkan10DeviceFeatures;
     VkPhysicalDeviceVulkan11Features desiredVulkan11DeviceFeatures;
     VkPhysicalDeviceVulkan12Features desiredVulkan12DeviceFeatures;
@@ -1330,6 +1356,16 @@ struct VulkanRenderer
     VulkanTimestampQueryPool **timestampQueryPoolsToDestroy;
     Uint32 timestampQueryPoolsToDestroyCount;
     Uint32 timestampQueryPoolsToDestroyCapacity;
+
+    VulkanResourceTable **resourceTablesToDestroy;
+    Uint32 resourceTablesToDestroyCount;
+    Uint32 resourceTablesToDestroyCapacity;
+
+    bool supportsBindless;
+    Uint32 bindlessMaxTextures;
+    Uint32 bindlessMaxSamplers;
+    Uint32 bindlessMaxBuffers;
+    VkDescriptorSetLayout bindlessDescriptorSetLayout;
 
     VulkanGraphicsPipeline **graphicsPipelinesToDestroy;
     Uint32 graphicsPipelinesToDestroyCount;
@@ -2735,6 +2771,35 @@ static void VULKAN_INTERNAL_TrackTimestampQueryPool(
         pool->referenceCount);
 }
 
+static void VULKAN_INTERNAL_TrackResourceTable(
+    VulkanCommandBuffer *commandBuffer,
+    VulkanResourceTable *table)
+{
+    TRACK_RESOURCE(
+        table,
+        VulkanResourceTable *,
+        usedResourceTables,
+        usedResourceTableCount,
+        usedResourceTableCapacity,
+        table->referenceCount);
+}
+
+static void VULKAN_INTERNAL_DestroyResourceTable(
+    VulkanRenderer *renderer,
+    VulkanResourceTable *table)
+{
+    if (table == NULL) {
+        return;
+    }
+    if (table->descriptorPool != VK_NULL_HANDLE) {
+        renderer->vkDestroyDescriptorPool(
+            renderer->logicalDevice,
+            table->descriptorPool,
+            NULL);
+    }
+    SDL_free(table);
+}
+
 static void VULKAN_INTERNAL_BeginPassTimestamps(
     VulkanRenderer *renderer,
     VulkanCommandBuffer *commandBuffer)
@@ -3549,6 +3614,7 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
         SDL_free(commandBuffer->texturesUsedInPendingTransfers);
         SDL_free(commandBuffer->usedSamplers);
         SDL_free(commandBuffer->usedTimestampQueryPools);
+        SDL_free(commandBuffer->usedResourceTables);
         SDL_free(commandBuffer->usedGraphicsPipelines);
         SDL_free(commandBuffer->usedComputePipelines);
         SDL_free(commandBuffer->usedFramebuffers);
@@ -4460,6 +4526,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     key.fragmentSubsampledSamplerMask = fragmentSubsampledSamplerMask;
     key.fragmentSubsampledNearestMask = fragmentSubsampledNearestMask;
     key.fragmentSubsampledCoarseMask = fragmentSubsampledCoarseMask;
+    key.usesResourceTable = (vertexShader->usesResourceTable || fragmentShader->usesResourceTable);
 
     SDL_LockMutex(renderer->graphicsPipelineLayoutFetchLock);
 
@@ -4472,7 +4539,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     }
 
     VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo;
-    VkDescriptorSetLayout descriptorSetLayouts[4];
+    VkDescriptorSetLayout descriptorSetLayouts[5];
     VkResult vulkanResult;
 
     pipelineResourceLayout = SDL_calloc(1, sizeof(VulkanGraphicsPipelineResourceLayout));
@@ -4542,6 +4609,12 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     descriptorSetLayouts[1] = pipelineResourceLayout->descriptorSetLayouts[1]->descriptorSetLayout;
     descriptorSetLayouts[2] = pipelineResourceLayout->descriptorSetLayouts[2]->descriptorSetLayout;
     descriptorSetLayouts[3] = pipelineResourceLayout->descriptorSetLayouts[3]->descriptorSetLayout;
+    pipelineResourceLayout->usesResourceTable = key.usesResourceTable;
+    Uint32 setLayoutCount = 4;
+    if (key.usesResourceTable) {
+        descriptorSetLayouts[4] = renderer->bindlessDescriptorSetLayout;
+        setLayoutCount = 5;
+    }
 
     pipelineResourceLayout->vertexSamplerCount = vertexShader->numSamplers;
     pipelineResourceLayout->vertexStorageTextureCount = vertexShader->numStorageTextures;
@@ -4558,7 +4631,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     pipelineLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutCreateInfo.pNext = NULL;
     pipelineLayoutCreateInfo.flags = 0;
-    pipelineLayoutCreateInfo.setLayoutCount = 4;
+    pipelineLayoutCreateInfo.setLayoutCount = setLayoutCount;
     pipelineLayoutCreateInfo.pSetLayouts = descriptorSetLayouts;
     pipelineLayoutCreateInfo.pushConstantRangeCount = 0;
     pipelineLayoutCreateInfo.pPushConstantRanges = NULL;
@@ -4607,6 +4680,10 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     key.subsampledSamplerMask = subsampledSamplerMask;
     key.subsampledNearestMask = subsampledNearestMask;
     key.subsampledCoarseMask = subsampledCoarseMask;
+    key.usesResourceTable = SDL_GetBooleanProperty(
+        createinfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN,
+        false);
 
     SDL_LockMutex(renderer->computePipelineLayoutFetchLock);
 
@@ -4618,7 +4695,7 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
         return pipelineResourceLayout;
     }
 
-    VkDescriptorSetLayout descriptorSetLayouts[3];
+    VkDescriptorSetLayout descriptorSetLayouts[5];
     VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo;
     VkResult vulkanResult;
 
@@ -4674,6 +4751,22 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     descriptorSetLayouts[0] = pipelineResourceLayout->descriptorSetLayouts[0]->descriptorSetLayout;
     descriptorSetLayouts[1] = pipelineResourceLayout->descriptorSetLayouts[1]->descriptorSetLayout;
     descriptorSetLayouts[2] = pipelineResourceLayout->descriptorSetLayouts[2]->descriptorSetLayout;
+    pipelineResourceLayout->usesResourceTable = key.usesResourceTable;
+    Uint32 computeSetLayoutCount = 3;
+    if (key.usesResourceTable) {
+        DescriptorSetLayout *emptyLayout = VULKAN_INTERNAL_FetchDescriptorSetLayout(
+            renderer,
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            0, 0, 0, 0, 0, 0, 0, 0, 0);
+        if (!emptyLayout) {
+            SDL_free(pipelineResourceLayout);
+            SDL_UnlockMutex(renderer->computePipelineLayoutFetchLock);
+            return NULL;
+        }
+        descriptorSetLayouts[3] = emptyLayout->descriptorSetLayout;
+        descriptorSetLayouts[4] = renderer->bindlessDescriptorSetLayout;
+        computeSetLayoutCount = 5;
+    }
 
     pipelineResourceLayout->numSamplers = createinfo->num_samplers;
     pipelineResourceLayout->numReadonlyStorageTextures = createinfo->num_readonly_storage_textures;
@@ -4687,7 +4780,7 @@ static VulkanComputePipelineResourceLayout *VULKAN_INTERNAL_FetchComputePipeline
     pipelineLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutCreateInfo.pNext = NULL;
     pipelineLayoutCreateInfo.flags = 0;
-    pipelineLayoutCreateInfo.setLayoutCount = 3;
+    pipelineLayoutCreateInfo.setLayoutCount = computeSetLayoutCount;
     pipelineLayoutCreateInfo.pSetLayouts = descriptorSetLayouts;
     pipelineLayoutCreateInfo.pushConstantRangeCount = 0;
     pipelineLayoutCreateInfo.pPushConstantRanges = NULL;
@@ -5623,6 +5716,11 @@ static void VULKAN_DestroyDevice(
     SDL_DestroyHashTable(renderer->computePipelineResourceLayoutHashTable);
     SDL_DestroyHashTable(renderer->descriptorSetLayoutHashTable);
 
+    if (renderer->bindlessDescriptorSetLayout != VK_NULL_HANDLE) {
+        renderer->vkDestroyDescriptorSetLayout(renderer->logicalDevice, renderer->bindlessDescriptorSetLayout, NULL);
+        renderer->bindlessDescriptorSetLayout = VK_NULL_HANDLE;
+    }
+
     for (Uint32 i = 0; i < SDL_arraysize(renderer->subsampledSamplers); i += 1) {
         if (renderer->subsampledSamplers[i] != VK_NULL_HANDLE) {
             renderer->vkDestroySampler(renderer->logicalDevice, renderer->subsampledSamplers[i], NULL);
@@ -5660,6 +5758,7 @@ static void VULKAN_DestroyDevice(
     SDL_free(renderer->shadersToDestroy);
     SDL_free(renderer->samplersToDestroy);
     SDL_free(renderer->timestampQueryPoolsToDestroy);
+    SDL_free(renderer->resourceTablesToDestroy);
     SDL_free(renderer->framebuffersToDestroy);
     SDL_free(renderer->allocationsToDefrag);
 
@@ -5854,14 +5953,18 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
     Uint32 imageInfoCount = 0;
     Uint32 dynamicOffsetCount = 0;
 
+    const bool needUpdate03 =
+        commandBuffer->needNewVertexResourceDescriptorSet ||
+        commandBuffer->needNewVertexUniformDescriptorSet ||
+        commandBuffer->needNewVertexUniformOffsets ||
+        commandBuffer->needNewFragmentResourceDescriptorSet ||
+        commandBuffer->needNewFragmentUniformDescriptorSet ||
+        commandBuffer->needNewFragmentUniformOffsets;
+
     if (
         !commandBuffer->needVertexBufferBind &&
-        !commandBuffer->needNewVertexResourceDescriptorSet &&
-        !commandBuffer->needNewVertexUniformDescriptorSet &&
-        !commandBuffer->needNewVertexUniformOffsets &&
-        !commandBuffer->needNewFragmentResourceDescriptorSet &&
-        !commandBuffer->needNewFragmentUniformDescriptorSet &&
-        !commandBuffer->needNewFragmentUniformOffsets
+        !needUpdate03 &&
+        !commandBuffer->needBindRenderResourceTable
     ) {
         return;
     }
@@ -6117,31 +6220,51 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
         dynamicOffsetCount += 1;
     }
 
-    renderer->vkUpdateDescriptorSets(
-        renderer->logicalDevice,
-        writeCount,
-        writeDescriptorSets,
-        0,
-        NULL);
+    if (writeCount > 0) {
+        renderer->vkUpdateDescriptorSets(
+            renderer->logicalDevice,
+            writeCount,
+            writeDescriptorSets,
+            0,
+            NULL);
+    }
 
-    VkDescriptorSet sets[4];
-    sets[0] = commandBuffer->vertexResourceDescriptorSet;
-    sets[1] = commandBuffer->vertexUniformDescriptorSet;
-    sets[2] = commandBuffer->fragmentResourceDescriptorSet;
-    sets[3] = commandBuffer->fragmentUniformDescriptorSet;
+    if (needUpdate03) {
+        VkDescriptorSet sets[4];
+        sets[0] = commandBuffer->vertexResourceDescriptorSet;
+        sets[1] = commandBuffer->vertexUniformDescriptorSet;
+        sets[2] = commandBuffer->fragmentResourceDescriptorSet;
+        sets[3] = commandBuffer->fragmentUniformDescriptorSet;
 
-    renderer->vkCmdBindDescriptorSets(
-        commandBuffer->commandBuffer,
-        VK_PIPELINE_BIND_POINT_GRAPHICS,
-        resourceLayout->pipelineLayout,
-        0,
-        4,
-        sets,
-        dynamicOffsetCount,
-        dynamicOffsets);
+        renderer->vkCmdBindDescriptorSets(
+            commandBuffer->commandBuffer,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            resourceLayout->pipelineLayout,
+            0,
+            4,
+            sets,
+            dynamicOffsetCount,
+            dynamicOffsets);
 
-    commandBuffer->needNewVertexUniformOffsets = false;
-    commandBuffer->needNewFragmentUniformOffsets = false;
+        commandBuffer->needNewVertexUniformOffsets = false;
+        commandBuffer->needNewFragmentUniformOffsets = false;
+    }
+
+    if (resourceLayout->usesResourceTable &&
+        commandBuffer->boundRenderResourceTable != NULL &&
+        commandBuffer->needBindRenderResourceTable) {
+        VULKAN_INTERNAL_TrackResourceTable(commandBuffer, commandBuffer->boundRenderResourceTable);
+        renderer->vkCmdBindDescriptorSets(
+            commandBuffer->commandBuffer,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            resourceLayout->pipelineLayout,
+            4,
+            1,
+            &commandBuffer->boundRenderResourceTable->descriptorSet,
+            0,
+            NULL);
+        commandBuffer->needBindRenderResourceTable = false;
+    }
 }
 
 static void VULKAN_DrawIndexedPrimitives(
@@ -7933,6 +8056,10 @@ static SDL_GPUShader *VULKAN_CreateShader(
     vulkanShader->numStorageTextures = createinfo->num_storage_textures;
     vulkanShader->numStorageBuffers = createinfo->num_storage_buffers;
     vulkanShader->numUniformBuffers = createinfo->num_uniform_buffers;
+    vulkanShader->usesResourceTable = SDL_GetBooleanProperty(
+        createinfo->props,
+        SDL_PROP_GPU_SHADER_CREATE_USE_RESOURCE_TABLE_BOOLEAN,
+        false);
 
     SDL_SetAtomicInt(&vulkanShader->referenceCount, 0);
 
@@ -9566,6 +9693,9 @@ static bool VULKAN_INTERNAL_BeginRenderPass(
         vulkanCommandBuffer,
         0);
 
+    vulkanCommandBuffer->boundRenderResourceTable = NULL;
+    vulkanCommandBuffer->needBindRenderResourceTable = false;
+
     return true;
 }
 
@@ -9640,6 +9770,7 @@ static void VULKAN_BindGraphicsPipeline(
     vulkanCommandBuffer->needNewFragmentUniformDescriptorSet = true;
     vulkanCommandBuffer->needNewVertexUniformOffsets = true;
     vulkanCommandBuffer->needNewFragmentUniformOffsets = true;
+    vulkanCommandBuffer->needBindRenderResourceTable = (vulkanCommandBuffer->boundRenderResourceTable != NULL);
 }
 
 static void VULKAN_BindVertexBuffers(
@@ -9872,6 +10003,9 @@ static void VULKAN_BeginComputePass(
             vulkanCommandBuffer,
             buffer);
     }
+
+    vulkanCommandBuffer->boundComputeResourceTable = NULL;
+    vulkanCommandBuffer->needBindComputeResourceTable = false;
 }
 
 static void VULKAN_BindComputePipeline(
@@ -9903,6 +10037,7 @@ static void VULKAN_BindComputePipeline(
     vulkanCommandBuffer->needNewComputeReadWriteDescriptorSet = true;
     vulkanCommandBuffer->needNewComputeReadOnlyDescriptorSet = true;
     vulkanCommandBuffer->needNewComputeUniformDescriptorSet = true;
+    vulkanCommandBuffer->needBindComputeResourceTable = (vulkanCommandBuffer->boundComputeResourceTable != NULL);
     vulkanCommandBuffer->needNewComputeUniformOffsets = true;
 }
 
@@ -10055,11 +10190,15 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
     Uint32 imageInfoCount = 0;
     Uint32 dynamicOffsetCount = 0;
 
+    const bool needUpdate02 =
+        commandBuffer->needNewComputeReadOnlyDescriptorSet ||
+        commandBuffer->needNewComputeReadWriteDescriptorSet ||
+        commandBuffer->needNewComputeUniformDescriptorSet ||
+        commandBuffer->needNewComputeUniformOffsets;
+
     if (
-        !commandBuffer->needNewComputeReadOnlyDescriptorSet &&
-        !commandBuffer->needNewComputeReadWriteDescriptorSet &&
-        !commandBuffer->needNewComputeUniformDescriptorSet &&
-        !commandBuffer->needNewComputeUniformOffsets
+        !needUpdate02 &&
+        !commandBuffer->needBindComputeResourceTable
     ) {
         return;
     }
@@ -10243,29 +10382,49 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
         dynamicOffsetCount += 1;
     }
 
-    renderer->vkUpdateDescriptorSets(
-        renderer->logicalDevice,
-        writeCount,
-        writeDescriptorSets,
-        0,
-        NULL);
+    if (writeCount > 0) {
+        renderer->vkUpdateDescriptorSets(
+            renderer->logicalDevice,
+            writeCount,
+            writeDescriptorSets,
+            0,
+            NULL);
+    }
 
-    VkDescriptorSet sets[3];
-    sets[0] = commandBuffer->computeReadOnlyDescriptorSet;
-    sets[1] = commandBuffer->computeReadWriteDescriptorSet;
-    sets[2] = commandBuffer->computeUniformDescriptorSet;
+    if (needUpdate02) {
+        VkDescriptorSet sets[3];
+        sets[0] = commandBuffer->computeReadOnlyDescriptorSet;
+        sets[1] = commandBuffer->computeReadWriteDescriptorSet;
+        sets[2] = commandBuffer->computeUniformDescriptorSet;
 
-    renderer->vkCmdBindDescriptorSets(
-        commandBuffer->commandBuffer,
-        VK_PIPELINE_BIND_POINT_COMPUTE,
-        resourceLayout->pipelineLayout,
-        0,
-        3,
-        sets,
-        dynamicOffsetCount,
-        dynamicOffsets);
+        renderer->vkCmdBindDescriptorSets(
+            commandBuffer->commandBuffer,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            resourceLayout->pipelineLayout,
+            0,
+            3,
+            sets,
+            dynamicOffsetCount,
+            dynamicOffsets);
 
-    commandBuffer->needNewComputeUniformOffsets = false;
+        commandBuffer->needNewComputeUniformOffsets = false;
+    }
+
+    if (resourceLayout->usesResourceTable &&
+        commandBuffer->boundComputeResourceTable != NULL &&
+        commandBuffer->needBindComputeResourceTable) {
+        VULKAN_INTERNAL_TrackResourceTable(commandBuffer, commandBuffer->boundComputeResourceTable);
+        renderer->vkCmdBindDescriptorSets(
+            commandBuffer->commandBuffer,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            resourceLayout->pipelineLayout,
+            4,
+            1,
+            &commandBuffer->boundComputeResourceTable->descriptorSet,
+            0,
+            NULL);
+        commandBuffer->needBindComputeResourceTable = false;
+    }
 }
 
 static void VULKAN_DispatchCompute(
@@ -11674,6 +11833,250 @@ static bool VULKAN_GetTimestampQueryResultsNS(
     return true;
 }
 
+static SDL_GPUResourceTable *VULKAN_CreateResourceTable(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUResourceTableCreateInfo *createinfo)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    if (!renderer->supportsBindless || renderer->bindlessDescriptorSetLayout == VK_NULL_HANDLE) {
+        SET_STRING_ERROR_AND_RETURN("Bindless resource tables are not supported by this Vulkan device", NULL);
+    }
+
+    VulkanResourceTable *table = (VulkanResourceTable *)SDL_calloc(1, sizeof(VulkanResourceTable));
+    if (table == NULL) {
+        return NULL;
+    }
+    table->header.max_textures = createinfo->max_textures;
+    table->header.max_samplers = createinfo->max_samplers;
+    table->header.max_storage_buffers = createinfo->max_storage_buffers;
+    SDL_SetAtomicInt(&table->referenceCount, 0);
+
+    VkDescriptorPoolSize poolSizes[3];
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    poolSizes[0].descriptorCount = renderer->bindlessMaxTextures;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+    poolSizes[1].descriptorCount = renderer->bindlessMaxSamplers;
+    poolSizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    poolSizes[2].descriptorCount = renderer->bindlessMaxBuffers;
+
+    VkDescriptorPoolCreateInfo poolInfo;
+    SDL_zero(poolInfo);
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    poolInfo.maxSets = 1;
+    poolInfo.poolSizeCount = 3;
+    poolInfo.pPoolSizes = poolSizes;
+
+    VkResult vulkanResult = renderer->vkCreateDescriptorPool(
+        renderer->logicalDevice,
+        &poolInfo,
+        NULL,
+        &table->descriptorPool);
+    if (vulkanResult != VK_SUCCESS) {
+        SDL_free(table);
+        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateDescriptorPool, NULL);
+    }
+
+    VkDescriptorSetAllocateInfo allocInfo;
+    SDL_zero(allocInfo);
+    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocInfo.descriptorPool = table->descriptorPool;
+    allocInfo.descriptorSetCount = 1;
+    allocInfo.pSetLayouts = &renderer->bindlessDescriptorSetLayout;
+
+    vulkanResult = renderer->vkAllocateDescriptorSets(
+        renderer->logicalDevice,
+        &allocInfo,
+        &table->descriptorSet);
+    if (vulkanResult != VK_SUCCESS) {
+        VULKAN_INTERNAL_DestroyResourceTable(renderer, table);
+        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkAllocateDescriptorSets, NULL);
+    }
+
+    return (SDL_GPUResourceTable *)table;
+}
+
+static void VULKAN_ReleaseResourceTable(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanResourceTable *table = (VulkanResourceTable *)resourceTable;
+
+    SDL_LockMutex(renderer->disposeLock);
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->resourceTablesToDestroy,
+        VulkanResourceTable *,
+        renderer->resourceTablesToDestroyCount + 1,
+        renderer->resourceTablesToDestroyCapacity,
+        renderer->resourceTablesToDestroyCapacity ? renderer->resourceTablesToDestroyCapacity * 2 : 4);
+    renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount] = table;
+    renderer->resourceTablesToDestroyCount += 1;
+    SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static bool VULKAN_UpdateResourceTableTextures(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUTexture *const *textures,
+    Uint32 count)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanResourceTable *table = (VulkanResourceTable *)resourceTable;
+
+    VkWriteDescriptorSet *writes = (VkWriteDescriptorSet *)SDL_malloc(sizeof(VkWriteDescriptorSet) * count);
+    VkDescriptorImageInfo *infos = (VkDescriptorImageInfo *)SDL_malloc(sizeof(VkDescriptorImageInfo) * count);
+    if (!writes || !infos) {
+        SDL_free(writes);
+        SDL_free(infos);
+        return false;
+    }
+
+    Uint32 writeCount = 0;
+    for (Uint32 i = 0; i < count; i += 1) {
+        if (textures[i] == NULL) {
+            continue;
+        }
+        VulkanTextureContainer *container = (VulkanTextureContainer *)textures[i];
+        infos[writeCount].sampler = VK_NULL_HANDLE;
+        infos[writeCount].imageView = container->activeTexture->fullView;
+        infos[writeCount].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        SDL_zero(writes[writeCount]);
+        writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[writeCount].dstSet = table->descriptorSet;
+        writes[writeCount].dstBinding = 0;
+        writes[writeCount].dstArrayElement = firstSlot + i;
+        writes[writeCount].descriptorCount = 1;
+        writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[writeCount].pImageInfo = &infos[writeCount];
+        writeCount += 1;
+    }
+
+    if (writeCount > 0) {
+        renderer->vkUpdateDescriptorSets(renderer->logicalDevice, writeCount, writes, 0, NULL);
+    }
+
+    SDL_free(writes);
+    SDL_free(infos);
+    return true;
+}
+
+static bool VULKAN_UpdateResourceTableSamplers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUSampler *const *samplers,
+    Uint32 count)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanResourceTable *table = (VulkanResourceTable *)resourceTable;
+
+    VkWriteDescriptorSet *writes = (VkWriteDescriptorSet *)SDL_malloc(sizeof(VkWriteDescriptorSet) * count);
+    VkDescriptorImageInfo *infos = (VkDescriptorImageInfo *)SDL_malloc(sizeof(VkDescriptorImageInfo) * count);
+    if (!writes || !infos) {
+        SDL_free(writes);
+        SDL_free(infos);
+        return false;
+    }
+
+    Uint32 writeCount = 0;
+    for (Uint32 i = 0; i < count; i += 1) {
+        if (samplers[i] == NULL) {
+            continue;
+        }
+        VulkanSampler *sampler = (VulkanSampler *)samplers[i];
+        infos[writeCount].sampler = sampler->sampler;
+        infos[writeCount].imageView = VK_NULL_HANDLE;
+        infos[writeCount].imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        SDL_zero(writes[writeCount]);
+        writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[writeCount].dstSet = table->descriptorSet;
+        writes[writeCount].dstBinding = 1;
+        writes[writeCount].dstArrayElement = firstSlot + i;
+        writes[writeCount].descriptorCount = 1;
+        writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        writes[writeCount].pImageInfo = &infos[writeCount];
+        writeCount += 1;
+    }
+
+    if (writeCount > 0) {
+        renderer->vkUpdateDescriptorSets(renderer->logicalDevice, writeCount, writes, 0, NULL);
+    }
+
+    SDL_free(writes);
+    SDL_free(infos);
+    return true;
+}
+
+static bool VULKAN_UpdateResourceTableStorageBuffers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUBuffer *const *buffers,
+    Uint32 count)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanResourceTable *table = (VulkanResourceTable *)resourceTable;
+
+    VkWriteDescriptorSet *writes = (VkWriteDescriptorSet *)SDL_malloc(sizeof(VkWriteDescriptorSet) * count);
+    VkDescriptorBufferInfo *infos = (VkDescriptorBufferInfo *)SDL_malloc(sizeof(VkDescriptorBufferInfo) * count);
+    if (!writes || !infos) {
+        SDL_free(writes);
+        SDL_free(infos);
+        return false;
+    }
+
+    Uint32 writeCount = 0;
+    for (Uint32 i = 0; i < count; i += 1) {
+        if (buffers[i] == NULL) {
+            continue;
+        }
+        VulkanBufferContainer *container = (VulkanBufferContainer *)buffers[i];
+        infos[writeCount].buffer = container->activeBuffer->buffer;
+        infos[writeCount].offset = 0;
+        infos[writeCount].range = VK_WHOLE_SIZE;
+
+        SDL_zero(writes[writeCount]);
+        writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[writeCount].dstSet = table->descriptorSet;
+        writes[writeCount].dstBinding = 2;
+        writes[writeCount].dstArrayElement = firstSlot + i;
+        writes[writeCount].descriptorCount = 1;
+        writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[writeCount].pBufferInfo = &infos[writeCount];
+        writeCount += 1;
+    }
+
+    if (writeCount > 0) {
+        renderer->vkUpdateDescriptorSets(renderer->logicalDevice, writeCount, writes, 0, NULL);
+    }
+
+    SDL_free(writes);
+    SDL_free(infos);
+    return true;
+}
+
+static void VULKAN_BindRenderPassResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *resourceTable)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    vulkanCommandBuffer->boundRenderResourceTable = (VulkanResourceTable *)resourceTable;
+    vulkanCommandBuffer->needBindRenderResourceTable = (resourceTable != NULL);
+}
+
+static void VULKAN_BindComputeResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *resourceTable)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    vulkanCommandBuffer->boundComputeResourceTable = (VulkanResourceTable *)resourceTable;
+    vulkanCommandBuffer->needBindComputeResourceTable = (resourceTable != NULL);
+}
+
 static void VULKAN_INTERNAL_ReturnFenceToPool(
     VulkanRenderer *renderer,
     VulkanFenceHandle *fenceHandle)
@@ -12474,6 +12877,18 @@ static void VULKAN_INTERNAL_PerformPendingDestroys(
         }
     }
 
+    for (Sint32 i = renderer->resourceTablesToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->resourceTablesToDestroy[i]->referenceCount) == 0) {
+            VULKAN_INTERNAL_DestroyResourceTable(
+                renderer,
+                renderer->resourceTablesToDestroy[i]);
+
+            renderer->resourceTablesToDestroy[i] =
+                renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount - 1];
+            renderer->resourceTablesToDestroyCount -= 1;
+        }
+    }
+
     for (Sint32 i = renderer->framebuffersToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->framebuffersToDestroy[i]->referenceCount) == 0) {
             VULKAN_INTERNAL_DestroyFramebuffer(
@@ -12552,6 +12967,14 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
         (void)SDL_AtomicDecRef(&commandBuffer->usedTimestampQueryPools[i]->referenceCount);
     }
     commandBuffer->usedTimestampQueryPoolCount = 0;
+    for (Sint32 i = 0; i < commandBuffer->usedResourceTableCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedResourceTables[i]->referenceCount);
+    }
+    commandBuffer->usedResourceTableCount = 0;
+    commandBuffer->boundRenderResourceTable = NULL;
+    commandBuffer->boundComputeResourceTable = NULL;
+    commandBuffer->needBindRenderResourceTable = false;
+    commandBuffer->needBindComputeResourceTable = false;
     commandBuffer->pendingTimestampPool = NULL;
     commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
     commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
@@ -13962,6 +14385,16 @@ static Uint8 VULKAN_INTERNAL_CreateInstance(VulkanRenderer *renderer, VulkanFeat
     appInfo.pEngineName = "SDLGPU";
     appInfo.engineVersion = SDL_VERSION;
     appInfo.apiVersion = SDL_max(features->desiredApiVersion, renderer->minimumVkVersion);
+    if (!features->usesCustomVulkanOptions && features->requestBindless && appInfo.apiVersion < VK_API_VERSION_1_2) {
+        PFN_vkEnumerateInstanceVersion enumerateVersion =
+            (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
+        if (enumerateVersion != NULL) {
+            Uint32 loaderVersion = VK_API_VERSION_1_0;
+            if (enumerateVersion(&loaderVersion) == VK_SUCCESS && loaderVersion >= VK_API_VERSION_1_2) {
+                appInfo.apiVersion = VK_API_VERSION_1_2;
+            }
+        }
+    }
 
     createFlags = 0;
 
@@ -14619,6 +15052,64 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     if (features->requestFoveation) {
         VULKAN_INTERNAL_QueryFoveation(renderer, version);
     }
+
+    renderer->supportsBindless = false;
+    renderer->bindlessMaxTextures = 0;
+    renderer->bindlessMaxSamplers = 0;
+    renderer->bindlessMaxBuffers = 0;
+    if (features->requestBindless &&
+        renderer->physicalDeviceProperties.properties.apiVersion >= VK_API_VERSION_1_2 &&
+        renderer->physicalDeviceProperties.properties.limits.maxBoundDescriptorSets >= 5) {
+        PFN_vkGetPhysicalDeviceFeatures2 getFeatures2 =
+            (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(renderer->instance, "vkGetPhysicalDeviceFeatures2");
+        PFN_vkGetPhysicalDeviceProperties2 getProperties2 =
+            (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(renderer->instance, "vkGetPhysicalDeviceProperties2");
+        if (getFeatures2 != NULL && getProperties2 != NULL) {
+            VkPhysicalDeviceDescriptorIndexingFeatures diFeatures;
+            VkPhysicalDeviceFeatures2 features2;
+            SDL_zero(diFeatures);
+            SDL_zero(features2);
+            diFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+            features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            features2.pNext = &diFeatures;
+            getFeatures2(renderer->physicalDevice, &features2);
+
+            VkPhysicalDeviceDescriptorIndexingProperties diProps;
+            VkPhysicalDeviceProperties2 props2;
+            SDL_zero(diProps);
+            SDL_zero(props2);
+            diProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &diProps;
+            getProperties2(renderer->physicalDevice, &props2);
+
+            if (diFeatures.descriptorBindingSampledImageUpdateAfterBind &&
+                diFeatures.descriptorBindingStorageBufferUpdateAfterBind &&
+                diFeatures.descriptorBindingPartiallyBound &&
+                diFeatures.runtimeDescriptorArray &&
+                diFeatures.shaderSampledImageArrayNonUniformIndexing &&
+                diFeatures.shaderStorageBufferArrayNonUniformIndexing) {
+                const Uint32 maxTex = SDL_min(
+                    16384u,
+                    SDL_min(diProps.maxDescriptorSetUpdateAfterBindSampledImages,
+                            diProps.maxPerStageDescriptorUpdateAfterBindSampledImages));
+                const Uint32 maxSmp = SDL_min(
+                    256u,
+                    SDL_min(diProps.maxDescriptorSetUpdateAfterBindSamplers,
+                            diProps.maxPerStageDescriptorUpdateAfterBindSamplers));
+                const Uint32 maxBuf = SDL_min(
+                    4096u,
+                    SDL_min(diProps.maxDescriptorSetUpdateAfterBindStorageBuffers,
+                            diProps.maxPerStageDescriptorUpdateAfterBindStorageBuffers));
+                if (maxTex >= 256 && maxSmp >= 16 && maxBuf >= 64) {
+                    renderer->supportsBindless = true;
+                    renderer->bindlessMaxTextures = maxTex;
+                    renderer->bindlessMaxSamplers = maxSmp;
+                    renderer->bindlessMaxBuffers = maxBuf;
+                }
+            }
+        }
+    }
     // creating the logical device
 
     deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -14668,6 +15159,15 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         VK_VERSION_MINOR(features->desiredApiVersion) >= 2;
     if (usesVulkan12Features && renderer->supports.KHR_draw_indirect_count) {
         features->desiredVulkan12DeviceFeatures.drawIndirectCount = VK_TRUE;
+    }
+    if (usesVulkan12Features && renderer->supportsBindless) {
+        features->desiredVulkan12DeviceFeatures.descriptorIndexing = VK_TRUE;
+        features->desiredVulkan12DeviceFeatures.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        features->desiredVulkan12DeviceFeatures.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+        features->desiredVulkan12DeviceFeatures.descriptorBindingPartiallyBound = VK_TRUE;
+        features->desiredVulkan12DeviceFeatures.runtimeDescriptorArray = VK_TRUE;
+        features->desiredVulkan12DeviceFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        features->desiredVulkan12DeviceFeatures.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
     }
     const bool coreDrawIndirectCount =
         usesVulkan12Features &&
@@ -14786,6 +15286,19 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
             stereoFeatures.pNext = (void *)deviceCreateInfo.pNext;
             deviceCreateInfo.pNext = &stereoFeatures;
         }
+    }
+
+    VkPhysicalDeviceDescriptorIndexingFeatures bindlessFeatures = { 0 };
+    if (renderer->supportsBindless && !usesVulkan12Features) {
+        bindlessFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        bindlessFeatures.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        bindlessFeatures.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+        bindlessFeatures.descriptorBindingPartiallyBound = VK_TRUE;
+        bindlessFeatures.runtimeDescriptorArray = VK_TRUE;
+        bindlessFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        bindlessFeatures.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+        bindlessFeatures.pNext = (void *)deviceCreateInfo.pNext;
+        deviceCreateInfo.pNext = &bindlessFeatures;
     }
 
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT densityFeatures = { 0 };
@@ -15009,6 +15522,10 @@ static bool VULKAN_INTERNAL_PrepareVulkan(
     } else {
         features->requestFoveation = true;
     }
+    features->requestBindless = SDL_GetBooleanProperty(
+        props,
+        SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN,
+        true);
 
     // Opt out device features (higher compatibility in exchange for reduced functionality)
     features->desiredVulkan10DeviceFeatures.samplerAnisotropy = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true) ? VK_TRUE : VK_FALSE;
@@ -16009,6 +16526,71 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
         true);
+    if (renderer->supportsBindless) {
+        VkDescriptorSetLayoutBinding bindings[3];
+        SDL_zeroa(bindings);
+        const VkShaderStageFlags allStages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[0].binding = 0;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        bindings[0].descriptorCount = renderer->bindlessMaxTextures;
+        bindings[0].stageFlags = allStages;
+        bindings[1].binding = 1;
+        bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        bindings[1].descriptorCount = renderer->bindlessMaxSamplers;
+        bindings[1].stageFlags = allStages;
+        bindings[2].binding = 2;
+        bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[2].descriptorCount = renderer->bindlessMaxBuffers;
+        bindings[2].stageFlags = allStages;
+
+        VkDescriptorBindingFlags bindingFlags[3] = {
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
+        };
+        VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo;
+        SDL_zero(flagsInfo);
+        flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        flagsInfo.bindingCount = 3;
+        flagsInfo.pBindingFlags = bindingFlags;
+
+        VkDescriptorSetLayoutCreateInfo layoutInfo;
+        SDL_zero(layoutInfo);
+        layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        layoutInfo.pNext = &flagsInfo;
+        layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        layoutInfo.bindingCount = 3;
+        layoutInfo.pBindings = bindings;
+
+        if (renderer->vkCreateDescriptorSetLayout(
+                renderer->logicalDevice,
+                &layoutInfo,
+                NULL,
+                &renderer->bindlessDescriptorSetLayout) != VK_SUCCESS) {
+            renderer->supportsBindless = false;
+            renderer->bindlessMaxTextures = 0;
+            renderer->bindlessMaxSamplers = 0;
+            renderer->bindlessMaxBuffers = 0;
+            renderer->bindlessDescriptorSetLayout = VK_NULL_HANDLE;
+        }
+    }
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_RESOURCES_BOOLEAN,
+        renderer->supportsBindless);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_TEXTURES_NUMBER,
+        (Sint64)renderer->bindlessMaxTextures);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_SAMPLERS_NUMBER,
+        (Sint64)renderer->bindlessMaxSamplers);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
+        (Sint64)renderer->bindlessMaxBuffers);
     VULKAN_INTERNAL_CreatePipelineCache(renderer, props);
 
     // FIXME: just move this into this function

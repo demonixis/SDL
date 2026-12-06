@@ -1357,6 +1357,13 @@ SDL3_0.0.0 {
     SDL_GetGPUMetalCommandBuffer;
     SDL_PresentGPUMetalDrawable;
     SDL_AddGPUMetalDrawablePresentCallback;
+    SDL_CreateGPUResourceTable;
+    SDL_ReleaseGPUResourceTable;
+    SDL_UpdateGPUResourceTableTextures;
+    SDL_UpdateGPUResourceTableSamplers;
+    SDL_UpdateGPUResourceTableStorageBuffers;
+    SDL_BindGPURenderPassResourceTable;
+    SDL_BindGPUComputeResourceTable;
     # extra symbols go here (don't modify this line)
   local: *;
 };

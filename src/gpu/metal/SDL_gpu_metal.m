@@ -40,6 +40,12 @@
 // Defines
 
 #define METAL_FIRST_VERTEX_BUFFER_SLOT 14
+#define METAL_BINDLESS_STORAGE_BUFFER_SLOT 28
+#define METAL_BINDLESS_SAMPLER_BUFFER_SLOT 29
+#define METAL_BINDLESS_TEXTURE_BUFFER_SLOT 30
+#define METAL_BINDLESS_MAX_TEXTURES 16384
+#define METAL_BINDLESS_MAX_SAMPLERS 256
+#define METAL_BINDLESS_MAX_BUFFERS 4096
 #define WINDOW_PROPERTY_DATA           "SDL.internal.gpu.metal.data"
 #define SDL_GPU_SHADERSTAGE_COMPUTE    2
 
@@ -511,6 +517,7 @@ typedef struct MetalShader
     Uint32 numUniformBuffers;
     Uint32 numStorageBuffers;
     Uint32 numStorageTextures;
+    bool usesResourceTable;
 } MetalShader;
 
 typedef struct MetalGraphicsPipeline
@@ -523,7 +530,24 @@ typedef struct MetalGraphicsPipeline
     SDL_GPUPrimitiveType primitiveType;
 
     id<MTLDepthStencilState> depth_stencil_state;
+    bool usesVertexResourceTable;
+    bool usesFragmentResourceTable;
 } MetalGraphicsPipeline;
+
+typedef struct MetalResourceTable
+{
+    ResourceTableCommonHeader header;
+    id<MTLBuffer> textureIdBuffer;
+    id<MTLBuffer> samplerIdBuffer;
+    id<MTLBuffer> storageBufferAddrBuffer;
+    void **retainedTextures;
+    void **retainedBuffers;
+    __unsafe_unretained id<MTLResource> *residentResources;
+    Uint32 residentResourceCount;
+    bool residencyDirty;
+    SDL_AtomicInt referenceCount;
+    SDL_Mutex *lock;
+} MetalResourceTable;
 
 typedef struct MetalComputePipeline
 {
@@ -678,6 +702,15 @@ typedef struct MetalCommandBuffer
     MetalTexture **usedTextures;
     Uint32 usedTextureCount;
     Uint32 usedTextureCapacity;
+
+    MetalResourceTable **usedResourceTables;
+    Uint32 usedResourceTableCount;
+    Uint32 usedResourceTableCapacity;
+
+    MetalResourceTable *boundRenderResourceTable;
+    MetalResourceTable *boundComputeResourceTable;
+    bool needBindRenderResourceTable;
+    bool needBindComputeResourceTable;
 } MetalCommandBuffer;
 
 typedef struct MetalSampler
@@ -708,6 +741,7 @@ struct MetalRenderer
     bool supportsMultiviewMSAA;
     Uint32 maxViewports;
     SDL_GPUFoveationCapabilities foveationCaps;
+    bool supportsBindless;
 
     bool debugMode;
     SDL_PropertiesID props;
@@ -746,6 +780,10 @@ struct MetalRenderer
     MetalTextureContainer **textureContainersToDestroy;
     Uint32 textureContainersToDestroyCount;
     Uint32 textureContainersToDestroyCapacity;
+
+    MetalResourceTable **resourceTablesToDestroy;
+    Uint32 resourceTablesToDestroyCount;
+    Uint32 resourceTablesToDestroyCapacity;
 
     // Blit
     SDL_GPUShader *blitVertexShader;
@@ -823,12 +861,14 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     // Release destroyed resource lists
     SDL_free(renderer->bufferContainersToDestroy);
     SDL_free(renderer->textureContainersToDestroy);
+    SDL_free(renderer->resourceTablesToDestroy);
 
     // Release command buffer infrastructure
     for (Uint32 i = 0; i < renderer->availableCommandBufferCount; i += 1) {
         MetalCommandBuffer *commandBuffer = renderer->availableCommandBuffers[i];
         SDL_free(commandBuffer->usedBuffers);
         SDL_free(commandBuffer->usedTextures);
+        SDL_free(commandBuffer->usedResourceTables);
         SDL_free(commandBuffer->usedUniformBuffers);
         SDL_free(commandBuffer->windowDatas);
         METAL_INTERNAL_ClearExternalPresents(commandBuffer);
@@ -916,6 +956,75 @@ static void METAL_INTERNAL_TrackTexture(
         usedTextures,
         usedTextureCount,
         usedTextureCapacity);
+}
+
+static void METAL_INTERNAL_TrackResourceTable(
+    MetalCommandBuffer *commandBuffer,
+    MetalResourceTable *table)
+{
+    TRACK_RESOURCE(
+        table,
+        MetalResourceTable *,
+        usedResourceTables,
+        usedResourceTableCount,
+        usedResourceTableCapacity);
+}
+
+static void METAL_INTERNAL_DestroyResourceTable(
+    MetalResourceTable *table)
+{
+    if (table == NULL) {
+        return;
+    }
+    if (table->retainedTextures != NULL) {
+        for (Uint32 i = 0; i < table->header.max_textures; i += 1) {
+            if (table->retainedTextures[i] != NULL) {
+                CFBridgingRelease(table->retainedTextures[i]);
+                table->retainedTextures[i] = NULL;
+            }
+        }
+        SDL_free(table->retainedTextures);
+    }
+    if (table->retainedBuffers != NULL) {
+        for (Uint32 i = 0; i < table->header.max_storage_buffers; i += 1) {
+            if (table->retainedBuffers[i] != NULL) {
+                CFBridgingRelease(table->retainedBuffers[i]);
+                table->retainedBuffers[i] = NULL;
+            }
+        }
+        SDL_free(table->retainedBuffers);
+    }
+    SDL_free(table->residentResources);
+    table->textureIdBuffer = nil;
+    table->samplerIdBuffer = nil;
+    table->storageBufferAddrBuffer = nil;
+    if (table->lock != NULL) {
+        SDL_DestroyMutex(table->lock);
+    }
+    SDL_free(table);
+}
+
+static void METAL_INTERNAL_RebuildResourceTableResidency(
+    MetalResourceTable *table)
+{
+    if (!table->residencyDirty) {
+        return;
+    }
+    Uint32 count = 0;
+    for (Uint32 i = 0; i < table->header.max_textures; i += 1) {
+        if (table->retainedTextures[i] != NULL) {
+            table->residentResources[count] = (__bridge id<MTLResource>)table->retainedTextures[i];
+            count += 1;
+        }
+    }
+    for (Uint32 i = 0; i < table->header.max_storage_buffers; i += 1) {
+        if (table->retainedBuffers[i] != NULL) {
+            table->residentResources[count] = (__bridge id<MTLResource>)table->retainedBuffers[i];
+            count += 1;
+        }
+    }
+    table->residentResourceCount = count;
+    table->residencyDirty = false;
 }
 
 static void METAL_INTERNAL_TrackUniformBuffer(
@@ -1210,6 +1319,10 @@ static SDL_GPUComputePipeline *METAL_CreateComputePipeline(
         pipeline->header.numReadonlyStorageBuffers = createinfo->num_readonly_storage_buffers;
         pipeline->header.numReadWriteStorageBuffers = createinfo->num_readwrite_storage_buffers;
         pipeline->header.numUniformBuffers = createinfo->num_uniform_buffers;
+        pipeline->header.uses_resource_table = SDL_GetBooleanProperty(
+            createinfo->props,
+            SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN,
+            false);
         pipeline->threadcountX = createinfo->threadcount_x;
         pipeline->threadcountY = createinfo->threadcount_y;
         pipeline->threadcountZ = createinfo->threadcount_z;
@@ -1348,6 +1461,10 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
             }
 
             for (Uint32 i = 0; i < createinfo->vertex_input_state.num_vertex_buffers; i += 1) {
+                if (vertexShader->usesResourceTable &&
+                    createinfo->vertex_input_state.vertex_buffer_descriptions[i].slot >= (METAL_BINDLESS_STORAGE_BUFFER_SLOT - METAL_FIRST_VERTEX_BUFFER_SLOT)) {
+                    SET_STRING_ERROR_AND_RETURN("Vertex buffer slot collides with bindless resource table buffer slots on Metal", NULL);
+                }
                 binding = METAL_FIRST_VERTEX_BUFFER_SLOT + createinfo->vertex_input_state.vertex_buffer_descriptions[i].slot;
                 vertexDescriptor.layouts[binding].stepFunction = SDLToMetal_StepFunction[createinfo->vertex_input_state.vertex_buffer_descriptions[i].input_rate];
                 vertexDescriptor.layouts[binding].stepRate = 1;
@@ -1397,6 +1514,10 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
         result->header.num_fragment_storage_textures = fragmentShader->numStorageTextures;
         result->header.view_mask = viewMask;
         result->header.enable_foveation = createinfo->target_info.enable_foveation;
+        result->usesVertexResourceTable = vertexShader->usesResourceTable;
+        result->usesFragmentResourceTable = fragmentShader->usesResourceTable;
+        result->header.uses_resource_table =
+            vertexShader->usesResourceTable || fragmentShader->usesResourceTable;
         return (SDL_GPUGraphicsPipeline *)result;
     }
 }
@@ -1531,6 +1652,11 @@ static SDL_GPUSampler *METAL_CreateSampler(
         samplerDesc.lodMaxClamp = createinfo->max_lod;
         samplerDesc.maxAnisotropy = (NSUInteger)((createinfo->enable_anisotropy) ? createinfo->max_anisotropy : 1);
         samplerDesc.compareFunction = (createinfo->enable_compare) ? SDLToMetal_CompareOp[createinfo->compare_op] : MTLCompareFunctionAlways;
+        if (renderer->supportsBindless) {
+            if (@available(macOS 10.13, iOS 11.0, tvOS 11.0, *)) {
+                samplerDesc.supportArgumentBuffers = YES;
+            }
+        }
 
         if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING)) {
             const char *name = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING, NULL);
@@ -1575,6 +1701,10 @@ static SDL_GPUShader *METAL_CreateShader(
         result->numStorageBuffers = createinfo->num_storage_buffers;
         result->numStorageTextures = createinfo->num_storage_textures;
         result->numUniformBuffers = createinfo->num_uniform_buffers;
+        result->usesResourceTable = SDL_GetBooleanProperty(
+            createinfo->props,
+            SDL_PROP_GPU_SHADER_CREATE_USE_RESOURCE_TABLE_BOOLEAN,
+            false);
         return (SDL_GPUShader *)result;
     }
 }
@@ -3341,6 +3471,9 @@ static bool METAL_INTERNAL_BeginRenderPass(
             commandBuffer,
             0);
 
+        metalCommandBuffer->boundRenderResourceTable = NULL;
+        metalCommandBuffer->needBindRenderResourceTable = false;
+
         return true;
     }
 }
@@ -3412,6 +3545,7 @@ static void METAL_BindGraphicsPipeline(
         metalCommandBuffer->needFragmentSamplerBind = true;
         metalCommandBuffer->needFragmentStorageTextureBind = true;
         metalCommandBuffer->needFragmentStorageBufferBind = true;
+        metalCommandBuffer->needBindRenderResourceTable = true;
 
         for (i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
             metalCommandBuffer->needVertexUniformBufferBind[i] = true;
@@ -3750,6 +3884,57 @@ static void METAL_INTERNAL_BindGraphicsResources(
             commandBuffer->needFragmentUniformBufferBind[i] = false;
         }
     }
+
+    // Bindless Resource Table
+    if (commandBuffer->needBindRenderResourceTable &&
+        commandBuffer->boundRenderResourceTable != NULL &&
+        (graphicsPipeline->usesVertexResourceTable || graphicsPipeline->usesFragmentResourceTable)) {
+        MetalResourceTable *table = commandBuffer->boundRenderResourceTable;
+        SDL_LockMutex(table->lock);
+        METAL_INTERNAL_RebuildResourceTableResidency(table);
+        METAL_INTERNAL_TrackResourceTable(commandBuffer, table);
+
+        if (graphicsPipeline->usesVertexResourceTable) {
+            if (table->textureIdBuffer != nil) {
+                [commandBuffer->renderEncoder setVertexBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
+            }
+            if (table->samplerIdBuffer != nil) {
+                [commandBuffer->renderEncoder setVertexBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
+            }
+            if (table->storageBufferAddrBuffer != nil) {
+                [commandBuffer->renderEncoder setVertexBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
+            }
+        }
+        if (graphicsPipeline->usesFragmentResourceTable) {
+            if (table->textureIdBuffer != nil) {
+                [commandBuffer->renderEncoder setFragmentBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
+            }
+            if (table->samplerIdBuffer != nil) {
+                [commandBuffer->renderEncoder setFragmentBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
+            }
+            if (table->storageBufferAddrBuffer != nil) {
+                [commandBuffer->renderEncoder setFragmentBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
+            }
+        }
+        if (table->residentResourceCount > 0) {
+            if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *)) {
+                MTLRenderStages stages = 0;
+                if (graphicsPipeline->usesVertexResourceTable) {
+                    stages |= MTLRenderStageVertex;
+                }
+                if (graphicsPipeline->usesFragmentResourceTable) {
+                    stages |= MTLRenderStageFragment;
+                }
+                [commandBuffer->renderEncoder
+                    useResources:table->residentResources
+                           count:table->residentResourceCount
+                           usage:MTLResourceUsageRead
+                          stages:stages];
+            }
+        }
+        SDL_UnlockMutex(table->lock);
+        commandBuffer->needBindRenderResourceTable = false;
+    }
 }
 
 // This function assumes that it's called from within an autorelease pool
@@ -3799,6 +3984,36 @@ static void METAL_INTERNAL_BindComputeResources(
             }
         }
         commandBuffer->needComputeUniformBufferBind[i] = false;
+    }
+
+    // Bindless Resource Table
+    if (commandBuffer->needBindComputeResourceTable &&
+        commandBuffer->boundComputeResourceTable != NULL &&
+        computePipeline->header.uses_resource_table) {
+        MetalResourceTable *table = commandBuffer->boundComputeResourceTable;
+        SDL_LockMutex(table->lock);
+        METAL_INTERNAL_RebuildResourceTableResidency(table);
+        METAL_INTERNAL_TrackResourceTable(commandBuffer, table);
+
+        if (table->textureIdBuffer != nil) {
+            [commandBuffer->computeEncoder setBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
+        }
+        if (table->samplerIdBuffer != nil) {
+            [commandBuffer->computeEncoder setBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
+        }
+        if (table->storageBufferAddrBuffer != nil) {
+            [commandBuffer->computeEncoder setBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
+        }
+        if (table->residentResourceCount > 0) {
+            if (@available(macOS 10.13, iOS 11.0, tvOS 11.0, *)) {
+                [commandBuffer->computeEncoder
+                    useResources:table->residentResources
+                           count:table->residentResourceCount
+                           usage:MTLResourceUsageRead];
+            }
+        }
+        SDL_UnlockMutex(table->lock);
+        commandBuffer->needBindComputeResourceTable = false;
     }
 }
 
@@ -4177,6 +4392,8 @@ static void METAL_BeginComputePass(
 
             metalCommandBuffer->computeReadWriteBuffers[i] = buffer->handle;
         }
+        metalCommandBuffer->boundComputeResourceTable = NULL;
+        metalCommandBuffer->needBindComputeResourceTable = false;
     }
 }
 
@@ -4206,6 +4423,7 @@ static void METAL_BindComputePipeline(
         metalCommandBuffer->needComputeSamplerBind = true;
         metalCommandBuffer->needComputeReadOnlyStorageTextureBind = true;
         metalCommandBuffer->needComputeReadOnlyStorageBufferBind = true;
+        metalCommandBuffer->needBindComputeResourceTable = true;
 
         // Bind write-only resources
         if (pipeline->header.numReadWriteStorageTextures > 0) {
@@ -4484,6 +4702,15 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     }
     commandBuffer->usedTextureCount = 0;
 
+    for (i = 0; i < commandBuffer->usedResourceTableCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedResourceTables[i]->referenceCount);
+    }
+    commandBuffer->usedResourceTableCount = 0;
+    commandBuffer->boundRenderResourceTable = NULL;
+    commandBuffer->boundComputeResourceTable = NULL;
+    commandBuffer->needBindRenderResourceTable = false;
+    commandBuffer->needBindComputeResourceTable = false;
+
     // Reset presentation
     commandBuffer->windowDataCount = 0;
     METAL_INTERNAL_ClearExternalPresents(commandBuffer);
@@ -4611,7 +4838,231 @@ static void METAL_INTERNAL_PerformPendingDestroys(
         }
     }
 
+    for (i = renderer->resourceTablesToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->resourceTablesToDestroy[i]->referenceCount) == 0) {
+            METAL_INTERNAL_DestroyResourceTable(renderer->resourceTablesToDestroy[i]);
+            renderer->resourceTablesToDestroy[i] = renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount - 1];
+            renderer->resourceTablesToDestroyCount -= 1;
+        }
+    }
+
     SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static SDL_GPUResourceTable *METAL_CreateResourceTable(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUResourceTableCreateInfo *createinfo)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        if (!renderer->supportsBindless) {
+            SET_STRING_ERROR_AND_RETURN("Bindless resource tables are not supported by this Metal device", NULL);
+        }
+
+        MetalResourceTable *table = (MetalResourceTable *)SDL_calloc(1, sizeof(MetalResourceTable));
+        if (table == NULL) {
+            return NULL;
+        }
+        table->header.max_textures = createinfo->max_textures;
+        table->header.max_samplers = createinfo->max_samplers;
+        table->header.max_storage_buffers = createinfo->max_storage_buffers;
+        table->lock = SDL_CreateMutex();
+        SDL_SetAtomicInt(&table->referenceCount, 0);
+
+        const char *debugName = (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_RESOURCETABLE_CREATE_NAME_STRING))
+            ? SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_RESOURCETABLE_CREATE_NAME_STRING, NULL)
+            : NULL;
+
+        if (createinfo->max_textures > 0) {
+            table->textureIdBuffer = [renderer->device newBufferWithLength:(NSUInteger)createinfo->max_textures * sizeof(Uint64)
+                                                                   options:MTLResourceStorageModeShared];
+            if (table->textureIdBuffer == nil) {
+                METAL_INTERNAL_DestroyResourceTable(table);
+                SET_STRING_ERROR_AND_RETURN("Failed to allocate Metal bindless texture ID buffer", NULL);
+            }
+            SDL_memset(table->textureIdBuffer.contents, 0, (size_t)createinfo->max_textures * sizeof(Uint64));
+            if (debugName != NULL) {
+                table->textureIdBuffer.label = [NSString stringWithFormat:@"%s (textures)", debugName];
+            }
+            table->retainedTextures = (void **)SDL_calloc(createinfo->max_textures, sizeof(void *));
+        }
+
+        if (createinfo->max_samplers > 0) {
+            table->samplerIdBuffer = [renderer->device newBufferWithLength:(NSUInteger)createinfo->max_samplers * sizeof(Uint64)
+                                                                   options:MTLResourceStorageModeShared];
+            if (table->samplerIdBuffer == nil) {
+                METAL_INTERNAL_DestroyResourceTable(table);
+                SET_STRING_ERROR_AND_RETURN("Failed to allocate Metal bindless sampler ID buffer", NULL);
+            }
+            SDL_memset(table->samplerIdBuffer.contents, 0, (size_t)createinfo->max_samplers * sizeof(Uint64));
+            if (debugName != NULL) {
+                table->samplerIdBuffer.label = [NSString stringWithFormat:@"%s (samplers)", debugName];
+            }
+        }
+
+        if (createinfo->max_storage_buffers > 0) {
+            table->storageBufferAddrBuffer = [renderer->device newBufferWithLength:(NSUInteger)createinfo->max_storage_buffers * sizeof(Uint64)
+                                                                           options:MTLResourceStorageModeShared];
+            if (table->storageBufferAddrBuffer == nil) {
+                METAL_INTERNAL_DestroyResourceTable(table);
+                SET_STRING_ERROR_AND_RETURN("Failed to allocate Metal bindless storage buffer address buffer", NULL);
+            }
+            SDL_memset(table->storageBufferAddrBuffer.contents, 0, (size_t)createinfo->max_storage_buffers * sizeof(Uint64));
+            if (debugName != NULL) {
+                table->storageBufferAddrBuffer.label = [NSString stringWithFormat:@"%s (buffers)", debugName];
+            }
+            table->retainedBuffers = (void **)SDL_calloc(createinfo->max_storage_buffers, sizeof(void *));
+        }
+
+        const Uint32 maxResident = createinfo->max_textures + createinfo->max_storage_buffers;
+        if (maxResident > 0) {
+            table->residentResources = (__unsafe_unretained id<MTLResource> *)SDL_calloc(maxResident, sizeof(id<MTLResource>));
+        }
+
+        return (SDL_GPUResourceTable *)table;
+    }
+}
+
+static void METAL_ReleaseResourceTable(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        MetalResourceTable *table = (MetalResourceTable *)resourceTable;
+
+        SDL_LockMutex(renderer->disposeLock);
+        EXPAND_ARRAY_IF_NEEDED(
+            renderer->resourceTablesToDestroy,
+            MetalResourceTable *,
+            renderer->resourceTablesToDestroyCount + 1,
+            renderer->resourceTablesToDestroyCapacity,
+            renderer->resourceTablesToDestroyCapacity + 4);
+        renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount] = table;
+        renderer->resourceTablesToDestroyCount += 1;
+        SDL_UnlockMutex(renderer->disposeLock);
+    }
+}
+
+static bool METAL_UpdateResourceTableTextures(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUTexture *const *textures,
+    Uint32 count)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        MetalResourceTable *table = (MetalResourceTable *)resourceTable;
+        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+            SDL_LockMutex(table->lock);
+            MTLResourceID *dst = (MTLResourceID *)table->textureIdBuffer.contents;
+            Uint64 *dstRaw = (Uint64 *)table->textureIdBuffer.contents;
+            for (Uint32 i = 0; i < count; i += 1) {
+                const Uint32 slot = firstSlot + i;
+                if (table->retainedTextures[slot] != NULL) {
+                    CFBridgingRelease(table->retainedTextures[slot]);
+                    table->retainedTextures[slot] = NULL;
+                }
+                if (textures[i] != NULL) {
+                    MetalTextureContainer *container = (MetalTextureContainer *)textures[i];
+                    id<MTLTexture> tex = container->activeTexture->handle;
+                    table->retainedTextures[slot] = (void *)CFBridgingRetain(tex);
+                    dst[slot] = tex.gpuResourceID;
+                } else {
+                    dstRaw[slot] = 0;
+                }
+            }
+            table->residencyDirty = true;
+            SDL_UnlockMutex(table->lock);
+            return true;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal bindless textures require macOS 13+ / iOS 16+", false);
+    }
+}
+
+static bool METAL_UpdateResourceTableSamplers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUSampler *const *samplers,
+    Uint32 count)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        MetalResourceTable *table = (MetalResourceTable *)resourceTable;
+        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+            SDL_LockMutex(table->lock);
+            MTLResourceID *dst = (MTLResourceID *)table->samplerIdBuffer.contents;
+            Uint64 *dstRaw = (Uint64 *)table->samplerIdBuffer.contents;
+            for (Uint32 i = 0; i < count; i += 1) {
+                const Uint32 slot = firstSlot + i;
+                if (samplers[i] != NULL) {
+                    MetalSampler *sampler = (MetalSampler *)samplers[i];
+                    dst[slot] = sampler->handle.gpuResourceID;
+                } else {
+                    dstRaw[slot] = 0;
+                }
+            }
+            SDL_UnlockMutex(table->lock);
+            return true;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal bindless samplers require macOS 13+ / iOS 16+", false);
+    }
+}
+
+static bool METAL_UpdateResourceTableStorageBuffers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUBuffer *const *buffers,
+    Uint32 count)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        MetalResourceTable *table = (MetalResourceTable *)resourceTable;
+        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+            SDL_LockMutex(table->lock);
+            Uint64 *dst = (Uint64 *)table->storageBufferAddrBuffer.contents;
+            for (Uint32 i = 0; i < count; i += 1) {
+                const Uint32 slot = firstSlot + i;
+                if (table->retainedBuffers[slot] != NULL) {
+                    CFBridgingRelease(table->retainedBuffers[slot]);
+                    table->retainedBuffers[slot] = NULL;
+                }
+                if (buffers[i] != NULL) {
+                    MetalBufferContainer *container = (MetalBufferContainer *)buffers[i];
+                    id<MTLBuffer> buf = container->activeBuffer->handle;
+                    table->retainedBuffers[slot] = (void *)CFBridgingRetain(buf);
+                    dst[slot] = buf.gpuAddress;
+                } else {
+                    dst[slot] = 0;
+                }
+            }
+            table->residencyDirty = true;
+            SDL_UnlockMutex(table->lock);
+            return true;
+        }
+        SET_STRING_ERROR_AND_RETURN("Metal bindless storage buffers require macOS 13+ / iOS 16+", false);
+    }
+}
+
+static void METAL_BindRenderPassResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *resourceTable)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    metalCommandBuffer->boundRenderResourceTable = (MetalResourceTable *)resourceTable;
+    metalCommandBuffer->needBindRenderResourceTable = (resourceTable != NULL);
+}
+
+static void METAL_BindComputeResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *resourceTable)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    metalCommandBuffer->boundComputeResourceTable = (MetalResourceTable *)resourceTable;
+    metalCommandBuffer->needBindComputeResourceTable = (resourceTable != NULL);
 }
 
 // Fences
@@ -6615,6 +7066,29 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
             true);
+        if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN, true)) {
+            if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+                if (renderer->device.argumentBuffersSupport == MTLArgumentBuffersTier2) {
+                    renderer->supportsBindless = true;
+                }
+            }
+        }
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_RESOURCES_BOOLEAN,
+            renderer->supportsBindless);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_TEXTURES_NUMBER,
+            renderer->supportsBindless ? (Sint64)METAL_BINDLESS_MAX_TEXTURES : 0);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_SAMPLERS_NUMBER,
+            renderer->supportsBindless ? (Sint64)METAL_BINDLESS_MAX_SAMPLERS : 0);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
+            renderer->supportsBindless ? (Sint64)METAL_BINDLESS_MAX_BUFFERS : 0);
         SDL_SetPointerProperty(
             renderer->props,
             SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER,

@@ -1477,6 +1477,22 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
         false);
+    SDL_SetBooleanProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_RESOURCES_BOOLEAN,
+        false);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_TEXTURES_NUMBER,
+        0);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_SAMPLERS_NUMBER,
+        0);
+    SDL_SetNumberProperty(
+        renderer->props,
+        SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
+        0);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -2011,6 +2027,88 @@ static SDL_GPUTimestampQueryPool *WEBGPU_CreateTimestampQueryPool(
     (void)capacity;
     SDL_SetError("GPU timestamp query pools are not supported by the WebGPU backend");
     return NULL;
+}
+
+static SDL_GPUResourceTable *WEBGPU_CreateResourceTable(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUResourceTableCreateInfo *createinfo)
+{
+    (void)driverData;
+    (void)createinfo;
+    SDL_SetError("Bindless resource tables are not supported by the WebGPU backend");
+    return NULL;
+}
+
+static void WEBGPU_ReleaseResourceTable(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *table)
+{
+    (void)driverData;
+    (void)table;
+}
+
+static bool WEBGPU_UpdateResourceTableTextures(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *table,
+    Uint32 firstSlot,
+    SDL_GPUTexture *const *textures,
+    Uint32 count)
+{
+    (void)driverData;
+    (void)table;
+    (void)firstSlot;
+    (void)textures;
+    (void)count;
+    SDL_SetError("Bindless resource tables are not supported by the WebGPU backend");
+    return false;
+}
+
+static bool WEBGPU_UpdateResourceTableSamplers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *table,
+    Uint32 firstSlot,
+    SDL_GPUSampler *const *samplers,
+    Uint32 count)
+{
+    (void)driverData;
+    (void)table;
+    (void)firstSlot;
+    (void)samplers;
+    (void)count;
+    SDL_SetError("Bindless resource tables are not supported by the WebGPU backend");
+    return false;
+}
+
+static bool WEBGPU_UpdateResourceTableStorageBuffers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *table,
+    Uint32 firstSlot,
+    SDL_GPUBuffer *const *buffers,
+    Uint32 count)
+{
+    (void)driverData;
+    (void)table;
+    (void)firstSlot;
+    (void)buffers;
+    (void)count;
+    SDL_SetError("Bindless resource tables are not supported by the WebGPU backend");
+    return false;
+}
+
+static void WEBGPU_BindRenderPassResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *table)
+{
+    (void)commandBuffer;
+    (void)table;
+}
+
+static void WEBGPU_BindComputeResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *table)
+{
+    (void)commandBuffer;
+    (void)table;
 }
 
 static void WEBGPU_ReleaseTimestampQueryPool(

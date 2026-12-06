@@ -965,6 +965,8 @@ struct D3D12Renderer
     ID3D12Device *device;
     ID3D12Device2 *device2;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE pD3D12SerializeRootSignature;
+    PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE pD3D12SerializeVersionedRootSignature;
+    bool supportsBindless;
     char *semantic;
     SDL_iconv_t iconv;
 
@@ -1047,6 +1049,10 @@ struct D3D12Renderer
     D3D12TimestampQueryPool **timestampQueryPoolsToDestroy;
     Uint32 timestampQueryPoolsToDestroyCount;
     Uint32 timestampQueryPoolsToDestroyCapacity;
+
+    struct D3D12ResourceTable **resourceTablesToDestroy;
+    Uint32 resourceTablesToDestroyCount;
+    Uint32 resourceTablesToDestroyCapacity;
 
     D3D12GraphicsPipeline **graphicsPipelinesToDestroy;
     Uint32 graphicsPipelinesToDestroyCount;
@@ -1164,6 +1170,18 @@ struct D3D12CommandBuffer
     D3D12_CPU_DESCRIPTOR_HANDLE computeReadOnlyStorageTextureDescriptorHandles[MAX_STORAGE_TEXTURES_PER_STAGE];
     D3D12_CPU_DESCRIPTOR_HANDLE computeReadOnlyStorageBufferDescriptorHandles[MAX_STORAGE_BUFFERS_PER_STAGE];
 
+    struct D3D12ResourceTable *boundRenderResourceTable;
+    struct D3D12ResourceTable *boundComputeResourceTable;
+    bool needBindRenderResourceTable;
+    bool needBindComputeResourceTable;
+    struct D3D12ResourceTable *cachedBindlessTable;
+    D3D12DescriptorHeap *cachedBindlessViewHeap;
+    D3D12DescriptorHeap *cachedBindlessSamplerHeap;
+    Uint64 cachedBindlessGeneration;
+    D3D12_GPU_DESCRIPTOR_HANDLE cachedBindlessTextureGpuHandle;
+    D3D12_GPU_DESCRIPTOR_HANDLE cachedBindlessSamplerGpuHandle;
+    D3D12_GPU_DESCRIPTOR_HANDLE cachedBindlessBufferGpuHandle;
+
     // Track these separately because barriers can happen mid compute pass
     D3D12Texture *computeReadOnlyStorageTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
     D3D12Buffer *computeReadOnlyStorageBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
@@ -1220,7 +1238,18 @@ struct D3D12Shader
     Uint32 numUniformBuffers;
     Uint32 numStorageBuffers;
     Uint32 numStorageTextures;
+    bool usesResourceTable;
 };
+
+typedef struct D3D12ResourceTable
+{
+    ResourceTableCommonHeader header;
+    D3D12DescriptorHeap *viewStagingHeap;
+    D3D12DescriptorHeap *samplerStagingHeap;
+    Uint32 bufferBaseOffset;
+    Uint64 generation;
+    SDL_AtomicInt referenceCount;
+} D3D12ResourceTable;
 
 typedef struct D3D12GraphicsRootSignature
 {
@@ -1239,6 +1268,10 @@ typedef struct D3D12GraphicsRootSignature
     Sint32 fragmentStorageBufferRootIndex;
 
     Sint32 fragmentUniformBufferRootIndex[MAX_UNIFORM_BUFFERS_PER_STAGE];
+
+    Sint32 bindlessTextureRootIndex;
+    Sint32 bindlessSamplerRootIndex;
+    Sint32 bindlessBufferRootIndex;
 } D3D12GraphicsRootSignature;
 
 struct D3D12GraphicsPipeline
@@ -1265,6 +1298,9 @@ typedef struct D3D12ComputeRootSignature
     Sint32 readWriteStorageTextureRootIndex;
     Sint32 readWriteStorageBufferRootIndex;
     Sint32 uniformBufferRootIndex[MAX_UNIFORM_BUFFERS_PER_STAGE];
+    Sint32 bindlessTextureRootIndex;
+    Sint32 bindlessSamplerRootIndex;
+    Sint32 bindlessBufferRootIndex;
 } D3D12ComputeRootSignature;
 
 struct D3D12ComputePipeline
@@ -3123,8 +3159,8 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
     D3D12Shader *vertexShader,
     D3D12Shader *fragmentShader)
 {
-    D3D12_ROOT_PARAMETER rootParameters[16];    // 2 stages * (1 sampler + 3 srvs + 4 cbvs)
-    D3D12_DESCRIPTOR_RANGE descriptorRanges[8]; // 2 stages * (1 sampler + 3 srvs)
+    D3D12_ROOT_PARAMETER rootParameters[19];    // 2 stages * (1 sampler + 3 srvs + 4 cbvs) + 3 bindless tables
+    D3D12_DESCRIPTOR_RANGE descriptorRanges[11]; // 2 stages * (1 sampler + 3 srvs) + 3 bindless ranges
     Uint32 parameterCount = 0;
     Uint32 rangeCount = 0;
     D3D12_DESCRIPTOR_RANGE descriptorRange;
@@ -3148,6 +3184,9 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
     d3d12GraphicsRootSignature->fragmentSamplerTextureRootIndex = -1;
     d3d12GraphicsRootSignature->fragmentStorageTextureRootIndex = -1;
     d3d12GraphicsRootSignature->fragmentStorageBufferRootIndex = -1;
+    d3d12GraphicsRootSignature->bindlessTextureRootIndex = -1;
+    d3d12GraphicsRootSignature->bindlessSamplerRootIndex = -1;
+    d3d12GraphicsRootSignature->bindlessBufferRootIndex = -1;
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         d3d12GraphicsRootSignature->vertexUniformBufferRootIndex[i] = -1;
@@ -3322,22 +3361,110 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
         parameterCount += 1;
     }
 
-    // Create the root signature description
-    D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
-    rootSignatureDesc.NumParameters = parameterCount;
-    rootSignatureDesc.pParameters = rootParameters;
-    rootSignatureDesc.NumStaticSamplers = 0;
-    rootSignatureDesc.pStaticSamplers = NULL;
-    rootSignatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    const bool usesResourceTable = vertexShader->usesResourceTable || fragmentShader->usesResourceTable;
+    ID3DBlob *serializedRootSignature = NULL;
+    ID3DBlob *errorBlob = NULL;
+    HRESULT res;
 
-    // Serialize the root signature
-    ID3DBlob *serializedRootSignature;
-    ID3DBlob *errorBlob;
-    HRESULT res = renderer->pD3D12SerializeRootSignature(
-        &rootSignatureDesc,
-        D3D_ROOT_SIGNATURE_VERSION_1,
-        &serializedRootSignature,
-        &errorBlob);
+    if (usesResourceTable && renderer->pD3D12SerializeVersionedRootSignature != NULL) {
+        D3D12_ROOT_PARAMETER1 params1[19];
+        D3D12_DESCRIPTOR_RANGE1 ranges1[11];
+        SDL_zeroa(params1);
+        SDL_zeroa(ranges1);
+        Uint32 range1Count = 0;
+
+        for (Uint32 i = 0; i < parameterCount; i += 1) {
+            params1[i].ParameterType = rootParameters[i].ParameterType;
+            params1[i].ShaderVisibility = rootParameters[i].ShaderVisibility;
+            if (rootParameters[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                const D3D12_DESCRIPTOR_RANGE *srcRange = rootParameters[i].DescriptorTable.pDescriptorRanges;
+                ranges1[range1Count].RangeType = srcRange->RangeType;
+                ranges1[range1Count].NumDescriptors = srcRange->NumDescriptors;
+                ranges1[range1Count].BaseShaderRegister = srcRange->BaseShaderRegister;
+                ranges1[range1Count].RegisterSpace = srcRange->RegisterSpace;
+                ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+                ranges1[range1Count].OffsetInDescriptorsFromTableStart = srcRange->OffsetInDescriptorsFromTableStart;
+                params1[i].DescriptorTable.NumDescriptorRanges = 1;
+                params1[i].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+                range1Count += 1;
+            } else {
+                params1[i].Descriptor.ShaderRegister = rootParameters[i].Descriptor.ShaderRegister;
+                params1[i].Descriptor.RegisterSpace = rootParameters[i].Descriptor.RegisterSpace;
+                params1[i].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+            }
+        }
+
+        // Bindless Textures (t0, space4)
+        ranges1[range1Count].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges1[range1Count].NumDescriptors = UINT_MAX;
+        ranges1[range1Count].BaseShaderRegister = 0;
+        ranges1[range1Count].RegisterSpace = 4;
+        ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+        ranges1[range1Count].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        params1[parameterCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params1[parameterCount].DescriptorTable.NumDescriptorRanges = 1;
+        params1[parameterCount].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+        params1[parameterCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        d3d12GraphicsRootSignature->bindlessTextureRootIndex = parameterCount;
+        range1Count += 1;
+        parameterCount += 1;
+
+        // Bindless Samplers (s0, space4)
+        ranges1[range1Count].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        ranges1[range1Count].NumDescriptors = UINT_MAX;
+        ranges1[range1Count].BaseShaderRegister = 0;
+        ranges1[range1Count].RegisterSpace = 4;
+        ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+        ranges1[range1Count].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        params1[parameterCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params1[parameterCount].DescriptorTable.NumDescriptorRanges = 1;
+        params1[parameterCount].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+        params1[parameterCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        d3d12GraphicsRootSignature->bindlessSamplerRootIndex = parameterCount;
+        range1Count += 1;
+        parameterCount += 1;
+
+        // Bindless Storage Buffers (t0, space5)
+        ranges1[range1Count].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges1[range1Count].NumDescriptors = UINT_MAX;
+        ranges1[range1Count].BaseShaderRegister = 0;
+        ranges1[range1Count].RegisterSpace = 5;
+        ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+        ranges1[range1Count].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        params1[parameterCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params1[parameterCount].DescriptorTable.NumDescriptorRanges = 1;
+        params1[parameterCount].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+        params1[parameterCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        d3d12GraphicsRootSignature->bindlessBufferRootIndex = parameterCount;
+        range1Count += 1;
+        parameterCount += 1;
+
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC versionedDesc;
+        SDL_zero(versionedDesc);
+        versionedDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        versionedDesc.Desc_1_1.NumParameters = parameterCount;
+        versionedDesc.Desc_1_1.pParameters = params1;
+        versionedDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+        res = renderer->pD3D12SerializeVersionedRootSignature(
+            &versionedDesc,
+            &serializedRootSignature,
+            &errorBlob);
+    } else {
+        // Create the root signature description
+        D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
+        rootSignatureDesc.NumParameters = parameterCount;
+        rootSignatureDesc.pParameters = rootParameters;
+        rootSignatureDesc.NumStaticSamplers = 0;
+        rootSignatureDesc.pStaticSamplers = NULL;
+        rootSignatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+        res = renderer->pD3D12SerializeRootSignature(
+            &rootSignatureDesc,
+            D3D_ROOT_SIGNATURE_VERSION_1,
+            &serializedRootSignature,
+            &errorBlob);
+    }
 
     if (FAILED(res)) {
         if (errorBlob) {
@@ -3414,8 +3541,8 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
     D3D12Renderer *renderer,
     const SDL_GPUComputePipelineCreateInfo *createInfo)
 {
-    D3D12_ROOT_PARAMETER rootParameters[10];    // 1 sampler + 3 srvs + 2 uavs + 4 cbvs
-    D3D12_DESCRIPTOR_RANGE descriptorRanges[6]; // 1 sampler + 3 srvs + 2 uavs
+    D3D12_ROOT_PARAMETER rootParameters[13];    // 1 sampler + 3 srvs + 2 uavs + 4 cbvs + 3 bindless tables
+    D3D12_DESCRIPTOR_RANGE descriptorRanges[9]; // 1 sampler + 3 srvs + 2 uavs + 3 bindless ranges
     Uint32 parameterCount = 0;
     Uint32 rangeCount = 0;
     D3D12_DESCRIPTOR_RANGE descriptorRange;
@@ -3436,6 +3563,9 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
     d3d12ComputeRootSignature->readOnlyStorageBufferRootIndex = -1;
     d3d12ComputeRootSignature->readWriteStorageTextureRootIndex = -1;
     d3d12ComputeRootSignature->readWriteStorageBufferRootIndex = -1;
+    d3d12ComputeRootSignature->bindlessTextureRootIndex = -1;
+    d3d12ComputeRootSignature->bindlessSamplerRootIndex = -1;
+    d3d12ComputeRootSignature->bindlessBufferRootIndex = -1;
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         d3d12ComputeRootSignature->uniformBufferRootIndex[i] = -1;
@@ -3557,20 +3687,109 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
         parameterCount += 1;
     }
 
-    D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
-    rootSignatureDesc.NumParameters = parameterCount;
-    rootSignatureDesc.pParameters = rootParameters;
-    rootSignatureDesc.NumStaticSamplers = 0;
-    rootSignatureDesc.pStaticSamplers = NULL;
-    rootSignatureDesc.Flags = (D3D12_ROOT_SIGNATURE_FLAGS)0;
+    const bool usesResourceTable = SDL_GetBooleanProperty(
+        createInfo->props,
+        SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN,
+        false);
+    ID3DBlob *serializedRootSignature = NULL;
+    ID3DBlob *errorBlob = NULL;
+    HRESULT res;
 
-    ID3DBlob *serializedRootSignature;
-    ID3DBlob *errorBlob;
-    HRESULT res = renderer->pD3D12SerializeRootSignature(
-        &rootSignatureDesc,
-        D3D_ROOT_SIGNATURE_VERSION_1,
-        &serializedRootSignature,
-        &errorBlob);
+    if (usesResourceTable && renderer->pD3D12SerializeVersionedRootSignature != NULL) {
+        D3D12_ROOT_PARAMETER1 params1[13];
+        D3D12_DESCRIPTOR_RANGE1 ranges1[9];
+        SDL_zeroa(params1);
+        SDL_zeroa(ranges1);
+        Uint32 range1Count = 0;
+
+        for (Uint32 i = 0; i < parameterCount; i += 1) {
+            params1[i].ParameterType = rootParameters[i].ParameterType;
+            params1[i].ShaderVisibility = rootParameters[i].ShaderVisibility;
+            if (rootParameters[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                const D3D12_DESCRIPTOR_RANGE *srcRange = rootParameters[i].DescriptorTable.pDescriptorRanges;
+                ranges1[range1Count].RangeType = srcRange->RangeType;
+                ranges1[range1Count].NumDescriptors = srcRange->NumDescriptors;
+                ranges1[range1Count].BaseShaderRegister = srcRange->BaseShaderRegister;
+                ranges1[range1Count].RegisterSpace = srcRange->RegisterSpace;
+                ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+                ranges1[range1Count].OffsetInDescriptorsFromTableStart = srcRange->OffsetInDescriptorsFromTableStart;
+                params1[i].DescriptorTable.NumDescriptorRanges = 1;
+                params1[i].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+                range1Count += 1;
+            } else {
+                params1[i].Descriptor.ShaderRegister = rootParameters[i].Descriptor.ShaderRegister;
+                params1[i].Descriptor.RegisterSpace = rootParameters[i].Descriptor.RegisterSpace;
+                params1[i].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+            }
+        }
+
+        ranges1[range1Count].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges1[range1Count].NumDescriptors = UINT_MAX;
+        ranges1[range1Count].BaseShaderRegister = 0;
+        ranges1[range1Count].RegisterSpace = 4;
+        ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+        ranges1[range1Count].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        params1[parameterCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params1[parameterCount].DescriptorTable.NumDescriptorRanges = 1;
+        params1[parameterCount].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+        params1[parameterCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        d3d12ComputeRootSignature->bindlessTextureRootIndex = parameterCount;
+        range1Count += 1;
+        parameterCount += 1;
+
+        ranges1[range1Count].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        ranges1[range1Count].NumDescriptors = UINT_MAX;
+        ranges1[range1Count].BaseShaderRegister = 0;
+        ranges1[range1Count].RegisterSpace = 4;
+        ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+        ranges1[range1Count].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        params1[parameterCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params1[parameterCount].DescriptorTable.NumDescriptorRanges = 1;
+        params1[parameterCount].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+        params1[parameterCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        d3d12ComputeRootSignature->bindlessSamplerRootIndex = parameterCount;
+        range1Count += 1;
+        parameterCount += 1;
+
+        ranges1[range1Count].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges1[range1Count].NumDescriptors = UINT_MAX;
+        ranges1[range1Count].BaseShaderRegister = 0;
+        ranges1[range1Count].RegisterSpace = 5;
+        ranges1[range1Count].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+        ranges1[range1Count].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        params1[parameterCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params1[parameterCount].DescriptorTable.NumDescriptorRanges = 1;
+        params1[parameterCount].DescriptorTable.pDescriptorRanges = &ranges1[range1Count];
+        params1[parameterCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        d3d12ComputeRootSignature->bindlessBufferRootIndex = parameterCount;
+        range1Count += 1;
+        parameterCount += 1;
+
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC versionedDesc;
+        SDL_zero(versionedDesc);
+        versionedDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        versionedDesc.Desc_1_1.NumParameters = parameterCount;
+        versionedDesc.Desc_1_1.pParameters = params1;
+        versionedDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        res = renderer->pD3D12SerializeVersionedRootSignature(
+            &versionedDesc,
+            &serializedRootSignature,
+            &errorBlob);
+    } else {
+        D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
+        rootSignatureDesc.NumParameters = parameterCount;
+        rootSignatureDesc.pParameters = rootParameters;
+        rootSignatureDesc.NumStaticSamplers = 0;
+        rootSignatureDesc.pStaticSamplers = NULL;
+        rootSignatureDesc.Flags = (D3D12_ROOT_SIGNATURE_FLAGS)0;
+
+        res = renderer->pD3D12SerializeRootSignature(
+            &rootSignatureDesc,
+            D3D_ROOT_SIGNATURE_VERSION_1,
+            &serializedRootSignature,
+            &errorBlob);
+    }
 
     if (FAILED(res)) {
         if (errorBlob) {
@@ -4099,6 +4318,10 @@ static SDL_GPUShader *D3D12_CreateShader(
     shader->numStorageBuffers = createinfo->num_storage_buffers;
     shader->numStorageTextures = createinfo->num_storage_textures;
     shader->numUniformBuffers = createinfo->num_uniform_buffers;
+    shader->usesResourceTable = SDL_GetBooleanProperty(
+        createinfo->props,
+        SDL_PROP_GPU_SHADER_CREATE_USE_RESOURCE_TABLE_BOOLEAN,
+        false);
 
     shader->bytecode = bytecode;
     shader->bytecodeSize = bytecodeSize;
@@ -5955,6 +6178,87 @@ static void D3D12_BindVertexSamplers(
     }
 }
 
+static void D3D12_INTERNAL_DestroyResourceTable(
+    D3D12ResourceTable *table)
+{
+    if (table == NULL) {
+        return;
+    }
+    if (table->viewStagingHeap != NULL) {
+        ID3D12DescriptorHeap_Release(table->viewStagingHeap->handle);
+        SDL_free(table->viewStagingHeap);
+    }
+    if (table->samplerStagingHeap != NULL) {
+        ID3D12DescriptorHeap_Release(table->samplerStagingHeap->handle);
+        SDL_free(table->samplerStagingHeap);
+    }
+    SDL_free(table);
+}
+
+static void D3D12_INTERNAL_UploadResourceTableToGPUHeaps(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12ResourceTable *table)
+{
+    D3D12Renderer *renderer = commandBuffer->renderer;
+    D3D12DescriptorHeap *viewHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+    D3D12DescriptorHeap *samplerHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER];
+
+    if (commandBuffer->cachedBindlessTable == table &&
+        commandBuffer->cachedBindlessViewHeap == viewHeap &&
+        commandBuffer->cachedBindlessSamplerHeap == samplerHeap &&
+        commandBuffer->cachedBindlessGeneration == table->generation) {
+        return;
+    }
+
+    const Uint32 totalViews = table->header.max_textures + table->header.max_storage_buffers;
+    if (totalViews > 0) {
+        if (viewHeap->currentDescriptorIndex + totalViews > viewHeap->maxDescriptors) {
+            D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+            viewHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+            samplerHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER];
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE dstCpu;
+        dstCpu.ptr = viewHeap->descriptorHeapCPUStart.ptr + (SIZE_T)viewHeap->currentDescriptorIndex * viewHeap->descriptorSize;
+        ID3D12Device_CopyDescriptorsSimple(
+            renderer->device,
+            totalViews,
+            dstCpu,
+            table->viewStagingHeap->descriptorHeapCPUStart,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        commandBuffer->cachedBindlessTextureGpuHandle.ptr =
+            viewHeap->descriptorHeapGPUStart.ptr + (UINT64)viewHeap->currentDescriptorIndex * viewHeap->descriptorSize;
+        commandBuffer->cachedBindlessBufferGpuHandle.ptr =
+            viewHeap->descriptorHeapGPUStart.ptr + (UINT64)(viewHeap->currentDescriptorIndex + table->bufferBaseOffset) * viewHeap->descriptorSize;
+        viewHeap->currentDescriptorIndex += totalViews;
+    }
+
+    if (table->header.max_samplers > 0) {
+        if (samplerHeap->currentDescriptorIndex + table->header.max_samplers > samplerHeap->maxDescriptors) {
+            D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+            viewHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+            samplerHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER];
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE dstCpu;
+        dstCpu.ptr = samplerHeap->descriptorHeapCPUStart.ptr + (SIZE_T)samplerHeap->currentDescriptorIndex * samplerHeap->descriptorSize;
+        ID3D12Device_CopyDescriptorsSimple(
+            renderer->device,
+            table->header.max_samplers,
+            dstCpu,
+            table->samplerStagingHeap->descriptorHeapCPUStart,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+
+        commandBuffer->cachedBindlessSamplerGpuHandle.ptr =
+            samplerHeap->descriptorHeapGPUStart.ptr + (UINT64)samplerHeap->currentDescriptorIndex * samplerHeap->descriptorSize;
+        samplerHeap->currentDescriptorIndex += table->header.max_samplers;
+    }
+
+    commandBuffer->cachedBindlessTable = table;
+    commandBuffer->cachedBindlessViewHeap = viewHeap;
+    commandBuffer->cachedBindlessSamplerHeap = samplerHeap;
+    commandBuffer->cachedBindlessGeneration = table->generation;
+}
+
 static void D3D12_BindVertexStorageTextures(
     SDL_GPUCommandBuffer *commandBuffer,
     Uint32 firstSlot,
@@ -6373,6 +6677,32 @@ static void D3D12_INTERNAL_BindGraphicsResources(
             }
             commandBuffer->needFragmentUniformBufferBind[i] = false;
         }
+    }
+
+    if (commandBuffer->needBindRenderResourceTable &&
+        commandBuffer->boundRenderResourceTable != NULL &&
+        graphicsPipeline->rootSignature->bindlessTextureRootIndex >= 0) {
+        D3D12ResourceTable *table = commandBuffer->boundRenderResourceTable;
+        D3D12_INTERNAL_UploadResourceTableToGPUHeaps(commandBuffer, table);
+        if (table->header.max_textures > 0) {
+            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                graphicsPipeline->rootSignature->bindlessTextureRootIndex,
+                commandBuffer->cachedBindlessTextureGpuHandle);
+        }
+        if (table->header.max_samplers > 0) {
+            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                graphicsPipeline->rootSignature->bindlessSamplerRootIndex,
+                commandBuffer->cachedBindlessSamplerGpuHandle);
+        }
+        if (table->header.max_storage_buffers > 0) {
+            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                graphicsPipeline->rootSignature->bindlessBufferRootIndex,
+                commandBuffer->cachedBindlessBufferGpuHandle);
+        }
+        commandBuffer->needBindRenderResourceTable = false;
     }
 }
 
@@ -7032,6 +7362,32 @@ static void D3D12_INTERNAL_BindComputeResources(
             }
         }
         commandBuffer->needComputeUniformBufferBind[i] = false;
+    }
+
+    if (commandBuffer->needBindComputeResourceTable &&
+        commandBuffer->boundComputeResourceTable != NULL &&
+        computePipeline->rootSignature->bindlessTextureRootIndex >= 0) {
+        D3D12ResourceTable *table = commandBuffer->boundComputeResourceTable;
+        D3D12_INTERNAL_UploadResourceTableToGPUHeaps(commandBuffer, table);
+        if (table->header.max_textures > 0) {
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                computePipeline->rootSignature->bindlessTextureRootIndex,
+                commandBuffer->cachedBindlessTextureGpuHandle);
+        }
+        if (table->header.max_samplers > 0) {
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                computePipeline->rootSignature->bindlessSamplerRootIndex,
+                commandBuffer->cachedBindlessSamplerGpuHandle);
+        }
+        if (table->header.max_storage_buffers > 0) {
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                computePipeline->rootSignature->bindlessBufferRootIndex,
+                commandBuffer->cachedBindlessBufferGpuHandle);
+        }
+        commandBuffer->needBindComputeResourceTable = false;
     }
 }
 
@@ -8834,8 +9190,248 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
     commandBuffer->activePassTimestampPool = NULL;
     commandBuffer->activePassTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
     commandBuffer->timestampResolveRangeCount = 0;
+    commandBuffer->boundRenderResourceTable = NULL;
+    commandBuffer->boundComputeResourceTable = NULL;
+    commandBuffer->needBindRenderResourceTable = false;
+    commandBuffer->needBindComputeResourceTable = false;
+    commandBuffer->cachedBindlessTable = NULL;
+    commandBuffer->cachedBindlessViewHeap = NULL;
+    commandBuffer->cachedBindlessSamplerHeap = NULL;
+    commandBuffer->cachedBindlessGeneration = 0;
 
     return (SDL_GPUCommandBuffer *)commandBuffer;
+}
+
+static SDL_GPUResourceTable *D3D12_CreateResourceTable(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUResourceTableCreateInfo *createinfo)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    if (!renderer->supportsBindless) {
+        SET_STRING_ERROR_AND_RETURN("Bindless resource tables are not supported by this D3D12 device", NULL);
+    }
+
+    D3D12ResourceTable *table = (D3D12ResourceTable *)SDL_calloc(1, sizeof(D3D12ResourceTable));
+    if (table == NULL) {
+        return NULL;
+    }
+    table->header.max_textures = createinfo->max_textures;
+    table->header.max_samplers = createinfo->max_samplers;
+    table->header.max_storage_buffers = createinfo->max_storage_buffers;
+    table->bufferBaseOffset = createinfo->max_textures;
+    table->generation = 1;
+    SDL_SetAtomicInt(&table->referenceCount, 0);
+
+    const Uint32 totalViews = createinfo->max_textures + createinfo->max_storage_buffers;
+    if (totalViews > 0) {
+        table->viewStagingHeap = D3D12_INTERNAL_CreateDescriptorHeap(
+            renderer,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            totalViews,
+            true);
+        if (table->viewStagingHeap == NULL) {
+            D3D12_INTERNAL_DestroyResourceTable(table);
+            return NULL;
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullTexSrv;
+        SDL_zero(nullTexSrv);
+        nullTexSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        nullTexSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nullTexSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullTexSrv.Texture2D.MipLevels = 1;
+        for (Uint32 i = 0; i < createinfo->max_textures; i += 1) {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst;
+            dst.ptr = table->viewStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)i * table->viewStagingHeap->descriptorSize;
+            ID3D12Device_CreateShaderResourceView(renderer->device, NULL, &nullTexSrv, dst);
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullBufSrv;
+        SDL_zero(nullBufSrv);
+        nullBufSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+        nullBufSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        nullBufSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullBufSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        nullBufSrv.Buffer.NumElements = 1;
+        for (Uint32 i = 0; i < createinfo->max_storage_buffers; i += 1) {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst;
+            dst.ptr = table->viewStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)(table->bufferBaseOffset + i) * table->viewStagingHeap->descriptorSize;
+            ID3D12Device_CreateShaderResourceView(renderer->device, NULL, &nullBufSrv, dst);
+        }
+    }
+
+    if (createinfo->max_samplers > 0) {
+        table->samplerStagingHeap = D3D12_INTERNAL_CreateDescriptorHeap(
+            renderer,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            createinfo->max_samplers,
+            true);
+        if (table->samplerStagingHeap == NULL) {
+            D3D12_INTERNAL_DestroyResourceTable(table);
+            return NULL;
+        }
+        D3D12_SAMPLER_DESC defaultSampler;
+        SDL_zero(defaultSampler);
+        defaultSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        defaultSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        defaultSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        defaultSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        defaultSampler.MaxLOD = D3D12_FLOAT32_MAX;
+        for (Uint32 i = 0; i < createinfo->max_samplers; i += 1) {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst;
+            dst.ptr = table->samplerStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)i * table->samplerStagingHeap->descriptorSize;
+            ID3D12Device_CreateSampler(renderer->device, &defaultSampler, dst);
+        }
+    }
+
+    return (SDL_GPUResourceTable *)table;
+}
+
+static void D3D12_ReleaseResourceTable(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12ResourceTable *table = (D3D12ResourceTable *)resourceTable;
+
+    SDL_LockMutex(renderer->disposeLock);
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->resourceTablesToDestroy,
+        D3D12ResourceTable *,
+        renderer->resourceTablesToDestroyCount + 1,
+        renderer->resourceTablesToDestroyCapacity,
+        renderer->resourceTablesToDestroyCapacity ? renderer->resourceTablesToDestroyCapacity * 2 : 4);
+    renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount] = table;
+    renderer->resourceTablesToDestroyCount += 1;
+    SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static bool D3D12_UpdateResourceTableTextures(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUTexture *const *textures,
+    Uint32 count)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12ResourceTable *table = (D3D12ResourceTable *)resourceTable;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullTexSrv;
+    SDL_zero(nullTexSrv);
+    nullTexSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    nullTexSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    nullTexSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullTexSrv.Texture2D.MipLevels = 1;
+
+    for (Uint32 i = 0; i < count; i += 1) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst;
+        dst.ptr = table->viewStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)(firstSlot + i) * table->viewStagingHeap->descriptorSize;
+        if (textures[i] != NULL) {
+            D3D12TextureContainer *container = (D3D12TextureContainer *)textures[i];
+            ID3D12Device_CopyDescriptorsSimple(
+                renderer->device,
+                1,
+                dst,
+                container->activeTexture->srvHandle.cpuHandle,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        } else {
+            ID3D12Device_CreateShaderResourceView(renderer->device, NULL, &nullTexSrv, dst);
+        }
+    }
+    table->generation += 1;
+    return true;
+}
+
+static bool D3D12_UpdateResourceTableSamplers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUSampler *const *samplers,
+    Uint32 count)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12ResourceTable *table = (D3D12ResourceTable *)resourceTable;
+
+    D3D12_SAMPLER_DESC defaultSampler;
+    SDL_zero(defaultSampler);
+    defaultSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    defaultSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    defaultSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    defaultSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    defaultSampler.MaxLOD = D3D12_FLOAT32_MAX;
+
+    for (Uint32 i = 0; i < count; i += 1) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst;
+        dst.ptr = table->samplerStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)(firstSlot + i) * table->samplerStagingHeap->descriptorSize;
+        if (samplers[i] != NULL) {
+            D3D12Sampler *sampler = (D3D12Sampler *)samplers[i];
+            ID3D12Device_CopyDescriptorsSimple(
+                renderer->device,
+                1,
+                dst,
+                sampler->handle.cpuHandle,
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        } else {
+            ID3D12Device_CreateSampler(renderer->device, &defaultSampler, dst);
+        }
+    }
+    table->generation += 1;
+    return true;
+}
+
+static bool D3D12_UpdateResourceTableStorageBuffers(
+    SDL_GPURenderer *driverData,
+    SDL_GPUResourceTable *resourceTable,
+    Uint32 firstSlot,
+    SDL_GPUBuffer *const *buffers,
+    Uint32 count)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12ResourceTable *table = (D3D12ResourceTable *)resourceTable;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullBufSrv;
+    SDL_zero(nullBufSrv);
+    nullBufSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+    nullBufSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    nullBufSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullBufSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    nullBufSrv.Buffer.NumElements = 1;
+
+    for (Uint32 i = 0; i < count; i += 1) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst;
+        dst.ptr = table->viewStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)(table->bufferBaseOffset + firstSlot + i) * table->viewStagingHeap->descriptorSize;
+        if (buffers[i] != NULL) {
+            D3D12BufferContainer *container = (D3D12BufferContainer *)buffers[i];
+            ID3D12Device_CopyDescriptorsSimple(
+                renderer->device,
+                1,
+                dst,
+                container->activeBuffer->srvDescriptor.cpuHandle,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        } else {
+            ID3D12Device_CreateShaderResourceView(renderer->device, NULL, &nullBufSrv, dst);
+        }
+    }
+    table->generation += 1;
+    return true;
+}
+
+static void D3D12_BindRenderPassResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *resourceTable)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->boundRenderResourceTable = (D3D12ResourceTable *)resourceTable;
+    d3d12CommandBuffer->needBindRenderResourceTable = (resourceTable != NULL);
+}
+
+static void D3D12_BindComputeResourceTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *resourceTable)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->boundComputeResourceTable = (D3D12ResourceTable *)resourceTable;
+    d3d12CommandBuffer->needBindComputeResourceTable = (resourceTable != NULL);
 }
 
 static bool D3D12_WaitForSwapchain(
@@ -9049,6 +9645,15 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
             renderer->timestampQueryPoolsToDestroy[i] =
                 renderer->timestampQueryPoolsToDestroy[renderer->timestampQueryPoolsToDestroyCount - 1];
             renderer->timestampQueryPoolsToDestroyCount -= 1;
+        }
+    }
+
+    for (Sint32 i = renderer->resourceTablesToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->resourceTablesToDestroy[i]->referenceCount) == 0) {
+            D3D12_INTERNAL_DestroyResourceTable(renderer->resourceTablesToDestroy[i]);
+            renderer->resourceTablesToDestroy[i] =
+                renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount - 1];
+            renderer->resourceTablesToDestroyCount -= 1;
         }
     }
 
@@ -11138,6 +11743,9 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         D3D12_INTERNAL_DestroyRenderer(renderer);
         SET_STRING_ERROR_AND_RETURN("Could not load function: " D3D12_SERIALIZE_ROOT_SIGNATURE_FUNC, NULL);
     }
+    renderer->pD3D12SerializeVersionedRootSignature = (PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE)SDL_LoadFunction(
+        renderer->d3d12_dll,
+        "D3D12SerializeVersionedRootSignature");
 
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
     // A device factory allows a D3D12 redistributable provided by the client to be loaded.
@@ -11436,6 +12044,25 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->props,
             SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
             true);
+        renderer->supportsBindless =
+            (renderer->pD3D12SerializeVersionedRootSignature != NULL) &&
+            SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN, true);
+        SDL_SetBooleanProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_RESOURCES_BOOLEAN,
+            renderer->supportsBindless);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_TEXTURES_NUMBER,
+            renderer->supportsBindless ? 16384 : 0);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_SAMPLERS_NUMBER,
+            renderer->supportsBindless ? 256 : 0);
+        SDL_SetNumberProperty(
+            renderer->props,
+            SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER,
+            renderer->supportsBindless ? 4096 : 0);
     }
 
     // Create indirect command signatures

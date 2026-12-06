@@ -161,6 +161,13 @@ typedef struct TimestampQueryPoolCommonHeader
     Uint32 capacity;
 } TimestampQueryPoolCommonHeader;
 
+typedef struct ResourceTableCommonHeader
+{
+    Uint32 max_textures;
+    Uint32 max_samplers;
+    Uint32 max_storage_buffers;
+} ResourceTableCommonHeader;
+
 typedef struct GraphicsPipelineCommonHeader
 {
     Uint32 num_vertex_samplers;
@@ -176,6 +183,7 @@ typedef struct GraphicsPipelineCommonHeader
     Uint32 view_mask;
     bool enable_foveation;
     Uint32 fragment_subsampled_sampler_mask;
+    bool uses_resource_table;
 } GraphicsPipelineCommonHeader;
 
 typedef struct ComputePipelineCommonHeader
@@ -187,6 +195,7 @@ typedef struct ComputePipelineCommonHeader
     Uint32 numReadWriteStorageBuffers;
     Uint32 numUniformBuffers;
     Uint32 subsampled_sampler_mask;
+    bool uses_resource_table;
 } ComputePipelineCommonHeader;
 
 typedef struct RasterizationRateMapCommonHeader
@@ -1350,6 +1359,45 @@ struct SDL_GPUDevice
         float *out_x,
         float *out_y);
 
+    // Bindless Resource Tables
+
+    SDL_GPUResourceTable *(*CreateResourceTable)(
+        SDL_GPURenderer *driverData,
+        const SDL_GPUResourceTableCreateInfo *createinfo);
+
+    void (*ReleaseResourceTable)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUResourceTable *table);
+
+    bool (*UpdateResourceTableTextures)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUResourceTable *table,
+        Uint32 firstSlot,
+        SDL_GPUTexture *const *textures,
+        Uint32 count);
+
+    bool (*UpdateResourceTableSamplers)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUResourceTable *table,
+        Uint32 firstSlot,
+        SDL_GPUSampler *const *samplers,
+        Uint32 count);
+
+    bool (*UpdateResourceTableStorageBuffers)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUResourceTable *table,
+        Uint32 firstSlot,
+        SDL_GPUBuffer *const *buffers,
+        Uint32 count);
+
+    void (*BindRenderPassResourceTable)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUResourceTable *table);
+
+    void (*BindComputeResourceTable)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUResourceTable *table);
+
     // Optional Metal interop / external drawable present hooks (NULL on non-Metal backends)
 
     void *(*GetMetalCommandBuffer)(
@@ -1386,6 +1434,10 @@ struct SDL_GPUDevice
     Uint32 max_viewports;
     SDL_GPUFoveationCapabilities foveation_caps;
     bool supports_persistent_mapped_buffers;
+    bool supports_bindless;
+    Uint32 bindless_max_textures;
+    Uint32 bindless_max_samplers;
+    Uint32 bindless_max_buffers;
 };
 
 #define ASSIGN_DRIVER_FUNC(func, name) \
@@ -1500,7 +1552,14 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(ReleaseRasterizationRateMap, name)   \
     ASSIGN_DRIVER_FUNC(GetRasterizationRateMapPhysicalSize, name)  \
     ASSIGN_DRIVER_FUNC(GetRasterizationRateMapParameterData, name) \
-    ASSIGN_DRIVER_FUNC(MapRasterizationRateCoordinates, name)
+    ASSIGN_DRIVER_FUNC(MapRasterizationRateCoordinates, name)      \
+    ASSIGN_DRIVER_FUNC(CreateResourceTable, name)                  \
+    ASSIGN_DRIVER_FUNC(ReleaseResourceTable, name)                 \
+    ASSIGN_DRIVER_FUNC(UpdateResourceTableTextures, name)          \
+    ASSIGN_DRIVER_FUNC(UpdateResourceTableSamplers, name)          \
+    ASSIGN_DRIVER_FUNC(UpdateResourceTableStorageBuffers, name)    \
+    ASSIGN_DRIVER_FUNC(BindRenderPassResourceTable, name)          \
+    ASSIGN_DRIVER_FUNC(BindComputeResourceTable, name)
 
 typedef struct SDL_GPUBootstrap
 {

@@ -773,6 +773,18 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
                 deviceProps,
                 SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN,
                 false);
+            result->supports_bindless = SDL_GetBooleanProperty(
+                deviceProps,
+                SDL_PROP_GPU_DEVICE_CAP_BINDLESS_RESOURCES_BOOLEAN,
+                false);
+            if (result->supports_bindless) {
+                Sint64 maxTex = SDL_GetNumberProperty(deviceProps, SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_TEXTURES_NUMBER, 0);
+                Sint64 maxSmp = SDL_GetNumberProperty(deviceProps, SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_SAMPLERS_NUMBER, 0);
+                Sint64 maxBuf = SDL_GetNumberProperty(deviceProps, SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER, 0);
+                result->bindless_max_textures = (maxTex > 0) ? (Uint32)maxTex : 0;
+                result->bindless_max_samplers = (maxSmp > 0) ? (Uint32)maxSmp : 0;
+                result->bindless_max_buffers = (maxBuf > 0) ? (Uint32)maxBuf : 0;
+            }
             {
                 Sint64 maxMultiviewViews = SDL_GetNumberProperty(
                     deviceProps,
@@ -1377,6 +1389,12 @@ SDL_GPUComputePipeline *SDL_CreateGPUComputePipeline(
         }
     }
 
+    if (SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN, false) &&
+        !device->supports_bindless) {
+        SDL_SetError("Bindless resource tables are not supported by this device");
+        return NULL;
+    }
+
     return device->CreateComputePipeline(
         device->driverData,
         createinfo);
@@ -1644,6 +1662,12 @@ SDL_GPUShader *SDL_CreateGPUShader(
             SDL_assert_release(!"Shader uniform buffer count cannot be higher than 4!");
             return NULL;
         }
+    }
+
+    if (SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_SHADER_CREATE_USE_RESOURCE_TABLE_BOOLEAN, false) &&
+        !device->supports_bindless) {
+        SDL_SetError("Bindless resource tables are not supported by this device");
+        return NULL;
     }
 
     return device->CreateShader(
@@ -5352,4 +5376,159 @@ SDL_GPUTexture *SDL_GetGPUXRSwapchainFoveationTexture(
     }
 
     return device->GetXRSwapchainFoveationTexture(device->driverData, swapchain_texture);
+}
+
+SDL_GPUResourceTable *SDL_CreateGPUResourceTable(
+    SDL_GPUDevice *device,
+    const SDL_GPUResourceTableCreateInfo *createinfo)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    CHECK_PARAM(createinfo == NULL) {
+        SDL_InvalidParamError("createinfo");
+        return NULL;
+    }
+
+    if (!device->supports_bindless) {
+        SDL_SetError("Bindless resource tables are not supported by this device");
+        return NULL;
+    }
+
+    if (createinfo->max_textures == 0 &&
+        createinfo->max_samplers == 0 &&
+        createinfo->max_storage_buffers == 0) {
+        SDL_SetError("Resource table must request at least one texture, sampler, or storage buffer slot");
+        return NULL;
+    }
+
+    if (createinfo->max_textures > device->bindless_max_textures ||
+        createinfo->max_samplers > device->bindless_max_samplers ||
+        createinfo->max_storage_buffers > device->bindless_max_buffers) {
+        SDL_SetError("Resource table capacity exceeds device bindless limits");
+        return NULL;
+    }
+
+    return device->CreateResourceTable(device->driverData, createinfo);
+}
+
+void SDL_ReleaseGPUResourceTable(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table)
+{
+    if (table == NULL) {
+        return;
+    }
+
+    CHECK_DEVICE_MAGIC(device, );
+
+    device->ReleaseResourceTable(device->driverData, table);
+}
+
+bool SDL_UpdateGPUResourceTableTextures(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table,
+    Uint32 first_slot,
+    SDL_GPUTexture *const *textures,
+    Uint32 count)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+    CHECK_PARAM(table == NULL) {
+        SDL_InvalidParamError("table");
+        return false;
+    }
+    if (count == 0) {
+        return true;
+    }
+    CHECK_PARAM(textures == NULL) {
+        SDL_InvalidParamError("textures");
+        return false;
+    }
+    const Uint32 maxSlots = ((ResourceTableCommonHeader *)table)->max_textures;
+    if (first_slot >= maxSlots || count > maxSlots - first_slot) {
+        SDL_SetError("Resource table texture slot range out of bounds");
+        return false;
+    }
+    return device->UpdateResourceTableTextures(device->driverData, table, first_slot, textures, count);
+}
+
+bool SDL_UpdateGPUResourceTableSamplers(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table,
+    Uint32 first_slot,
+    SDL_GPUSampler *const *samplers,
+    Uint32 count)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+    CHECK_PARAM(table == NULL) {
+        SDL_InvalidParamError("table");
+        return false;
+    }
+    if (count == 0) {
+        return true;
+    }
+    CHECK_PARAM(samplers == NULL) {
+        SDL_InvalidParamError("samplers");
+        return false;
+    }
+    const Uint32 maxSlots = ((ResourceTableCommonHeader *)table)->max_samplers;
+    if (first_slot >= maxSlots || count > maxSlots - first_slot) {
+        SDL_SetError("Resource table sampler slot range out of bounds");
+        return false;
+    }
+    return device->UpdateResourceTableSamplers(device->driverData, table, first_slot, samplers, count);
+}
+
+bool SDL_UpdateGPUResourceTableStorageBuffers(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table,
+    Uint32 first_slot,
+    SDL_GPUBuffer *const *buffers,
+    Uint32 count)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+    CHECK_PARAM(table == NULL) {
+        SDL_InvalidParamError("table");
+        return false;
+    }
+    if (count == 0) {
+        return true;
+    }
+    CHECK_PARAM(buffers == NULL) {
+        SDL_InvalidParamError("buffers");
+        return false;
+    }
+    const Uint32 maxSlots = ((ResourceTableCommonHeader *)table)->max_storage_buffers;
+    if (first_slot >= maxSlots || count > maxSlots - first_slot) {
+        SDL_SetError("Resource table storage buffer slot range out of bounds");
+        return false;
+    }
+    return device->UpdateResourceTableStorageBuffers(device->driverData, table, first_slot, buffers, count);
+}
+
+void SDL_BindGPURenderPassResourceTable(
+    SDL_GPURenderPass *render_pass,
+    SDL_GPUResourceTable *table)
+{
+    CHECK_PARAM(render_pass == NULL) {
+        SDL_InvalidParamError("render_pass");
+        return;
+    }
+    if (RENDERPASS_DEVICE->debug_mode) {
+        CHECK_RENDERPASS
+    }
+    RENDERPASS_DEVICE->BindRenderPassResourceTable(RENDERPASS_COMMAND_BUFFER, table);
+}
+
+void SDL_BindGPUComputeResourceTable(
+    SDL_GPUComputePass *compute_pass,
+    SDL_GPUResourceTable *table)
+{
+    CHECK_PARAM(compute_pass == NULL) {
+        SDL_InvalidParamError("compute_pass");
+        return;
+    }
+    if (COMPUTEPASS_DEVICE->debug_mode) {
+        CHECK_COMPUTEPASS
+    }
+    COMPUTEPASS_DEVICE->BindComputeResourceTable(COMPUTEPASS_COMMAND_BUFFER, table);
 }

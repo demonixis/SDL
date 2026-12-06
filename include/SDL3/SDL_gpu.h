@@ -717,6 +717,37 @@ typedef struct SDL_GPUFence SDL_GPUFence;
 typedef struct SDL_GPUTimestampQueryPool SDL_GPUTimestampQueryPool;
 
 /**
+ * An opaque handle representing a bindless resource table that holds
+ * dynamically indexed textures, samplers, and read-only storage buffers.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUResourceTable
+ * \sa SDL_ReleaseGPUResourceTable
+ * \sa SDL_UpdateGPUResourceTableTextures
+ * \sa SDL_UpdateGPUResourceTableSamplers
+ * \sa SDL_UpdateGPUResourceTableStorageBuffers
+ * \sa SDL_BindGPURenderPassResourceTable
+ * \sa SDL_BindGPUComputeResourceTable
+ */
+typedef struct SDL_GPUResourceTable SDL_GPUResourceTable;
+
+/**
+ * A structure specifying the capacities of a bindless resource table.
+ *
+ * \since This struct is available since SDL 3.5.0.
+ *
+ * \sa SDL_CreateGPUResourceTable
+ */
+typedef struct SDL_GPUResourceTableCreateInfo
+{
+    Uint32 max_textures;        /**< Maximum number of sampled texture slots in the table. */
+    Uint32 max_samplers;        /**< Maximum number of sampler slots in the table. */
+    Uint32 max_storage_buffers; /**< Maximum number of read-only storage buffer slots in the table. */
+    SDL_PropertiesID props;     /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
+} SDL_GPUResourceTableCreateInfo;
+
+/**
  * An opaque handle representing a parametric rasterization rate map used for
  * foveated rendering on backends reporting
  * `SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP` (such as Apple Metal).
@@ -2789,6 +2820,7 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDeviceWithProperties(
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN "SDL.gpu.device.create.feature.indirect_draw_first_instance"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN                   "SDL.gpu.device.create.feature.anisotropy"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_FOVEATION_BOOLEAN                    "SDL.gpu.device.create.feature.foveation"
+#define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN                     "SDL.gpu.device.create.feature.bindless"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_PRIVATE_BOOLEAN                      "SDL.gpu.device.create.shaders.private"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN                        "SDL.gpu.device.create.shaders.spirv"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN                         "SDL.gpu.device.create.shaders.dxbc"
@@ -3126,6 +3158,10 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_COMPUTE_WRITE_BOOLEAN    "SDL.gpu.device.cap.foveation_compute_write"
 #define SDL_PROP_GPU_DEVICE_CAP_FOVEATION_SUBSAMPLED_BOOLEAN       "SDL.gpu.device.cap.foveation_subsampled"
 #define SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN  "SDL.gpu.device.cap.persistent_mapped_buffers"
+#define SDL_PROP_GPU_DEVICE_CAP_BINDLESS_RESOURCES_BOOLEAN         "SDL.gpu.device.cap.bindless_resources"
+#define SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_TEXTURES_NUMBER       "SDL.gpu.device.cap.bindless_max_textures"
+#define SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_SAMPLERS_NUMBER       "SDL.gpu.device.cap.bindless_max_samplers"
+#define SDL_PROP_GPU_DEVICE_CAP_BINDLESS_MAX_BUFFERS_NUMBER        "SDL.gpu.device.cap.bindless_max_buffers"
 #define SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER                   "SDL.gpu.device.metal.device"
 #define SDL_PROP_GPU_DEVICE_METAL_COMMAND_QUEUE_POINTER            "SDL.gpu.device.metal.command_queue"
 
@@ -3610,6 +3646,7 @@ extern SDL_DECLSPEC SDL_GPUComputePipeline * SDLCALL SDL_CreateGPUComputePipelin
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_SAMPLER_MASK_NUMBER "SDL.gpu.computepipeline.create.subsampled_sampler_mask"
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_NEAREST_MASK_NUMBER "SDL.gpu.computepipeline.create.subsampled_nearest_mask"
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_SUBSAMPLED_COARSE_MASK_NUMBER  "SDL.gpu.computepipeline.create.subsampled_coarse_mask"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN     "SDL.gpu.computepipeline.create.use_resource_table"
 
 /**
  * Creates a pipeline object to be used in a graphics workflow.
@@ -3936,6 +3973,7 @@ extern SDL_DECLSPEC SDL_GPUShader * SDLCALL SDL_CreateGPUShader(
     const SDL_GPUShaderCreateInfo *createinfo);
 
 #define SDL_PROP_GPU_SHADER_CREATE_NAME_STRING "SDL.gpu.shader.create.name"
+#define SDL_PROP_GPU_SHADER_CREATE_USE_RESOURCE_TABLE_BOOLEAN "SDL.gpu.shader.create.use_resource_table"
 
 /**
  * Creates a texture object to be used in graphics or compute workflows.
@@ -6382,6 +6420,136 @@ extern SDL_DECLSPEC SDL_PixelFormat SDLCALL SDL_GetPixelFormatFromGPUTextureForm
  * \since This function is available since SDL 3.4.0.
  */
 extern SDL_DECLSPEC SDL_GPUTextureFormat SDLCALL SDL_GetGPUTextureFormatFromPixelFormat(SDL_PixelFormat format);
+
+#define SDL_PROP_GPU_RESOURCETABLE_CREATE_NAME_STRING "SDL.gpu.resourcetable.create.name"
+
+/**
+ * Creates a bindless resource table for dynamically indexed textures,
+ * samplers, and read-only storage buffers.
+ *
+ * Shaders opting in via `SDL_PROP_GPU_SHADER_CREATE_USE_RESOURCE_TABLE_BOOLEAN`
+ * or `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_USE_RESOURCE_TABLE_BOOLEAN` access
+ * the bound table using:
+ * - SPIR-V (Vulkan): `set = 4`, `binding = 0` sampled textures, `binding = 1`
+ *   samplers, `binding = 2` read-only storage buffers.
+ * - DXIL (Direct3D 12): `t0, space4` sampled textures, `s0, space4` samplers,
+ *   `t0, space5` read-only storage buffers.
+ * - MSL (Metal): `[[buffer(30)]]` textures (`const device spvDescriptor<texture2d<float>>*`),
+ *   `[[buffer(29)]]` samplers (`const device spvDescriptor<sampler>*`),
+ *   `[[buffer(28)]]` storage buffers (`const device spvDescriptor<const device T*>*`).
+ *
+ * Resources referenced by a live resource table should not be cycled without
+ * updating the corresponding slot.
+ *
+ * \param device a GPU Context.
+ * \param createinfo a struct describing the table capacities.
+ * \returns a resource table on success, or NULL on failure; call
+ *          SDL_GetError() for more information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC SDL_GPUResourceTable * SDLCALL SDL_CreateGPUResourceTable(
+    SDL_GPUDevice *device,
+    const SDL_GPUResourceTableCreateInfo *createinfo);
+
+/**
+ * Frees the given resource table as soon as it is safe to do so.
+ *
+ * \param device a GPU Context.
+ * \param table a resource table to release (NULL is a no-op).
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUResourceTable(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table);
+
+/**
+ * Updates a contiguous range of sampled texture slots in a resource table.
+ * Passing NULL in an entry clears that slot.
+ *
+ * \param device a GPU Context.
+ * \param table a resource table.
+ * \param first_slot the first texture slot to update.
+ * \param textures an array of `count` texture pointers (entries may be NULL).
+ * \param count the number of texture slots to update.
+ * \returns true on success, or false on failure; call SDL_GetError() for more
+ *          information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_UpdateGPUResourceTableTextures(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table,
+    Uint32 first_slot,
+    SDL_GPUTexture *const *textures,
+    Uint32 count);
+
+/**
+ * Updates a contiguous range of sampler slots in a resource table.
+ * Passing NULL in an entry clears that slot.
+ *
+ * \param device a GPU Context.
+ * \param table a resource table.
+ * \param first_slot the first sampler slot to update.
+ * \param samplers an array of `count` sampler pointers (entries may be NULL).
+ * \param count the number of sampler slots to update.
+ * \returns true on success, or false on failure; call SDL_GetError() for more
+ *          information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_UpdateGPUResourceTableSamplers(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table,
+    Uint32 first_slot,
+    SDL_GPUSampler *const *samplers,
+    Uint32 count);
+
+/**
+ * Updates a contiguous range of read-only storage buffer slots in a resource
+ * table. Passing NULL in an entry clears that slot.
+ *
+ * \param device a GPU Context.
+ * \param table a resource table.
+ * \param first_slot the first storage buffer slot to update.
+ * \param buffers an array of `count` buffer pointers (entries may be NULL).
+ * \param count the number of storage buffer slots to update.
+ * \returns true on success, or false on failure; call SDL_GetError() for more
+ *          information.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_UpdateGPUResourceTableStorageBuffers(
+    SDL_GPUDevice *device,
+    SDL_GPUResourceTable *table,
+    Uint32 first_slot,
+    SDL_GPUBuffer *const *buffers,
+    Uint32 count);
+
+/**
+ * Binds a resource table for subsequent draws in a render pass.
+ *
+ * \param render_pass a render pass handle.
+ * \param table a resource table, or NULL to unbind.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_BindGPURenderPassResourceTable(
+    SDL_GPURenderPass *render_pass,
+    SDL_GPUResourceTable *table);
+
+/**
+ * Binds a resource table for subsequent dispatches in a compute pass.
+ *
+ * \param compute_pass a compute pass handle.
+ * \param table a resource table, or NULL to unbind.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeResourceTable(
+    SDL_GPUComputePass *compute_pass,
+    SDL_GPUResourceTable *table);
 
 #ifdef SDL_PLATFORM_GDK
 
