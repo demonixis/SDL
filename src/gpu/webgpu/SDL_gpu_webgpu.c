@@ -1505,26 +1505,6 @@ static void WEBGPU_INTERNAL_InitDeviceProperties(WebGPURenderer *renderer)
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
         0);
-    SDL_SetBooleanProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_SPATIAL_SCALER_BOOLEAN,
-        false);
-    SDL_SetBooleanProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_BOOLEAN,
-        false);
-    SDL_SetBooleanProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_REACTIVE_MASK_BOOLEAN,
-        false);
-    SDL_SetFloatProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MIN_SCALE_FLOAT,
-        0.0f);
-    SDL_SetFloatProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MAX_SCALE_FLOAT,
-        0.0f);
 
     if (wgpuAdapterGetInfo(renderer->adapter, &info) == WGPUStatus_Success) {
         WEBGPU_INTERNAL_SetStringViewProperty(renderer->props, SDL_PROP_GPU_DEVICE_NAME_STRING, info.device);
@@ -2223,36 +2203,6 @@ static void WEBGPU_BindComputeAccelerationStructures(
     (void)firstSlot;
     (void)accelerationStructures;
     (void)numBindings;
-}
-
-static SDL_GPUScaler *WEBGPU_CreateScaler(
-    SDL_GPURenderer *driverData,
-    const SDL_GPUScalerCreateInfo *createinfo)
-{
-    (void)driverData;
-    (void)createinfo;
-    SDL_SetError("GPU scaler is not supported on the WebGPU backend");
-    return NULL;
-}
-
-static void WEBGPU_ReleaseScaler(
-    SDL_GPURenderer *driverData,
-    SDL_GPUScaler *scaler)
-{
-    (void)driverData;
-    (void)scaler;
-}
-
-static bool WEBGPU_EncodeScaler(
-    SDL_GPUCommandBuffer *commandBuffer,
-    SDL_GPUScaler *scaler,
-    const SDL_GPUScalerEncodeInfo *encodeinfo)
-{
-    (void)commandBuffer;
-    (void)scaler;
-    (void)encodeinfo;
-    SDL_SetError("GPU scaler is not supported on the WebGPU backend");
-    return false;
 }
 
 static void WEBGPU_ReleaseTimestampQueryPool(

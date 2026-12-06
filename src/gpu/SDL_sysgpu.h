@@ -177,23 +177,6 @@ typedef struct AccelerationStructureCommonHeader
     Uint64 size;
 } AccelerationStructureCommonHeader;
 
-typedef struct ScalerCommonHeader
-{
-    SDL_GPUScalerMode mode;
-    SDL_GPUScalerColorMode color_mode;
-    SDL_GPUTextureFormat color_format;
-    SDL_GPUTextureFormat output_format;
-    SDL_GPUTextureFormat depth_format;
-    SDL_GPUTextureFormat motion_format;
-    SDL_GPUTextureFormat reactive_format;
-    Uint32 input_width;
-    Uint32 input_height;
-    Uint32 output_width;
-    Uint32 output_height;
-    bool enable_auto_exposure;
-    bool enable_dynamic_resolution;
-} ScalerCommonHeader;
-
 typedef struct GraphicsPipelineCommonHeader
 {
     Uint32 num_vertex_samplers;
@@ -1466,19 +1449,6 @@ struct SDL_GPUDevice
         SDL_GPUAccelerationStructure *const *accelerationStructures,
         Uint32 numBindings);
 
-    SDL_GPUScaler *(*CreateScaler)(
-        SDL_GPURenderer *driverData,
-        const SDL_GPUScalerCreateInfo *createinfo);
-
-    void (*ReleaseScaler)(
-        SDL_GPURenderer *driverData,
-        SDL_GPUScaler *scaler);
-
-    bool (*EncodeScaler)(
-        SDL_GPUCommandBuffer *commandBuffer,
-        SDL_GPUScaler *scaler,
-        const SDL_GPUScalerEncodeInfo *encodeinfo);
-
     // Optional Metal interop / external drawable present hooks (NULL on non-Metal backends)
 
     void *(*GetMetalCommandBuffer)(
@@ -1651,10 +1621,7 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(BuildAccelerationStructure, name)           \
     ASSIGN_DRIVER_FUNC(CopyAccelerationStructure, name)            \
     ASSIGN_DRIVER_FUNC(EndAccelerationStructurePass, name)         \
-    ASSIGN_DRIVER_FUNC(BindComputeAccelerationStructures, name)    \
-    ASSIGN_DRIVER_FUNC(CreateScaler, name)                         \
-    ASSIGN_DRIVER_FUNC(ReleaseScaler, name)                        \
-    ASSIGN_DRIVER_FUNC(EncodeScaler, name)
+    ASSIGN_DRIVER_FUNC(BindComputeAccelerationStructures, name)
 
 typedef struct SDL_GPUBootstrap
 {

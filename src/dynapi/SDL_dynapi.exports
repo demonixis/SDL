@@ -1371,6 +1371,3 @@ _SDL_BuildGPUAccelerationStructure
 _SDL_CopyGPUAccelerationStructure
 _SDL_EndGPUAccelerationStructurePass
 _SDL_BindGPUComputeAccelerationStructures
-_SDL_CreateGPUScaler
-_SDL_ReleaseGPUScaler
-_SDL_EncodeGPUScaler

@@ -12893,36 +12893,6 @@ static void VULKAN_BindComputeAccelerationStructures(
     }
 }
 
-static SDL_GPUScaler *VULKAN_CreateScaler(
-    SDL_GPURenderer *driverData,
-    const SDL_GPUScalerCreateInfo *createinfo)
-{
-    (void)driverData;
-    (void)createinfo;
-    SDL_SetError("GPU scaler is not supported on the Vulkan backend");
-    return NULL;
-}
-
-static void VULKAN_ReleaseScaler(
-    SDL_GPURenderer *driverData,
-    SDL_GPUScaler *scaler)
-{
-    (void)driverData;
-    (void)scaler;
-}
-
-static bool VULKAN_EncodeScaler(
-    SDL_GPUCommandBuffer *commandBuffer,
-    SDL_GPUScaler *scaler,
-    const SDL_GPUScalerEncodeInfo *encodeinfo)
-{
-    (void)commandBuffer;
-    (void)scaler;
-    (void)encodeinfo;
-    SDL_SetError("GPU scaler is not supported on the Vulkan backend");
-    return false;
-}
-
 static void VULKAN_INTERNAL_ReturnFenceToPool(
     VulkanRenderer *renderer,
     VulkanFenceHandle *fenceHandle)
@@ -17584,26 +17554,6 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,
         renderer->supportsRayTracing ? (Sint64)renderer->rtScratchAlignment : 0);
-    SDL_SetBooleanProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_SPATIAL_SCALER_BOOLEAN,
-        false);
-    SDL_SetBooleanProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_BOOLEAN,
-        false);
-    SDL_SetBooleanProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_REACTIVE_MASK_BOOLEAN,
-        false);
-    SDL_SetFloatProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MIN_SCALE_FLOAT,
-        0.0f);
-    SDL_SetFloatProperty(
-        renderer->props,
-        SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MAX_SCALE_FLOAT,
-        0.0f);
     VULKAN_INTERNAL_CreatePipelineCache(renderer, props);
 
     // FIXME: just move this into this function

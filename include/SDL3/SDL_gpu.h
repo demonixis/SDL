@@ -771,18 +771,6 @@ typedef struct SDL_GPUAccelerationStructure SDL_GPUAccelerationStructure;
 typedef struct SDL_GPUAccelerationStructurePass SDL_GPUAccelerationStructurePass;
 
 /**
- * An opaque handle representing a hardware/platform upscaler (such as Apple MetalFX
- * Spatial or Temporal scaler).
- *
- * \since This struct is available since SDL 3.5.0.
- *
- * \sa SDL_CreateGPUScaler
- * \sa SDL_ReleaseGPUScaler
- * \sa SDL_EncodeGPUScaler
- */
-typedef struct SDL_GPUScaler SDL_GPUScaler;
-
-/**
  * An opaque handle representing a parametric rasterization rate map used for
  * foveated rendering on backends reporting
  * `SDL_GPU_FOVEATIONMETHOD_RASTERIZATION_RATE_MAP` (such as Apple Metal).
@@ -3349,11 +3337,6 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUD
 #define SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_INLINE_BOOLEAN          "SDL.gpu.device.cap.raytracing_inline"
 #define SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN      "SDL.gpu.device.cap.raytracing_compaction"
 #define SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER "SDL.gpu.device.cap.raytracing_scratch_alignment"
-#define SDL_PROP_GPU_DEVICE_CAP_SPATIAL_SCALER_BOOLEAN             "SDL.gpu.device.cap.spatial_scaler"
-#define SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_BOOLEAN            "SDL.gpu.device.cap.temporal_scaler"
-#define SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_REACTIVE_MASK_BOOLEAN "SDL.gpu.device.cap.temporal_scaler_reactive_mask"
-#define SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MIN_SCALE_FLOAT    "SDL.gpu.device.cap.temporal_scaler_min_scale"
-#define SDL_PROP_GPU_DEVICE_CAP_TEMPORAL_SCALER_MAX_SCALE_FLOAT    "SDL.gpu.device.cap.temporal_scaler_max_scale"
 #define SDL_PROP_GPU_DEVICE_METAL_DEVICE_POINTER                   "SDL.gpu.device.metal.device"
 #define SDL_PROP_GPU_DEVICE_METAL_COMMAND_QUEUE_POINTER            "SDL.gpu.device.metal.command_queue"
 
@@ -6864,120 +6847,6 @@ extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeAccelerationStructures(
     Uint32 first_slot,
     SDL_GPUAccelerationStructure *const *acceleration_structures,
     Uint32 num_bindings);
-
-/**
- * Specifies the operating mode of an SDL_GPUScaler.
- *
- * \since This enum is available since SDL 3.5.0.
- */
-typedef enum SDL_GPUScalerMode
-{
-    SDL_GPU_SCALERMODE_SPATIAL,  /**< Single-frame edge-preserving spatial upscaling (e.g. MetalFX Spatial). */
-    SDL_GPU_SCALERMODE_TEMPORAL  /**< Multi-frame temporal super-resolution (e.g. MetalFX Temporal). */
-} SDL_GPUScalerMode;
-
-/**
- * Specifies the color space of input and output textures for spatial scaling.
- *
- * \since This enum is available since SDL 3.5.0.
- */
-typedef enum SDL_GPUScalerColorMode
-{
-    SDL_GPU_SCALERCOLORMODE_PERCEPTUAL, /**< Perceptual / sRGB-encoded color in [0, 1]. */
-    SDL_GPU_SCALERCOLORMODE_LINEAR,     /**< Linear color in [0, 1]. */
-    SDL_GPU_SCALERCOLORMODE_HDR         /**< Linear high-dynamic-range color. */
-} SDL_GPUScalerColorMode;
-
-/**
- * Parameters specifying the creation of an SDL_GPUScaler.
- *
- * \since This struct is available since SDL 3.5.0.
- */
-typedef struct SDL_GPUScalerCreateInfo
-{
-    SDL_GPUScalerMode mode;
-    SDL_GPUScalerColorMode color_mode;       /**< Used for SPATIAL mode; ignored for TEMPORAL (always linear HDR). */
-    SDL_GPUTextureFormat color_format;       /**< Format of input color texture. */
-    SDL_GPUTextureFormat output_format;      /**< Format of output texture. */
-    SDL_GPUTextureFormat depth_format;       /**< Format of input depth texture (TEMPORAL only). */
-    SDL_GPUTextureFormat motion_format;      /**< Format of input motion vector texture (TEMPORAL only). */
-    SDL_GPUTextureFormat reactive_format;    /**< Optional reactive mask format (TEMPORAL only; INVALID to disable). */
-    Uint32 input_width;                      /**< Maximum input width in pixels. */
-    Uint32 input_height;                     /**< Maximum input height in pixels. */
-    Uint32 output_width;                     /**< Output width in pixels. */
-    Uint32 output_height;                    /**< Output height in pixels. */
-    bool enable_auto_exposure;               /**< TEMPORAL: let the scaler compute exposure automatically. */
-    bool enable_dynamic_resolution;          /**< TEMPORAL: allow per-frame input_content_width/height changes. */
-    float min_input_scale;                   /**< TEMPORAL dynamic resolution minimum scale (0 uses device minimum). */
-    float max_input_scale;                   /**< TEMPORAL dynamic resolution maximum scale (0 uses 1.0). */
-    SDL_PropertiesID props;                  /**< Optional creation properties for extensions. */
-} SDL_GPUScalerCreateInfo;
-
-/**
- * Per-frame inputs and parameters for encoding an SDL_GPUScaler pass.
- *
- * \since This struct is available since SDL 3.5.0.
- */
-typedef struct SDL_GPUScalerEncodeInfo
-{
-    SDL_GPUTexture *color_texture;           /**< Input color texture (required). */
-    SDL_GPUTexture *output_texture;          /**< Output texture (required; must have private/writable storage). */
-    SDL_GPUTexture *depth_texture;           /**< Input depth texture (required for TEMPORAL). */
-    SDL_GPUTexture *motion_texture;          /**< Input motion texture (required for TEMPORAL). */
-    SDL_GPUTexture *reactive_texture;        /**< Optional reactive mask texture (TEMPORAL when reactive_format != INVALID). */
-    SDL_GPUTexture *exposure_texture;        /**< Optional 1x1 R16F exposure texture (TEMPORAL when auto_exposure is false). */
-    Uint32 input_content_width;              /**< Active input width in pixels (0 uses scaler input_width). */
-    Uint32 input_content_height;             /**< Active input height in pixels (0 uses scaler input_height). */
-    float jitter_offset_x;                   /**< TEMPORAL: subpixel X jitter in input pixels. */
-    float jitter_offset_y;                   /**< TEMPORAL: subpixel Y jitter in input pixels. */
-    float motion_vector_scale_x;             /**< TEMPORAL: horizontal multiplier converting motion texels to input pixels. */
-    float motion_vector_scale_y;             /**< TEMPORAL: vertical multiplier converting motion texels to input pixels. */
-    float pre_exposure;                      /**< TEMPORAL: pre-exposure multiplier on color_texture (<= 0 uses 1.0). */
-    bool depth_reversed;                     /**< TEMPORAL: true for reverse-Z (near=1, far=0). */
-    bool reset;                              /**< TEMPORAL: true to discard previous frame history. */
-} SDL_GPUScalerEncodeInfo;
-
-/**
- * Creates a hardware/platform upscaler instance (e.g. MetalFX Spatial or Temporal).
- *
- * \param device a GPU context.
- * \param createinfo parameters describing the scaler mode, formats, and dimensions.
- * \returns a new scaler handle, or NULL on failure.
- *
- * \since This function is available since SDL 3.5.0.
- */
-extern SDL_DECLSPEC SDL_GPUScaler * SDLCALL SDL_CreateGPUScaler(
-    SDL_GPUDevice *device,
-    const SDL_GPUScalerCreateInfo *createinfo);
-
-/**
- * Releases a GPU scaler as soon as all in-flight command buffers using it have finished.
- *
- * \param device a GPU context.
- * \param scaler a scaler handle to release (NULL is a no-op).
- *
- * \since This function is available since SDL 3.5.0.
- */
-extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUScaler(
-    SDL_GPUDevice *device,
-    SDL_GPUScaler *scaler);
-
-/**
- * Encodes a GPU scaling pass directly into a command buffer.
- *
- * Must be called outside any active render, compute, copy, or acceleration structure pass.
- *
- * \param command_buffer a command buffer.
- * \param scaler a scaler handle created with SDL_CreateGPUScaler.
- * \param encodeinfo per-frame textures and scaling parameters.
- * \returns true on success, or false on failure.
- *
- * \since This function is available since SDL 3.5.0.
- */
-extern SDL_DECLSPEC bool SDLCALL SDL_EncodeGPUScaler(
-    SDL_GPUCommandBuffer *command_buffer,
-    SDL_GPUScaler *scaler,
-    const SDL_GPUScalerEncodeInfo *encodeinfo);
 
 #ifdef SDL_PLATFORM_GDK
 
