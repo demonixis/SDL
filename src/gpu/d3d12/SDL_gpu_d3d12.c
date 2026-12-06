@@ -2849,6 +2849,18 @@ static void D3D12_INTERNAL_TrackComputePipeline(
         usedComputePipelineCapacity)
 }
 
+static void D3D12_INTERNAL_TrackAccelerationStructure(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12AccelerationStructure *as)
+{
+    TRACK_RESOURCE(
+        as,
+        D3D12AccelerationStructure *,
+        usedAccelerationStructures,
+        usedAccelerationStructureCount,
+        usedAccelerationStructureCapacity)
+}
+
 #undef TRACK_RESOURCE
 
 // Debug Naming
@@ -6271,6 +6283,8 @@ static void D3D12_INTERNAL_DestroyResourceTable(
     SDL_free(table);
 }
 
+static void D3D12_INTERNAL_SetGPUDescriptorHeaps(D3D12CommandBuffer *commandBuffer);
+
 static void D3D12_INTERNAL_UploadResourceTableToGPUHeaps(
     D3D12CommandBuffer *commandBuffer,
     D3D12ResourceTable *table)
@@ -9548,18 +9562,6 @@ static void D3D12_BindComputeResourceTable(
 }
 
 // Ray Tracing Acceleration Structures
-
-static void D3D12_INTERNAL_TrackAccelerationStructure(
-    D3D12CommandBuffer *commandBuffer,
-    D3D12AccelerationStructure *as)
-{
-    TRACK_RESOURCE(
-        as,
-        D3D12AccelerationStructure *,
-        usedAccelerationStructures,
-        usedAccelerationStructureCount,
-        usedAccelerationStructureCapacity)
-}
 
 static void D3D12_INTERNAL_DestroyAccelerationStructure(
     D3D12AccelerationStructure *as)
