@@ -3952,7 +3952,8 @@ SDL_GPUComputePass *SDL_BeginGPUComputePass(
                 return NULL;
             }
 
-            if (storage_texture_bindings[i].layer >= header->info.layer_count_or_depth) {
+            if (storage_texture_bindings[i].layer != SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS &&
+                storage_texture_bindings[i].layer >= header->info.layer_count_or_depth) {
                 SDL_assert_release(!"Storage texture layer index must be less than the texture's layer count!");
                 return NULL;
             }

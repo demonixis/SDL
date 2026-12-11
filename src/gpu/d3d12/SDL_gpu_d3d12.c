@@ -879,6 +879,8 @@ struct D3D12Texture
 
     D3D12TextureSubresource *subresources;
     Uint32 subresourceCount; /* layerCount * num_levels */
+    D3D12StagingDescriptor *arrayUavHandles; /* per-mip TEXTURE2DARRAY UAVs for SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS */
+    Uint32 arrayUavHandleCount;
 
     ID3D12Resource *resource;
     D3D12StagingDescriptor srvHandle;
@@ -1202,6 +1204,7 @@ struct D3D12CommandBuffer
 
     // Track these separately because they are bound when the compute pass begins
     D3D12TextureSubresource *computeReadWriteStorageTextureSubresources[MAX_COMPUTE_WRITE_TEXTURES];
+    Uint32 computeReadWriteStorageTextureLayerCounts[MAX_COMPUTE_WRITE_TEXTURES];
     Uint32 computeReadWriteStorageTextureSubresourceCount;
     D3D12Buffer *computeReadWriteStorageBuffers[MAX_COMPUTE_WRITE_BUFFERS];
     Uint32 computeReadWriteStorageBufferCount;
@@ -1587,6 +1590,14 @@ static void D3D12_INTERNAL_DestroyTexture(
             &subresource->dsvHandle);
     }
     SDL_free(texture->subresources);
+
+    if (texture->arrayUavHandles) {
+        for (Uint32 i = 0; i < texture->arrayUavHandleCount; i += 1) {
+            D3D12_INTERNAL_ReleaseStagingDescriptorHandle(
+                &texture->arrayUavHandles[i]);
+        }
+        SDL_free(texture->arrayUavHandles);
+    }
 
     for (Uint32 i = 0; i < texture->layeredAttachmentViewCount; i += 1) {
         D3D12_INTERNAL_ReleaseStagingDescriptorHandle(
@@ -4739,6 +4750,42 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
         }
     }
 
+    if (needsUAV &&
+        (createinfo->type == SDL_GPU_TEXTURETYPE_2D_ARRAY ||
+         createinfo->type == SDL_GPU_TEXTURETYPE_CUBE ||
+         createinfo->type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY)) {
+        texture->arrayUavHandles = (D3D12StagingDescriptor *)SDL_calloc(
+            createinfo->num_levels, sizeof(D3D12StagingDescriptor));
+        if (!texture->arrayUavHandles) {
+            D3D12_INTERNAL_DestroyTexture(texture);
+            return NULL;
+        }
+        texture->arrayUavHandleCount = createinfo->num_levels;
+
+        for (Uint32 levelIndex = 0; levelIndex < createinfo->num_levels; levelIndex += 1) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc;
+
+            D3D12_INTERNAL_AssignStagingDescriptorHandle(
+                renderer,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                &texture->arrayUavHandles[levelIndex]);
+
+            uavDesc.Format = SDLToD3D12_TextureFormat[createinfo->format];
+            uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            uavDesc.Texture2DArray.MipSlice = levelIndex;
+            uavDesc.Texture2DArray.FirstArraySlice = 0;
+            uavDesc.Texture2DArray.ArraySize = layerCount;
+            uavDesc.Texture2DArray.PlaneSlice = 0;
+
+            ID3D12Device_CreateUnorderedAccessView(
+                renderer->device,
+                texture->resource,
+                NULL,
+                &uavDesc,
+                texture->arrayUavHandles[levelIndex].cpuHandle);
+        }
+    }
+
     D3D12_INTERNAL_SetResourceName(
         renderer,
         texture->resource,
@@ -7109,17 +7156,39 @@ static void D3D12_BeginComputePass(
     if (numStorageTextureBindings > 0) {
         for (Uint32 i = 0; i < numStorageTextureBindings; i += 1) {
             D3D12TextureContainer *container = (D3D12TextureContainer *)storageTextureBindings[i].texture;
+            const bool bindAllLayers = (storageTextureBindings[i].layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS);
+            const Uint32 baseLayer = bindAllLayers ? 0 : storageTextureBindings[i].layer;
+            const Uint32 texLayerCount =
+                (container->header.info.type == SDL_GPU_TEXTURETYPE_3D)
+                    ? 1u
+                    : container->header.info.layer_count_or_depth;
+            const Uint32 layerCount = bindAllLayers ? texLayerCount : 1u;
 
             D3D12TextureSubresource *subresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
                 d3d12CommandBuffer,
                 container,
-                storageTextureBindings[i].layer,
+                baseLayer,
                 storageTextureBindings[i].mip_level,
                 storageTextureBindings[i].cycle,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
+            for (Uint32 l = 1; l < layerCount; l += 1) {
+                D3D12TextureSubresource *extraLayer = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
+                    d3d12CommandBuffer,
+                    container,
+                    baseLayer + l,
+                    storageTextureBindings[i].mip_level,
+                    false,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                (void)extraLayer;
+            }
+
             d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i] = subresource;
-            d3d12CommandBuffer->computeReadWriteStorageTextureDescriptorHandles[i] = subresource->uavHandle.cpuHandle;
+            d3d12CommandBuffer->computeReadWriteStorageTextureLayerCounts[i] = layerCount;
+            d3d12CommandBuffer->computeReadWriteStorageTextureDescriptorHandles[i] =
+                (bindAllLayers && subresource->parent->arrayUavHandles != NULL)
+                    ? subresource->parent->arrayUavHandles[storageTextureBindings[i].mip_level].cpuHandle
+                    : subresource->uavHandle.cpuHandle;
 
             D3D12_INTERNAL_TrackTexture(
                 d3d12CommandBuffer,
@@ -7547,13 +7616,25 @@ static void D3D12_EndComputePass(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
 
     for (Uint32 i = 0; i < d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount; i += 1) {
-        if (d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i]) {
-            D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
-                d3d12CommandBuffer,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i]);
+        D3D12TextureSubresource *baseSubresource = d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i];
+        if (baseSubresource) {
+            const Uint32 layerCount = (d3d12CommandBuffer->computeReadWriteStorageTextureLayerCounts[i] > 0)
+                ? d3d12CommandBuffer->computeReadWriteStorageTextureLayerCounts[i]
+                : 1u;
+            for (Uint32 l = 0; l < layerCount; l += 1) {
+                D3D12TextureSubresource *layerSubresource =
+                    &baseSubresource->parent->subresources[D3D12_INTERNAL_CalcSubresource(
+                        baseSubresource->level,
+                        baseSubresource->layer + l,
+                        baseSubresource->parent->container->header.info.num_levels)];
+                D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                    d3d12CommandBuffer,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    layerSubresource);
+            }
 
             d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i] = NULL;
+            d3d12CommandBuffer->computeReadWriteStorageTextureLayerCounts[i] = 0;
         }
     }
     d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount = 0;
@@ -9305,6 +9386,7 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
     SDL_zeroa(commandBuffer->computeReadOnlyStorageTextures);
     SDL_zeroa(commandBuffer->computeReadOnlyStorageBuffers);
     SDL_zeroa(commandBuffer->computeReadWriteStorageTextureSubresources);
+    SDL_zeroa(commandBuffer->computeReadWriteStorageTextureLayerCounts);
     SDL_zeroa(commandBuffer->computeReadWriteStorageBuffers);
     SDL_zeroa(commandBuffer->computeUniformBuffers);
 

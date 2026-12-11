@@ -2765,6 +2765,16 @@ typedef struct SDL_GPUStorageBufferReadWriteBinding
 } SDL_GPUStorageBufferReadWriteBinding;
 
 /**
+ * Special layer index for SDL_GPUStorageTextureReadWriteBinding::layer that
+ * binds all array layers `[0, layer_count_or_depth)` at `mip_level` as a
+ * layered storage texture (`RWTexture2DArray` / `texture2d_array<..., access::write>`).
+ * On 2D textures this behaves identically to layer 0.
+ *
+ * \sa SDL_GPUStorageTextureReadWriteBinding
+ */
+#define SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS 0xFFFFFFFFu
+
+/**
  * A structure specifying parameters related to binding textures in a compute
  * pass.
  *
@@ -2776,7 +2786,7 @@ typedef struct SDL_GPUStorageTextureReadWriteBinding
 {
     SDL_GPUTexture *texture;  /**< The texture to bind. Must have been created with SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE or SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE. */
     Uint32 mip_level;         /**< The mip level index to bind. */
-    Uint32 layer;             /**< The layer index to bind. */
+    Uint32 layer;             /**< The layer index to bind, or SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS to bind all layers `[0, layer_count_or_depth)` of a 2D_ARRAY/CUBE/CUBE_ARRAY texture at `mip_level` as a layered storage image (`RWTexture2DArray` / `texture2d_array<..., access::write>`); behaves as layer 0 on 2D textures. */
     bool cycle;               /**< true cycles the texture if it is already bound. */
     Uint8 padding1;
     Uint8 padding2;

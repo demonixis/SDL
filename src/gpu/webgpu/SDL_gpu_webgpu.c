@@ -5624,7 +5624,16 @@ static void WEBGPU_INTERNAL_BindComputeReadWriteStorageTextures(WebGPUCommandBuf
         }
 
         WebGPUTextureContainer *texture = (WebGPUTextureContainer *)bindings[i].texture;
-        Uint32 index = WEBGPU_INTERNAL_GetTextureViewIndex(bindings[i].layer, bindings[i].mip_level, texture->header.info.num_levels);
+        Uint32 layer = bindings[i].layer;
+        if (layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS) {
+            if (texture->header.info.type != SDL_GPU_TEXTURETYPE_2D &&
+                texture->header.info.type != SDL_GPU_TEXTURETYPE_3D &&
+                texture->header.info.layer_count_or_depth > 1) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS is not yet supported on WebGPU for multi-layer textures; binding layer 0");
+            }
+            layer = 0;
+        }
+        Uint32 index = WEBGPU_INTERNAL_GetTextureViewIndex(layer, bindings[i].mip_level, texture->header.info.num_levels);
 
         cmdBuf->computeStageBinds.boundReadWriteStorageTextures[i] = texture->activeTexture->textureViews[index];
         WEBGPU_INTERNAL_TrackTexture(cmdBuf, texture->activeTexture);

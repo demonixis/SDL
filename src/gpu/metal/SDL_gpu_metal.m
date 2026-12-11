@@ -4496,10 +4496,27 @@ static void METAL_BeginComputePass(
 
             METAL_INTERNAL_TrackTexture(metalCommandBuffer, texture);
 
+            const bool bindAllLayers = (storageTextureBindings[i].layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS);
+            const SDL_GPUTextureType texType = textureContainer->header.info.type;
+            MTLTextureType viewType = SDLToMetal_TextureType(texType, false);
+            NSRange sliceRange;
+            if (bindAllLayers) {
+                if (texType == SDL_GPU_TEXTURETYPE_2D_ARRAY ||
+                    texType == SDL_GPU_TEXTURETYPE_CUBE ||
+                    texType == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) {
+                    viewType = MTLTextureType2DArray;
+                    sliceRange = NSMakeRange(0, textureContainer->header.info.layer_count_or_depth);
+                } else {
+                    sliceRange = NSMakeRange(0, 1);
+                }
+            } else {
+                sliceRange = NSMakeRange(storageTextureBindings[i].layer, 1);
+            }
+
             textureView = [texture->handle newTextureViewWithPixelFormat:SDLToMetal_TextureFormat(textureContainer->header.info.format)
-                                                             textureType:SDLToMetal_TextureType(textureContainer->header.info.type, false)
+                                                             textureType:viewType
                                                                   levels:NSMakeRange(storageTextureBindings[i].mip_level, 1)
-                                                                  slices:NSMakeRange(storageTextureBindings[i].layer, 1)];
+                                                                  slices:sliceRange];
 
             metalCommandBuffer->computeReadWriteTextures[i] = textureView;
         }
