@@ -479,7 +479,6 @@ typedef struct MetalTextureContainer
     Uint8 canBeCycled;
 
     Uint32 textureCapacity;
-    Uint32 textureCount;
     MetalTexture **textures;
 
     char *debugName;
@@ -1234,7 +1233,7 @@ static MetalLibraryFunction METAL_INTERNAL_CompileShader(
 static void METAL_INTERNAL_DestroyTextureContainer(
     MetalTextureContainer *container)
 {
-    for (Uint32 i = 0; i < container->textureCount; i += 1) {
+    for (Uint32 i = 0; i < container->header.backing_count; i += 1) {
         MetalTexture *texture = container->textures[i];
         for (Uint32 j = 0; j < texture->layeredViewCount; j += 1) {
             texture->layeredViews[j]->view = nil;
@@ -1658,7 +1657,7 @@ static void METAL_SetTextureName(
 
             container->debugName = SDL_strdup(text);
 
-            for (Uint32 i = 0; i < container->textureCount; i += 1) {
+            for (Uint32 i = 0; i < container->header.backing_count; i += 1) {
                 container->textures[i]->handle.label = @(text);
             }
         }
@@ -2121,6 +2120,14 @@ static bool METAL_MapRasterizationRateCoordinates(
     }
 }
 
+static bool METAL_INTERNAL_UsesMemorylessStorage(MetalTexture *texture)
+{
+    if (@available(macOS 11.0, iOS 10.0, tvOS 10.0, *)) {
+        return texture->handle.storageMode == MTLStorageModeMemoryless;
+    }
+    return false;
+}
+
 // This function assumes that it's called from within an autorelease pool
 static MetalTextureContainer *METAL_INTERNAL_CreateExternalTextureContainer(
     MetalRenderer *renderer,
@@ -2223,7 +2230,7 @@ static MetalTextureContainer *METAL_INTERNAL_CreateExternalTextureContainer(
 
     container->activeTexture = texture;
     container->textureCapacity = 1;
-    container->textureCount = 1;
+    SDL_GPU_InitTextureBacking(&container->header, METAL_INTERNAL_UsesMemorylessStorage(texture));
     container->textures = SDL_calloc(container->textureCapacity, sizeof(MetalTexture *));
     if (container->textures == NULL) {
         SDL_DestroyProperties(container->header.info.props);
@@ -2291,7 +2298,7 @@ static SDL_GPUTexture *METAL_CreateTexture(
 
         container->activeTexture = texture;
         container->textureCapacity = 1;
-        container->textureCount = 1;
+        SDL_GPU_InitTextureBacking(&container->header, METAL_INTERNAL_UsesMemorylessStorage(texture));
         container->textures = SDL_calloc(
             container->textureCapacity, sizeof(MetalTexture *));
         container->textures[0] = texture;
@@ -2315,7 +2322,7 @@ static MetalTexture *METAL_INTERNAL_PrepareTextureForWrite(
 
     // Cycle the active texture handle if needed
     if (cycle && container->canBeCycled) {
-        for (i = 0; i < container->textureCount; i += 1) {
+        for (i = 0; i < container->header.backing_count; i += 1) {
             if (SDL_GetAtomicInt(&container->textures[i]->referenceCount) == 0) {
                 container->activeTexture = container->textures[i];
                 return container->activeTexture;
@@ -2325,16 +2332,17 @@ static MetalTexture *METAL_INTERNAL_PrepareTextureForWrite(
         EXPAND_ARRAY_IF_NEEDED(
             container->textures,
             MetalTexture *,
-            container->textureCount + 1,
+            container->header.backing_count + 1,
             container->textureCapacity,
             container->textureCapacity + 1);
 
-        container->textures[container->textureCount] = METAL_INTERNAL_CreateTexture(
-            renderer,
-            &container->header.info);
-        container->textureCount += 1;
-
-        container->activeTexture = container->textures[container->textureCount - 1];
+        MetalTexture *texture = METAL_INTERNAL_CreateTexture(renderer, &container->header.info);
+        if (!texture) {
+            return container->activeTexture;
+        }
+        container->textures[container->header.backing_count] = texture;
+        SDL_GPU_AddTextureBacking(&container->header, METAL_INTERNAL_UsesMemorylessStorage(texture));
+        container->activeTexture = texture;
     }
 
     return container->activeTexture;
@@ -4987,7 +4995,7 @@ static void METAL_INTERNAL_PerformPendingDestroys(
 
     for (i = renderer->textureContainersToDestroyCount - 1; i >= 0; i -= 1) {
         referenceCount = 0;
-        for (j = 0; j < renderer->textureContainersToDestroy[i]->textureCount; j += 1) {
+        for (j = 0; j < renderer->textureContainersToDestroy[i]->header.backing_count; j += 1) {
             referenceCount += SDL_GetAtomicInt(&renderer->textureContainersToDestroy[i]->textures[j]->referenceCount);
         }
 
@@ -6063,7 +6071,7 @@ static bool METAL_INTERNAL_CreateSwapchain(
     windowData->textureContainer.canBeCycled = 0;
     windowData->textureContainer.activeTexture = &windowData->texture;
     windowData->textureContainer.textureCapacity = 1;
-    windowData->textureContainer.textureCount = 1;
+    SDL_GPU_InitTextureBacking(&windowData->textureContainer.header, false);
     windowData->textureContainer.header.info.format = SwapchainCompositionToFormat[swapchainComposition];
     windowData->textureContainer.header.info.num_levels = 1;
     windowData->textureContainer.header.info.layer_count_or_depth = 1;

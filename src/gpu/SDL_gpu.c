@@ -1991,6 +1991,16 @@ SDL_GPUTexture *SDL_CreateGPUTexture(
         createinfo);
 }
 
+Uint32 SDL_GetGPUTextureBackingCount(SDL_GPUTexture *texture)
+{
+    return texture ? ((const TextureCommonHeader *)texture)->backing_count : 0;
+}
+
+Uint32 SDL_GetGPUTextureTransientBackingCount(SDL_GPUTexture *texture)
+{
+    return texture ? ((const TextureCommonHeader *)texture)->transient_backing_count : 0;
+}
+
 SDL_GPUBuffer *SDL_CreateGPUBuffer(
     SDL_GPUDevice *device,
     const SDL_GPUBufferCreateInfo *createinfo)

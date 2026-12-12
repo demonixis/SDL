@@ -980,7 +980,6 @@ struct WebGPUTextureContainer
     WebGPUTexture *activeTexture;
 
     Uint32 textureCapacity;
-    Uint32 textureCount;
     WebGPUTexture **textures;
 };
 
@@ -2798,7 +2797,7 @@ static void WEBGPU_INTERNAL_HandlePendingDestroys(WebGPURenderer *renderer)
             case WEBGPU_QUEUED_DESTROY_TEXTURE_CONTAINER:
                 // Texture containers don't have any direct references,
                 // so we'll loop over all of the textures and add up their counts.
-                for (int j = 0; j < current->resource.textureContainer->textureCount; j++) {
+                for (int j = 0; j < current->resource.textureContainer->header.backing_count; j++) {
                     int refCount = SDL_GetAtomicInt(&current->resource.textureContainer->textures[j]->referenceCount);
                     currentRefCount += refCount;
 
@@ -3442,7 +3441,7 @@ static SDL_GPUTexture *WEBGPU_CreateTexture(
 
     container->activeTexture = texture;
     container->textureCapacity = 1;
-    container->textureCount = 1;
+    SDL_GPU_InitTextureBacking(&container->header, false);
     container->textures = SDL_malloc(
         container->textureCapacity * sizeof(WebGPUTexture *));
     container->textures[0] = container->activeTexture;
@@ -3680,7 +3679,7 @@ static bool WEBGPU_AcquireSwapchainTexture(SDL_GPUCommandBuffer *commandBuffer, 
 
     WebGPUTextureView *textureView = WEBGPU_INTERNAL_CreateTextureView(cmdBuf->renderer, texture, 0, 0);
     WEBGPU_INTERNAL_InsertElementIntoArray(texture->textureViews, texture->textureViewCapacity, texture->textureViewCount, WebGPUTextureView *, textureView);
-    WEBGPU_INTERNAL_InsertElementIntoArray(container->textures, container->textureCapacity, container->textureCount, WebGPUTexture *, texture);
+    WEBGPU_INTERNAL_InsertElementIntoArray(container->textures, container->textureCapacity, container->header.backing_count, WebGPUTexture *, texture);
 
     container->activeTexture = texture;
     container->header.info.width = wgpuTextureGetWidth(texture->texture);
@@ -4475,7 +4474,7 @@ static void WEBGPU_INTERNAL_ReleaseTexture(WebGPURenderer *renderer, WebGPUTextu
 
 static void WEBGPU_INTERNAL_ReleaseTextureContainer(WebGPURenderer *renderer, WebGPUTextureContainer *container)
 {
-    for (int i = 0; i < container->textureCount; i++) {
+    for (int i = 0; i < container->header.backing_count; i++) {
         WEBGPU_INTERNAL_ReleaseTexture(renderer, container->textures[i]);
     }
     SDL_free(container->textures);
@@ -4536,8 +4535,8 @@ static void WEBGPU_INTERNAL_CycleTextureContainer(WebGPURenderer *renderer, WebG
         goto finish;
     }
 
-    if (container->textureCount > 1) {
-        for (int i = 0; i < container->textureCount; i++) {
+    if (container->header.backing_count > 1) {
+        for (int i = 0; i < container->header.backing_count; i++) {
             WebGPUTexture *current = container->textures[i];
             SDL_assert_release(current != NULL);
 
@@ -4551,7 +4550,7 @@ static void WEBGPU_INTERNAL_CycleTextureContainer(WebGPURenderer *renderer, WebG
     }
 
     WebGPUTexture *newTex = WEBGPU_INTERNAL_CreateTexture(renderer, &container->header.info);
-    WEBGPU_INTERNAL_InsertElementIntoArray(container->textures, container->textureCapacity, container->textureCount, WebGPUTexture *, newTex);
+    WEBGPU_INTERNAL_InsertElementIntoArray(container->textures, container->textureCapacity, container->header.backing_count, WebGPUTexture *, newTex);
     container->activeTexture = newTex;
 
 finish:

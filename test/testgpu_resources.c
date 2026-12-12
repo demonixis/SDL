@@ -78,6 +78,31 @@ static bool TestMappedMemory(void)
 }
 #endif
 
+static bool TestTextureBackings(void)
+{
+    TextureCommonHeader header;
+    SDL_GPUTexture *texture = (SDL_GPUTexture *)&header;
+
+    CHECK(SDL_GetGPUTextureBackingCount(NULL) == 0);
+    CHECK(SDL_GetGPUTextureTransientBackingCount(NULL) == 0);
+    SDL_zero(header);
+    header.info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_TRANSIENT;
+    SDL_GPU_InitTextureBacking(&header, true);
+    CHECK(SDL_GetGPUTextureBackingCount(texture) == 1);
+    CHECK(SDL_GetGPUTextureTransientBackingCount(texture) == 1);
+
+    /* A cycle may require an ordinary backing even on a transient-capable device. */
+    SDL_GPU_AddTextureBacking(&header, false);
+    SDL_GPU_AddTextureBacking(&header, true);
+    CHECK(SDL_GetGPUTextureBackingCount(texture) == 3);
+    CHECK(SDL_GetGPUTextureTransientBackingCount(texture) == 2);
+
+    SDL_GPU_InitTextureBacking(&header, false);
+    CHECK(SDL_GetGPUTextureBackingCount(texture) == 1);
+    CHECK(SDL_GetGPUTextureTransientBackingCount(texture) == 0);
+    return true;
+}
+
 static int recorded;
 static bool failBuild;
 
@@ -159,5 +184,5 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
-    return TestRecording() ? 0 : 1;
+    return TestTextureBackings() && TestRecording() ? 0 : 1;
 }

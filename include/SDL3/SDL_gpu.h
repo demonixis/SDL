@@ -4240,6 +4240,46 @@ extern SDL_DECLSPEC SDL_GPUTexture * SDLCALL SDL_CreateGPUTexture(
 #define SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING                 "SDL.gpu.texture.create.name"
 #define SDL_PROP_GPU_TEXTURE_CREATE_METAL_TEXTURE_POINTER       "SDL.gpu.texture.create.metal.texture"
 
+#define SDL_GPU_HAS_TEXTURE_BACKING_COUNT 1
+
+/**
+ * Gets the number of backing images currently retained for a texture.
+ *
+ * A new texture has one backing. Cycling can add more when all existing
+ * images are in use. Reusing an idle image does not increase this count.
+ * This constant-time query includes idle images and excludes texture views.
+ * It does not measure resident memory or driver allocation overhead.
+ *
+ * \param texture a valid texture, or NULL.
+ * \returns the number of backing images, or 0 for NULL.
+ *
+ * \threadsafety Do not cycle or release the texture concurrently with this call.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_GetGPUTextureTransientBackingCount
+ */
+extern SDL_DECLSPEC Uint32 SDLCALL SDL_GetGPUTextureBackingCount(SDL_GPUTexture *texture);
+
+/**
+ * Gets the number of texture backings using native transient storage.
+ *
+ * This subset of SDL_GetGPUTextureBackingCount() includes Metal memoryless
+ * images and Vulkan images bound to lazily allocated memory. It excludes
+ * images that fell back to ordinary storage, even if the texture requested
+ * SDL_GPU_TEXTUREUSAGE_TRANSIENT. Lazy memory may still consume device memory.
+ *
+ * \param texture a valid texture, or NULL.
+ * \returns the number of native transient backings, or 0 for NULL.
+ *
+ * \threadsafety Do not cycle or release the texture concurrently with this call.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_GetGPUTextureBackingCount
+ */
+extern SDL_DECLSPEC Uint32 SDLCALL SDL_GetGPUTextureTransientBackingCount(SDL_GPUTexture *texture);
+
 /**
  * Creates a buffer object to be used in graphics or compute workflows.
  *

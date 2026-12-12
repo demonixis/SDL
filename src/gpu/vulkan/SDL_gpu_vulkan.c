@@ -721,7 +721,6 @@ struct VulkanTextureContainer
     VulkanTexture *activeTexture;
 
     Uint32 textureCapacity;
-    Uint32 textureCount;
     VulkanTexture **textures;
 
     char *debugName;
@@ -5916,6 +5915,9 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
         // Initialize dummy container
         SDL_zero(windowData->textureContainers[i]);
         windowData->textureContainers[i].canBeCycled = false;
+        SDL_GPU_InitTextureBacking(&windowData->textureContainers[i].header, false);
+        windowData->textureContainers[i].textureCapacity = 1;
+        windowData->textureContainers[i].textures = &windowData->textureContainers[i].activeTexture;
         windowData->textureContainers[i].header.info.width = windowData->width;
         windowData->textureContainers[i].header.info.height = windowData->height;
         windowData->textureContainers[i].header.info.layer_count_or_depth = 1;
@@ -6957,7 +6959,7 @@ static void VULKAN_SetTextureName(
             text,
             textLength);
 
-        for (Uint32 i = 0; i < container->textureCount; i += 1) {
+        for (Uint32 i = 0; i < container->header.backing_count; i += 1) {
             VULKAN_INTERNAL_SetTextureName(
                 renderer,
                 container->textures[i],
@@ -7468,6 +7470,18 @@ static void VULKAN_INTERNAL_CycleActiveBuffer(
     container->activeBuffer = buffer;
 }
 
+static bool VULKAN_INTERNAL_UsesLazyMemory(
+    const VulkanRenderer *renderer,
+    const VulkanTexture *texture)
+{
+    if (!(texture->usage & SDL_GPU_TEXTUREUSAGE_TRANSIENT)) {
+        return false;
+    }
+    // A cycled attachment can fall back to ordinary memory independently.
+    const Uint32 index = texture->usedRegion->allocation->allocator->memoryTypeIndex;
+    return (renderer->memoryProperties.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
+}
+
 static void VULKAN_INTERNAL_CycleActiveTexture(
     VulkanRenderer *renderer,
     VulkanCommandBuffer *commandBuffer,
@@ -7476,7 +7490,7 @@ static void VULKAN_INTERNAL_CycleActiveTexture(
     VulkanTexture *texture;
 
     // If a previously-cycled texture is available, we can use that.
-    for (Uint32 i = 0; i < container->textureCount; i += 1) {
+    for (Uint32 i = 0; i < container->header.backing_count; i += 1) {
         texture = container->textures[i];
 
         if (SDL_GetAtomicInt(&texture->referenceCount) == 0) {
@@ -7497,14 +7511,14 @@ static void VULKAN_INTERNAL_CycleActiveTexture(
     EXPAND_ARRAY_IF_NEEDED(
         container->textures,
         VulkanTexture *,
-        container->textureCount + 1,
+        container->header.backing_count + 1,
         container->textureCapacity,
         container->textureCapacity * 2);
 
-    container->textures[container->textureCount] = texture;
+    container->textures[container->header.backing_count] = texture;
     texture->container = container;
-    texture->containerIndex = container->textureCount;
-    container->textureCount += 1;
+    texture->containerIndex = container->header.backing_count;
+    SDL_GPU_AddTextureBacking(&container->header, VULKAN_INTERNAL_UsesLazyMemory(renderer, texture));
 
     container->activeTexture = texture;
 
@@ -8665,7 +8679,7 @@ static SDL_GPUTexture *VULKAN_CreateTexture(
     container->canBeCycled = true;
     container->activeTexture = texture;
     container->textureCapacity = 1;
-    container->textureCount = 1;
+    SDL_GPU_InitTextureBacking(&container->header, VULKAN_INTERNAL_UsesLazyMemory(renderer, texture));
     container->textures = SDL_malloc(
         container->textureCapacity * sizeof(VulkanTexture *));
     container->textures[0] = container->activeTexture;
@@ -8853,7 +8867,7 @@ static void VULKAN_ReleaseTexture(
 
     SDL_LockMutex(renderer->disposeLock);
 
-    for (i = 0; i < vulkanTextureContainer->textureCount; i += 1) {
+    for (i = 0; i < vulkanTextureContainer->header.backing_count; i += 1) {
         VULKAN_INTERNAL_ReleaseTexture(renderer, vulkanTextureContainer->textures[i]);
     }
 
@@ -17560,7 +17574,7 @@ static VulkanTextureContainer *VULKAN_INTERNAL_WrapExternalFoveationImage(
     container->canBeCycled = false;
     container->activeTexture = texture;
     container->textureCapacity = 1;
-    container->textureCount = 1;
+    SDL_GPU_InitTextureBacking(&container->header, false);
     container->textures = SDL_malloc(sizeof(VulkanTexture *));
     if (!container->textures) {
         VULKAN_INTERNAL_DestroyTexture(renderer, texture);
@@ -17850,7 +17864,7 @@ static XrResult VULKAN_CreateXRSwapchain(
         container->canBeCycled = false;
         container->activeTexture = texture;
         container->textureCapacity = 1;
-        container->textureCount = 1;
+        SDL_GPU_InitTextureBacking(&container->header, false);
         container->textures = SDL_malloc(
             container->textureCapacity * sizeof(VulkanTexture *));
         if (!container->textures) goto out_of_memory;

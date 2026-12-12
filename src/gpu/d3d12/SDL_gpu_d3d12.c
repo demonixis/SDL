@@ -836,7 +836,6 @@ typedef struct D3D12TextureContainer
 
     D3D12Texture **textures;
     Uint32 textureCapacity;
-    Uint32 textureCount;
 
     // Swapchain images cannot be cycled
     bool canBeCycled;
@@ -1641,7 +1640,7 @@ static void D3D12_INTERNAL_ReleaseTextureContainer(
 {
     SDL_LockMutex(renderer->disposeLock);
 
-    for (Uint32 i = 0; i < container->textureCount; i += 1) {
+    for (Uint32 i = 0; i < container->header.backing_count; i += 1) {
         D3D12_INTERNAL_ReleaseTexture(
             renderer,
             container->textures[i]);
@@ -2939,7 +2938,7 @@ static void D3D12_SetTextureName(
 
         container->debugName = SDL_strdup(text);
 
-        for (Uint32 i = 0; i < container->textureCount; i += 1) {
+        for (Uint32 i = 0; i < container->header.backing_count; i += 1) {
             D3D12_INTERNAL_SetResourceName(
                 renderer,
                 container->textures[i]->resource,
@@ -4811,7 +4810,7 @@ static SDL_GPUTexture *D3D12_CreateTexture(
     }
 
     container->textureCapacity = 1;
-    container->textureCount = 1;
+    SDL_GPU_InitTextureBacking(&container->header, false);
     container->textures = (D3D12Texture **)SDL_calloc(
         container->textureCapacity, sizeof(D3D12Texture *));
 
@@ -5406,7 +5405,7 @@ static void D3D12_INTERNAL_CycleActiveTexture(
     D3D12Texture *texture;
 
     // If a previously-cycled texture is available, we can use that.
-    for (Uint32 i = 0; i < container->textureCount; i += 1) {
+    for (Uint32 i = 0; i < container->header.backing_count; i += 1) {
         texture = container->textures[i];
 
         if (SDL_GetAtomicInt(&texture->referenceCount) == 0) {
@@ -5429,14 +5428,14 @@ static void D3D12_INTERNAL_CycleActiveTexture(
     EXPAND_ARRAY_IF_NEEDED(
         container->textures,
         D3D12Texture *,
-        container->textureCount + 1,
+        container->header.backing_count + 1,
         container->textureCapacity,
         container->textureCapacity * 2);
 
-    container->textures[container->textureCount] = texture;
+    container->textures[container->header.backing_count] = texture;
     texture->container = container;
-    texture->containerIndex = container->textureCount;
-    container->textureCount += 1;
+    texture->containerIndex = container->header.backing_count;
+    SDL_GPU_AddTextureBacking(&container->header, false);
 
     container->activeTexture = texture;
 }
@@ -8498,7 +8497,7 @@ static bool D3D12_INTERNAL_CreateSwapchain(
         windowData->textureContainers[i].canBeCycled = false;
         windowData->textureContainers[i].header.info = createInfo;
         windowData->textureContainers[i].textureCapacity = 1;
-        windowData->textureContainers[i].textureCount = 1;
+        SDL_GPU_InitTextureBacking(&windowData->textureContainers[i].header, false);
         windowData->textureContainers[i].textures = &windowData->textureContainers[i].activeTexture;
     }
 
@@ -8631,7 +8630,7 @@ static bool D3D12_INTERNAL_InitializeSwapchainTexture(
     }
 
     pTextureContainer->textureCapacity = 1;
-    pTextureContainer->textureCount = 1;
+    SDL_GPU_InitTextureBacking(&pTextureContainer->header, false);
     pTextureContainer->textures[0] = pTexture;
     pTextureContainer->activeTexture = pTexture;
     pTextureContainer->canBeCycled = false;
@@ -12061,7 +12060,7 @@ static XrResult D3D12_CreateXRSwapchain(
         container->canBeCycled = false;
         container->activeTexture = texture;
         container->textureCapacity = 1;
-        container->textureCount = 1;
+        SDL_GPU_InitTextureBacking(&container->header, false);
         container->textures = (D3D12Texture **)SDL_malloc(
             container->textureCapacity * sizeof(D3D12Texture *));
         container->textures[0] = container->activeTexture;

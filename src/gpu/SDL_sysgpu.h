@@ -157,7 +157,23 @@ static inline void SDL_GPU_FreePreSubmitCallbacks(
 typedef struct TextureCommonHeader
 {
     SDL_GPUTextureCreateInfo info;
+    Uint32 backing_count;
+    Uint32 transient_backing_count;
 } TextureCommonHeader;
+
+static inline void SDL_GPU_InitTextureBacking(TextureCommonHeader *header, bool transient)
+{
+    header->backing_count = 1;
+    header->transient_backing_count = transient ? 1 : 0;
+}
+
+static inline void SDL_GPU_AddTextureBacking(TextureCommonHeader *header, bool transient)
+{
+    header->backing_count += 1;
+    if (transient) {
+        header->transient_backing_count += 1;
+    }
+}
 
 typedef struct TimestampQueryPoolCommonHeader
 {
