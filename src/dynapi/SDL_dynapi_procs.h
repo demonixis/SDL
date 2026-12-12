@@ -1406,3 +1406,4 @@ SDL_DYNAPI_PROC(void,SDL_BuildGPUAccelerationStructure,(SDL_GPUAccelerationStruc
 SDL_DYNAPI_PROC(void,SDL_CopyGPUAccelerationStructure,(SDL_GPUAccelerationStructurePass *a,SDL_GPUAccelerationStructure *b,SDL_GPUAccelerationStructure *c,SDL_GPUAccelerationStructureCopyMode d),(a,b,c,d),)
 SDL_DYNAPI_PROC(void,SDL_EndGPUAccelerationStructurePass,(SDL_GPUAccelerationStructurePass *a),(a),)
 SDL_DYNAPI_PROC(void,SDL_BindGPUComputeAccelerationStructures,(SDL_GPUComputePass *a,Uint32 b,SDL_GPUAccelerationStructure *const *c,Uint32 d),(a,b,c,d),)
+SDL_DYNAPI_PROC(bool,SDL_TryBuildGPUAccelerationStructure,(SDL_GPUAccelerationStructurePass *a,const SDL_GPUAccelerationStructureBuildInfo *b,SDL_GPUAccelerationStructure *c,SDL_GPUAccelerationStructure *d,SDL_GPUBuffer *e,Uint64 f),(a,b,c,d,e,f),return)

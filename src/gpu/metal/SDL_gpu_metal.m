@@ -1019,21 +1019,17 @@ static void METAL_INTERNAL_TrackAccelerationStructure(
         usedAccelerationStructureCapacity);
 }
 
-static void METAL_INTERNAL_TrackTransientBuffer(
+static bool METAL_INTERNAL_TrackTransientBuffer(
     MetalCommandBuffer *commandBuffer,
     id<MTLBuffer> buffer)
 {
-    if (buffer == nil) {
-        return;
-    }
-    EXPAND_ARRAY_IF_NEEDED(
+    RESERVE_ARRAY_SLOT_OR_RETURN_FALSE(
         commandBuffer->transientBuffers,
-        void *,
-        commandBuffer->transientBufferCount + 1,
-        commandBuffer->transientBufferCapacity,
-        commandBuffer->transientBufferCapacity ? commandBuffer->transientBufferCapacity * 2 : 4);
+        commandBuffer->transientBufferCount,
+        commandBuffer->transientBufferCapacity);
     commandBuffer->transientBuffers[commandBuffer->transientBufferCount] = (void *)CFBridgingRetain(buffer);
     commandBuffer->transientBufferCount += 1;
+    return true;
 }
 
 static void METAL_INTERNAL_ClearAccelerationStructureBlasList(
@@ -5477,7 +5473,7 @@ static void METAL_BeginAccelerationStructurePass(
     }
 }
 
-static void METAL_BuildAccelerationStructure(
+static bool METAL_BuildAccelerationStructure(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
     SDL_GPUAccelerationStructure *src,
@@ -5494,13 +5490,22 @@ static void METAL_BuildAccelerationStructure(
         if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
             id<MTLAccelerationStructureCommandEncoder> encoder =
                 (id<MTLAccelerationStructureCommandEncoder>)metalCommandBuffer->asEncoder;
+            if (encoder == nil) {
+                return SDL_SetError("Failed to create Metal acceleration structure command encoder");
+            }
             MTLAccelerationStructureDescriptor *desc = nil;
 
             if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
                 desc = METAL_INTERNAL_BuildPrimitiveASDescriptor(buildinfo, metalCommandBuffer);
+                if (desc == nil) {
+                    return SDL_SetError("Failed to create Metal BLAS descriptor");
+                }
             } else {
                 MTLInstanceAccelerationStructureDescriptor *instDesc =
                     [MTLInstanceAccelerationStructureDescriptor descriptor];
+                if (instDesc == nil) {
+                    return SDL_SetError("Failed to create Metal TLAS descriptor");
+                }
                 instDesc.usage = SDLToMetal_ASBuildFlags(buildinfo->flags);
                 instDesc.instanceCount = buildinfo->num_instances;
                 instDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
@@ -5508,20 +5513,26 @@ static void METAL_BuildAccelerationStructure(
 
                 NSMutableArray<id<MTLAccelerationStructure>> *uniqueBlases =
                     [NSMutableArray array];
+                if (uniqueBlases == nil) {
+                    return SDL_OutOfMemory();
+                }
                 MetalAccelerationStructure **uniqueBlasPtrs = NULL;
                 Uint32 uniqueBlasCount = 0;
-                Uint32 uniqueBlasCapacity = 0;
+                size_t uniqueBlasCapacity = 0;
 
                 if (buildinfo->num_instances > 0) {
-                    const NSUInteger stagingSize =
-                        (NSUInteger)buildinfo->num_instances * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+                    size_t stagingSize;
+                    if (!SDL_size_mul_check_overflow(buildinfo->num_instances, sizeof(MTLAccelerationStructureUserIDInstanceDescriptor), &stagingSize)) {
+                        return SDL_SetError("Metal TLAS instance staging buffer is too large");
+                    }
                     id<MTLBuffer> stagingBuffer = [renderer->device newBufferWithLength:stagingSize
                                                                                 options:MTLResourceStorageModeShared];
-                    if (stagingBuffer == nil) {
-                        SDL_SetError("Failed to allocate Metal TLAS instance staging buffer");
-                        return;
+                    if (stagingBuffer == nil || stagingBuffer.contents == NULL) {
+                        return SDL_SetError("Failed to allocate Metal TLAS instance staging buffer");
                     }
-                    METAL_INTERNAL_TrackTransientBuffer(metalCommandBuffer, stagingBuffer);
+                    if (!METAL_INTERNAL_TrackTransientBuffer(metalCommandBuffer, stagingBuffer)) {
+                        return false;
+                    }
 
                     MTLAccelerationStructureUserIDInstanceDescriptor *dstInstances =
                         (MTLAccelerationStructureUserIDInstanceDescriptor *)stagingBuffer.contents;
@@ -5538,12 +5549,16 @@ static void METAL_BuildAccelerationStructure(
                             }
                         }
                         if (blasIndex == uniqueBlasCount) {
-                            EXPAND_ARRAY_IF_NEEDED(
-                                uniqueBlasPtrs,
-                                MetalAccelerationStructure *,
-                                uniqueBlasCount + 1,
-                                uniqueBlasCapacity,
-                                uniqueBlasCapacity ? uniqueBlasCapacity * 2 : 8);
+                            if (uniqueBlasCount == uniqueBlasCapacity) {
+                                uniqueBlasCapacity = uniqueBlasCapacity ? uniqueBlasCapacity * 2 : 8;
+                                MetalAccelerationStructure **resized = SDL_realloc(
+                                    uniqueBlasPtrs, uniqueBlasCapacity * sizeof(*uniqueBlasPtrs));
+                                if (!resized) {
+                                    SDL_free(uniqueBlasPtrs);
+                                    return false;
+                                }
+                                uniqueBlasPtrs = resized;
+                            }
                             uniqueBlasPtrs[uniqueBlasCount] = blas;
                             uniqueBlasCount += 1;
                             [uniqueBlases addObject:(id<MTLAccelerationStructure>)blas->handle];
@@ -5574,17 +5589,27 @@ static void METAL_BuildAccelerationStructure(
                 instDesc.instancedAccelerationStructures = uniqueBlases;
 
                 // Retain deduplicated BLAS list on the TLAS for automatic compute useResources: residency.
-                METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
                 if (uniqueBlasCount > 0) {
-                    dstAS->retainedBlases = (void **)SDL_calloc(uniqueBlasCount, sizeof(void *));
-                    dstAS->residentBlasResources =
+                    void **retained = (void **)SDL_calloc(uniqueBlasCount, sizeof(void *));
+                    __unsafe_unretained id<MTLResource> *resident =
                         (__unsafe_unretained id<MTLResource> *)SDL_calloc(uniqueBlasCount, sizeof(id<MTLResource>));
+                    if (!retained || !resident) {
+                        SDL_free(retained);
+                        SDL_free(resident);
+                        SDL_free(uniqueBlasPtrs);
+                        return false;
+                    }
+                    METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
+                    dstAS->retainedBlases = retained;
+                    dstAS->residentBlasResources = resident;
                     dstAS->residentBlasCount = uniqueBlasCount;
                     for (Uint32 i = 0; i < uniqueBlasCount; i += 1) {
                         id<MTLAccelerationStructure> blasHandle = (id<MTLAccelerationStructure>)uniqueBlasPtrs[i]->handle;
                         dstAS->retainedBlases[i] = (void *)CFBridgingRetain(blasHandle);
                         dstAS->residentBlasResources[i] = blasHandle;
                     }
+                } else {
+                    METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
                 }
                 SDL_free(uniqueBlasPtrs);
 
@@ -5615,7 +5640,9 @@ static void METAL_BuildAccelerationStructure(
                                       scratchBuffer:scratchHandle
                                 scratchBufferOffset:(NSUInteger)scratchOffset];
             }
+            return true;
         }
+        return SDL_Unsupported();
     }
 }
 

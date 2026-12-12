@@ -5249,6 +5249,9 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
     }
 
     buffer = SDL_calloc(1, sizeof(VulkanBuffer));
+    if (!buffer) {
+        return NULL;
+    }
 
     buffer->size = size;
     buffer->usage = usageFlags;
@@ -8713,6 +8716,8 @@ static SDL_GPUBuffer *VULKAN_CreateBuffer(
         debugName);
 }
 
+#include "sdl_vulkan_mapped_memory.h"
+
 static void *VULKAN_GetBufferMappedPointer(
     SDL_GPURenderer *driverData,
     SDL_GPUBuffer *buffer)
@@ -8729,8 +8734,32 @@ static void *VULKAN_GetBufferMappedPointer(
         return NULL;
     }
 
-    return container->activeBuffer->usedRegion->allocation->mapPointer +
-           container->activeBuffer->usedRegion->resourceOffset;
+    return VULKAN_INTERNAL_GetMappedPointer(container->activeBuffer->usedRegion);
+}
+
+static bool VULKAN_INTERNAL_FlushBufferRange(
+    VulkanRenderer *renderer,
+    VulkanMemoryUsedRegion *usedRegion,
+    VkDeviceSize offset,
+    VkDeviceSize size)
+{
+    VulkanMemoryAllocation *allocation = usedRegion->allocation;
+
+    if (allocation->isHostCoherent) {
+        return true;
+    }
+
+    VkMappedMemoryRange range = VULKAN_INTERNAL_GetMappedRange(
+        usedRegion, offset, size, renderer->physicalDeviceProperties.properties.limits.nonCoherentAtomSize);
+    SDL_LockMutex(allocation->memoryLock);
+    VkResult vulkanResult = renderer->vkFlushMappedMemoryRanges(
+        renderer->logicalDevice,
+        1,
+        &range);
+    SDL_UnlockMutex(allocation->memoryLock);
+
+    CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkFlushMappedMemoryRanges, false);
+    return true;
 }
 
 static bool VULKAN_FlushBufferRange(
@@ -8741,8 +8770,6 @@ static bool VULKAN_FlushBufferRange(
 {
     VulkanRenderer *renderer = (VulkanRenderer *)driverData;
     VulkanBufferContainer *container = (VulkanBufferContainer *)buffer;
-    VulkanMemoryUsedRegion *usedRegion;
-    VulkanMemoryAllocation *allocation;
 
     if (!container->header.persistent_mapped ||
         container->activeBuffer == NULL ||
@@ -8752,42 +8779,7 @@ static bool VULKAN_FlushBufferRange(
         return false;
     }
 
-    usedRegion = container->activeBuffer->usedRegion;
-    allocation = usedRegion->allocation;
-
-    if (allocation->isHostCoherent) {
-        return true;
-    }
-
-    VkDeviceSize atomSize = renderer->physicalDeviceProperties.properties.limits.nonCoherentAtomSize;
-    if (atomSize == 0) {
-        atomSize = 1;
-    }
-
-    VkDeviceSize absStart = usedRegion->resourceOffset + (VkDeviceSize)offset;
-    VkDeviceSize absEnd = absStart + (VkDeviceSize)size;
-    VkDeviceSize alignedStart = (absStart / atomSize) * atomSize;
-    VkDeviceSize alignedEnd = ((absEnd + atomSize - 1) / atomSize) * atomSize;
-    if (alignedEnd > allocation->size) {
-        alignedEnd = allocation->size;
-    }
-
-    VkMappedMemoryRange range;
-    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    range.pNext = NULL;
-    range.memory = allocation->memory;
-    range.offset = alignedStart;
-    range.size = alignedEnd - alignedStart;
-
-    SDL_LockMutex(allocation->memoryLock);
-    VkResult vulkanResult = renderer->vkFlushMappedMemoryRanges(
-        renderer->logicalDevice,
-        1,
-        &range);
-    SDL_UnlockMutex(allocation->memoryLock);
-
-    CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkFlushMappedMemoryRanges, false);
-    return true;
+    return VULKAN_INTERNAL_FlushBufferRange(renderer, container->activeBuffer->usedRegion, offset, size);
 }
 
 static VulkanUniformBuffer *VULKAN_INTERNAL_CreateUniformBuffer(
@@ -13243,7 +13235,7 @@ static void VULKAN_BeginAccelerationStructurePass(
     vulkanCommandBuffer->asPassLastScratchBuffer = VK_NULL_HANDLE;
 }
 
-static void VULKAN_BuildAccelerationStructure(
+static bool VULKAN_BuildAccelerationStructure(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
     SDL_GPUAccelerationStructure *src,
@@ -13313,7 +13305,7 @@ static void VULKAN_BuildAccelerationStructure(
             if (vkGeoms == NULL || vkRanges == NULL) {
                 SDL_free(vkGeoms);
                 SDL_free(vkRanges);
-                return;
+                return false;
             }
             for (Uint32 i = 0; i < count; i += 1) {
                 const SDL_GPUAccelerationStructureGeometryTriangles *g = &buildinfo->geometries[i];
@@ -13361,6 +13353,10 @@ static void VULKAN_BuildAccelerationStructure(
         if (buildinfo->num_instances > 0) {
             const VkDeviceSize stagingSize =
                 (VkDeviceSize)buildinfo->num_instances * sizeof(VkAccelerationStructureInstanceKHR);
+            RESERVE_ARRAY_SLOT_OR_RETURN_FALSE(
+                vulkanCommandBuffer->transientRTStagingBuffers,
+                vulkanCommandBuffer->transientRTStagingBufferCount,
+                vulkanCommandBuffer->transientRTStagingBufferCapacity);
             VulkanBuffer *staging = VULKAN_INTERNAL_CreateBuffer(
                 renderer,
                 stagingSize,
@@ -13369,19 +13365,13 @@ static void VULKAN_BuildAccelerationStructure(
                 false,
                 "SDL_GPU TLAS Instances");
             if (staging == NULL) {
-                return;
+                return false;
             }
-            EXPAND_ARRAY_IF_NEEDED(
-                vulkanCommandBuffer->transientRTStagingBuffers,
-                VulkanBuffer *,
-                vulkanCommandBuffer->transientRTStagingBufferCount + 1,
-                vulkanCommandBuffer->transientRTStagingBufferCapacity,
-                vulkanCommandBuffer->transientRTStagingBufferCapacity ? vulkanCommandBuffer->transientRTStagingBufferCapacity * 2 : 4);
             vulkanCommandBuffer->transientRTStagingBuffers[vulkanCommandBuffer->transientRTStagingBufferCount] = staging;
             vulkanCommandBuffer->transientRTStagingBufferCount += 1;
 
             VkAccelerationStructureInstanceKHR *dstInsts =
-                (VkAccelerationStructureInstanceKHR *)((Uint8 *)staging->usedRegion->allocation->mapPointer + staging->usedRegion->offset);
+                (VkAccelerationStructureInstanceKHR *)VULKAN_INTERNAL_GetMappedPointer(staging->usedRegion);
             for (Uint32 i = 0; i < buildinfo->num_instances; i += 1) {
                 const SDL_GPUAccelerationStructureInstance *inst = &buildinfo->instances[i];
                 VulkanAccelerationStructure *blas = (VulkanAccelerationStructure *)inst->blas;
@@ -13395,14 +13385,8 @@ static void VULKAN_BuildAccelerationStructure(
                 dstInsts[i].flags = SDLToVk_ASInstanceFlags(inst->flags);
                 dstInsts[i].accelerationStructureReference = blas->deviceAddress;
             }
-            if (!staging->usedRegion->allocation->isHostCoherent) {
-                VkMappedMemoryRange range;
-                SDL_zero(range);
-                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-                range.memory = staging->usedRegion->allocation->memory;
-                range.offset = staging->usedRegion->offset;
-                range.size = VK_WHOLE_SIZE;
-                renderer->vkFlushMappedMemoryRanges(renderer->logicalDevice, 1, &range);
+            if (!VULKAN_INTERNAL_FlushBufferRange(renderer, staging->usedRegion, 0, stagingSize)) {
+                return false;
             }
             instanceAddr = VULKAN_INTERNAL_GetBufferDeviceAddress(renderer, staging->buffer);
         }
@@ -13432,6 +13416,7 @@ static void VULKAN_BuildAccelerationStructure(
 
     vulkanCommandBuffer->asPassHasPendingWrite = true;
     vulkanCommandBuffer->asPassLastScratchBuffer = (vkScratch != NULL) ? vkScratch->buffer : VK_NULL_HANDLE;
+    return true;
 }
 
 static void VULKAN_CopyAccelerationStructure(

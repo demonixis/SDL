@@ -752,6 +752,25 @@ static inline bool SDL_GPU_FoveationSupportsSamples(
         }                                                                         \
     } while (0)
 
+// Reserve before allocating resources or recording transitions that need cleanup.
+#define RESERVE_ARRAY_SLOT_OR_RETURN_FALSE(arr, count, capacity)                        \
+    do {                                                                                \
+        if ((count) >= (capacity)) {                                                    \
+            size_t newCapacity = (capacity) ? (size_t)(capacity) * 2 : 4;               \
+            size_t bytes;                                                               \
+            if (newCapacity > SDL_MAX_SINT32 ||                                         \
+                !SDL_size_mul_check_overflow(newCapacity, sizeof(*(arr)), &bytes)) {    \
+                return SDL_OutOfMemory();                                               \
+            }                                                                           \
+            void *resized = SDL_realloc((arr), bytes);                                  \
+            if (!resized) {                                                             \
+                return false;                                                           \
+            }                                                                           \
+            (arr) = resized;                                                            \
+            (capacity) = (int)newCapacity;                                              \
+        }                                                                               \
+    } while (0)
+
 // Internal Declarations
 
 #ifdef __cplusplus
@@ -1426,7 +1445,7 @@ struct SDL_GPUDevice
     void (*BeginAccelerationStructurePass)(
         SDL_GPUCommandBuffer *commandBuffer);
 
-    void (*BuildAccelerationStructure)(
+    bool (*BuildAccelerationStructure)(
         SDL_GPUCommandBuffer *commandBuffer,
         const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
         SDL_GPUAccelerationStructure *src,

@@ -6797,6 +6797,8 @@ extern SDL_DECLSPEC SDL_GPUAccelerationStructurePass * SDLCALL SDL_BeginGPUAccel
 /**
  * Records a build or refit/update of an acceleration structure.
  *
+ * Use SDL_TryBuildGPUAccelerationStructure() to check for recording failures.
+ *
  * \param as_pass an active acceleration structure pass handle.
  * \param buildinfo description of the geometry or instance inputs and build mode.
  * \param src source acceleration structure when mode is UPDATE (NULL defaults to in-place update of dst).
@@ -6807,6 +6809,33 @@ extern SDL_DECLSPEC SDL_GPUAccelerationStructurePass * SDLCALL SDL_BeginGPUAccel
  * \since This function is available since SDL 3.5.0.
  */
 extern SDL_DECLSPEC void SDLCALL SDL_BuildGPUAccelerationStructure(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratch_buffer,
+    Uint64 scratch_offset);
+
+#define SDL_GPU_HAS_TRY_BUILD_ACCELERATION_STRUCTURE 1
+
+/**
+ * Records a build or refit/update of an acceleration structure.
+ *
+ * A successful return only confirms command recording. GPU execution
+ * completes asynchronously. On failure, do not use dst as a build result.
+ * Always end the pass with SDL_EndGPUAccelerationStructurePass().
+ *
+ * \param as_pass an active acceleration structure pass handle.
+ * \param buildinfo description of the geometry or instance inputs and build mode.
+ * \param src source acceleration structure when mode is UPDATE (NULL defaults to in-place update of dst).
+ * \param dst destination acceleration structure.
+ * \param scratch_buffer scratch buffer created with SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH (may be NULL if update_scratch_size is 0).
+ * \param scratch_offset byte offset into scratch_buffer, aligned to SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER.
+ * \returns true if recorded, or false on failure. Call SDL_GetError() for details.
+ *
+ * \since This function is available since SDL 3.5.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_TryBuildGPUAccelerationStructure(
     SDL_GPUAccelerationStructurePass *as_pass,
     const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
     SDL_GPUAccelerationStructure *src,

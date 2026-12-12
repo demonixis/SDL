@@ -2159,7 +2159,7 @@ static void WEBGPU_BeginAccelerationStructurePass(
     (void)commandBuffer;
 }
 
-static void WEBGPU_BuildAccelerationStructure(
+static bool WEBGPU_BuildAccelerationStructure(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
     SDL_GPUAccelerationStructure *src,
@@ -2173,6 +2173,7 @@ static void WEBGPU_BuildAccelerationStructure(
     (void)dst;
     (void)scratchBuffer;
     (void)scratchOffset;
+    return SDL_Unsupported();
 }
 
 static void WEBGPU_CopyAccelerationStructure(

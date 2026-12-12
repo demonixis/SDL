@@ -5701,99 +5701,94 @@ void SDL_BuildGPUAccelerationStructure(
     SDL_GPUBuffer *scratch_buffer,
     Uint64 scratch_offset)
 {
+    (void)SDL_TryBuildGPUAccelerationStructure(as_pass, buildinfo, src, dst, scratch_buffer, scratch_offset);
+}
+
+bool SDL_TryBuildGPUAccelerationStructure(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+    SDL_GPUAccelerationStructure *src,
+    SDL_GPUAccelerationStructure *dst,
+    SDL_GPUBuffer *scratch_buffer,
+    Uint64 scratch_offset)
+{
     CHECK_PARAM(as_pass == NULL) {
-        SDL_InvalidParamError("as_pass");
-        return;
+        return SDL_InvalidParamError("as_pass");
     }
     CHECK_PARAM(buildinfo == NULL) {
-        SDL_InvalidParamError("buildinfo");
-        return;
+        return SDL_InvalidParamError("buildinfo");
     }
     CHECK_PARAM(dst == NULL) {
-        SDL_InvalidParamError("dst");
-        return;
+        return SDL_InvalidParamError("dst");
     }
 
     if (ACCELERATIONSTRUCTUREPASS_DEVICE->debug_mode) {
-        CHECK_ACCELERATIONSTRUCTUREPASS
+        if (!((Pass *)as_pass)->in_progress) {
+            return SDL_SetError("Acceleration structure pass not in progress");
+        }
         AccelerationStructureCommonHeader *dstHeader = (AccelerationStructureCommonHeader *)dst;
         if (buildinfo->type != dstHeader->type) {
-            SDL_assert_release(!"Acceleration structure buildinfo type must match destination type!");
-            return;
+            return SDL_SetError("Acceleration structure buildinfo type must match destination type");
         }
         if (src != NULL && ((AccelerationStructureCommonHeader *)src)->type != dstHeader->type) {
-            SDL_assert_release(!"Source and destination acceleration structure types must match!");
-            return;
+            return SDL_SetError("Source and destination acceleration structure types must match");
         }
         if (buildinfo->mode == SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_BUILD && scratch_buffer == NULL) {
-            SDL_assert_release(!"Scratch buffer cannot be NULL for acceleration structure BUILD!");
-            return;
+            return SDL_SetError("Scratch buffer cannot be NULL for acceleration structure BUILD");
         }
         if (scratch_buffer != NULL) {
             BufferCommonHeader *scratchHeader = (BufferCommonHeader *)scratch_buffer;
             if (!(scratchHeader->usage & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH)) {
-                SDL_assert_release(!"Scratch buffer must be created with SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH!");
-                return;
+                return SDL_SetError("Scratch buffer must be created with SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH");
             }
             Uint32 align = ACCELERATIONSTRUCTUREPASS_DEVICE->raytracing_scratch_alignment;
             if (align > 1 && (scratch_offset % align) != 0) {
-                SDL_assert_release(!"Scratch buffer offset is not aligned to device raytracing scratch alignment!");
-                return;
+                return SDL_SetError("Scratch buffer offset is not aligned to device raytracing scratch alignment");
             }
         }
         if (buildinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
             if (buildinfo->num_geometries > 0 && buildinfo->geometries == NULL) {
-                SDL_assert_release(!"BLAS geometries cannot be NULL when num_geometries > 0!");
-                return;
+                return SDL_SetError("BLAS geometries cannot be NULL when num_geometries > 0");
             }
             for (Uint32 i = 0; i < buildinfo->num_geometries; i += 1) {
                 const SDL_GPUAccelerationStructureGeometryTriangles *g = &buildinfo->geometries[i];
                 if (g->vertex_buffer == NULL) {
-                    SDL_assert_release(!"BLAS triangle geometry vertex_buffer cannot be NULL!");
-                    return;
+                    return SDL_SetError("BLAS triangle geometry vertex_buffer cannot be NULL");
                 }
                 if (!(((BufferCommonHeader *)g->vertex_buffer)->usage & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT)) {
-                    SDL_assert_release(!"BLAS vertex_buffer must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT!");
-                    return;
+                    return SDL_SetError("BLAS vertex_buffer must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT");
                 }
                 if (g->vertex_stride == 0) {
-                    SDL_assert_release(!"BLAS triangle geometry vertex_stride must be > 0!");
-                    return;
+                    return SDL_SetError("BLAS triangle geometry vertex_stride must be > 0");
                 }
                 if (g->index_count > 0) {
                     if (g->index_buffer == NULL) {
-                        SDL_assert_release(!"BLAS triangle geometry index_buffer cannot be NULL when index_count > 0!");
-                        return;
+                        return SDL_SetError("BLAS triangle geometry index_buffer cannot be NULL when index_count > 0");
                     }
                     if (!(((BufferCommonHeader *)g->index_buffer)->usage & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT)) {
-                        SDL_assert_release(!"BLAS index_buffer must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT!");
-                        return;
+                        return SDL_SetError("BLAS index_buffer must have SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT");
                     }
                     if ((g->index_count % 3) != 0) {
-                        SDL_assert_release(!"BLAS triangle geometry index_count must be a multiple of 3!");
-                        return;
+                        return SDL_SetError("BLAS triangle geometry index_count must be a multiple of 3");
                     }
                 }
             }
         } else {
             if (buildinfo->num_instances > 0 && buildinfo->instances == NULL) {
-                SDL_assert_release(!"TLAS instances cannot be NULL when num_instances > 0!");
-                return;
+                return SDL_SetError("TLAS instances cannot be NULL when num_instances > 0");
             }
             for (Uint32 i = 0; i < buildinfo->num_instances; i += 1) {
                 if (buildinfo->instances[i].blas == NULL) {
-                    SDL_assert_release(!"TLAS instance blas cannot be NULL!");
-                    return;
+                    return SDL_SetError("TLAS instance blas cannot be NULL");
                 }
                 if (((AccelerationStructureCommonHeader *)buildinfo->instances[i].blas)->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
-                    SDL_assert_release(!"TLAS instance blas must be a BOTTOM_LEVEL acceleration structure!");
-                    return;
+                    return SDL_SetError("TLAS instance blas must be a BOTTOM_LEVEL acceleration structure");
                 }
             }
         }
     }
 
-    ACCELERATIONSTRUCTUREPASS_DEVICE->BuildAccelerationStructure(
+    return ACCELERATIONSTRUCTUREPASS_DEVICE->BuildAccelerationStructure(
         ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER,
         buildinfo,
         src,

@@ -1,0 +1,163 @@
+/*
+  Simple DirectMedia Layer
+  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+*/
+
+/* Access internal driver types, but call the public SDL entry points. */
+#include "../src/dynapi/SDL_dynapi.h"
+#undef SDL_DYNAMIC_API
+#define SDL_DYNAMIC_API 0
+#define SDL_main_h_
+#include "../src/SDL_internal.h"
+#ifdef SDL_GPU_VULKAN
+#include <vulkan/vulkan_core.h>
+#endif
+#include "../src/gpu/SDL_sysgpu.h"
+#undef SDL_main_h_
+#undef SDL_MAIN_NOIMPL
+#include <SDL3/SDL_main.h>
+
+#define CHECK(condition)                                                        \
+    do {                                                                        \
+        if (!(condition)) {                                                     \
+            SDL_Log("Check failed at line %d: %s", __LINE__, #condition);       \
+            return false;                                                       \
+        }                                                                       \
+    } while (0)
+
+#ifdef SDL_GPU_VULKAN
+/* Model only the fields used for mapping and flushing a padded allocation. */
+typedef struct VulkanMemoryAllocation
+{
+    Uint8 *mapPointer;
+    VkDeviceMemory memory;
+    VkDeviceSize size;
+} VulkanMemoryAllocation;
+
+typedef struct VulkanMemoryUsedRegion
+{
+    VulkanMemoryAllocation *allocation;
+    VkDeviceSize offset;
+    VkDeviceSize resourceOffset;
+} VulkanMemoryUsedRegion;
+
+#include "../src/gpu/vulkan/sdl_vulkan_mapped_memory.h"
+
+static bool TestMappedMemory(void)
+{
+    Uint8 data[420];
+    VulkanMemoryAllocation allocation = { data, VK_NULL_HANDLE, sizeof(data) };
+    VulkanMemoryUsedRegion region = { &allocation, 119, 160 };
+    VkMappedMemoryRange range;
+
+    /* Padding precedes the instance buffer. Flush every touched atom. */
+    CHECK(VULKAN_INTERNAL_GetMappedPointer(&region) == data + 160);
+    range = VULKAN_INTERNAL_GetMappedRange(&region, 0, sizeof(VkAccelerationStructureInstanceKHR), 64);
+    CHECK(range.offset == 128 && range.size == 128);
+
+    /* A partial update ending at the allocation boundary may have a short final atom. */
+    range = VULKAN_INTERNAL_GetMappedRange(&region, 224, 36, 64);
+    CHECK(range.offset == 384 && range.size == 36);
+    return true;
+}
+#endif
+
+static int recorded;
+static bool failBuild;
+
+static void SetPass(SDL_GPUCommandBuffer *commandBuffer)
+{
+    (void)commandBuffer;
+}
+
+static bool RecordBuild(SDL_GPUCommandBuffer *commandBuffer,
+                        const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
+                        SDL_GPUAccelerationStructure *src, SDL_GPUAccelerationStructure *dst,
+                        SDL_GPUBuffer *scratch, Uint64 offset)
+{
+    (void)commandBuffer;
+    (void)buildinfo;
+    (void)src;
+    (void)dst;
+    (void)scratch;
+    (void)offset;
+    ++recorded;
+    if (failBuild) {
+        return SDL_SetError("Simulated staging allocation failure");
+    }
+    return true;
+}
+
+static bool TestRecording(void)
+{
+    SDL_GPUDevice device;
+    CommandBufferCommonHeader command;
+    AccelerationStructureCommonHeader dst;
+    BufferCommonHeader scratch;
+    SDL_GPUAccelerationStructureBuildInfo build;
+    SDL_GPUAccelerationStructurePass *pass;
+
+    SDL_zero(device);
+    SDL_zero(command);
+    SDL_zero(dst);
+    SDL_zero(scratch);
+    SDL_zero(build);
+    command.device = &device;
+    device.supports_raytracing_inline = true;
+    device.debug_mode = true;
+    device.raytracing_scratch_alignment = 256;
+    device.BeginAccelerationStructurePass = SetPass;
+    device.BuildAccelerationStructure = RecordBuild;
+    device.EndAccelerationStructurePass = SetPass;
+    scratch.usage = SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH;
+    build.type = dst.type = SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL;
+    build.mode = SDL_GPU_ACCELERATIONSTRUCTUREBUILDMODE_BUILD;
+
+    pass = SDL_BeginGPUAccelerationStructurePass((SDL_GPUCommandBuffer *)&command);
+    CHECK(pass);
+    CHECK(!SDL_TryBuildGPUAccelerationStructure(pass, &build, NULL, (SDL_GPUAccelerationStructure *)&dst, (SDL_GPUBuffer *)&scratch, 1));
+    CHECK(recorded == 0);
+
+    failBuild = true;
+    CHECK(!SDL_TryBuildGPUAccelerationStructure(pass, &build, NULL, (SDL_GPUAccelerationStructure *)&dst, (SDL_GPUBuffer *)&scratch, 0));
+    CHECK(recorded == 1 && SDL_strcmp(SDL_GetError(), "Simulated staging allocation failure") == 0);
+    SDL_EndGPUAccelerationStructurePass(pass);
+
+    failBuild = false;
+    pass = SDL_BeginGPUAccelerationStructurePass((SDL_GPUCommandBuffer *)&command);
+    CHECK(pass);
+    CHECK(SDL_TryBuildGPUAccelerationStructure(pass, &build, NULL, (SDL_GPUAccelerationStructure *)&dst, (SDL_GPUBuffer *)&scratch, 0));
+    SDL_BuildGPUAccelerationStructure(pass, &build, NULL, (SDL_GPUAccelerationStructure *)&dst, (SDL_GPUBuffer *)&scratch, 0);
+    CHECK(recorded == 3);
+    SDL_EndGPUAccelerationStructurePass(pass);
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+#ifdef SDL_GPU_VULKAN
+    if (!TestMappedMemory()) {
+        return 1;
+    }
+#endif
+    return TestRecording() ? 0 : 1;
+}

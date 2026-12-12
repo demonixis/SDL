@@ -9888,7 +9888,7 @@ static void D3D12_BeginAccelerationStructurePass(
     d3d12CommandBuffer->asPassTransitionedScratchBufferCount = 0;
 }
 
-static void D3D12_BuildAccelerationStructure(
+static bool D3D12_BuildAccelerationStructure(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPUAccelerationStructureBuildInfo *buildinfo,
     SDL_GPUAccelerationStructure *src,
@@ -9899,7 +9899,7 @@ static void D3D12_BuildAccelerationStructure(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
     if (d3d12CommandBuffer->graphicsCommandList4 == NULL) {
-        return;
+        return SDL_SetError("D3D12 ray tracing requires ID3D12GraphicsCommandList4");
     }
 
     D3D12AccelerationStructure *dstAS = (D3D12AccelerationStructure *)dst;
@@ -9924,6 +9924,10 @@ static void D3D12_BuildAccelerationStructure(
             }
         }
         if (!alreadyTransitioned && !sb->isUploadHeap) {
+            RESERVE_ARRAY_SLOT_OR_RETURN_FALSE(
+                d3d12CommandBuffer->asPassTransitionedScratchBuffers,
+                d3d12CommandBuffer->asPassTransitionedScratchBufferCount,
+                d3d12CommandBuffer->asPassTransitionedScratchBufferCapacity);
             D3D12_RESOURCE_BARRIER barrier;
             SDL_zero(barrier);
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -9933,12 +9937,6 @@ static void D3D12_BuildAccelerationStructure(
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             ID3D12GraphicsCommandList_ResourceBarrier(d3d12CommandBuffer->graphicsCommandList, 1, &barrier);
 
-            EXPAND_ARRAY_IF_NEEDED(
-                d3d12CommandBuffer->asPassTransitionedScratchBuffers,
-                D3D12Buffer *,
-                d3d12CommandBuffer->asPassTransitionedScratchBufferCount + 1,
-                d3d12CommandBuffer->asPassTransitionedScratchBufferCapacity,
-                d3d12CommandBuffer->asPassTransitionedScratchBufferCapacity ? d3d12CommandBuffer->asPassTransitionedScratchBufferCapacity * 2 : 4);
             d3d12CommandBuffer->asPassTransitionedScratchBuffers[d3d12CommandBuffer->asPassTransitionedScratchBufferCount] = sb;
             d3d12CommandBuffer->asPassTransitionedScratchBufferCount += 1;
         }
@@ -9959,7 +9957,7 @@ static void D3D12_BuildAccelerationStructure(
             geomDescs = (D3D12_RAYTRACING_GEOMETRY_DESC *)SDL_calloc(
                 buildinfo->num_geometries, sizeof(D3D12_RAYTRACING_GEOMETRY_DESC));
             if (geomDescs == NULL) {
-                return;
+                return false;
             }
             for (Uint32 i = 0; i < buildinfo->num_geometries; i += 1) {
                 const SDL_GPUAccelerationStructureGeometryTriangles *g = &buildinfo->geometries[i];
@@ -9991,6 +9989,13 @@ static void D3D12_BuildAccelerationStructure(
         buildDesc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         buildDesc.Inputs.NumDescs = buildinfo->num_instances;
         if (buildinfo->num_instances > 0) {
+            if (buildinfo->num_instances > SDL_MAX_UINT32 / sizeof(D3D12_RAYTRACING_INSTANCE_DESC)) {
+                return SDL_SetError("D3D12 TLAS instance staging buffer is too large");
+            }
+            RESERVE_ARRAY_SLOT_OR_RETURN_FALSE(
+                d3d12CommandBuffer->transientRTStagingBuffers,
+                d3d12CommandBuffer->transientRTStagingBufferCount,
+                d3d12CommandBuffer->transientRTStagingBufferCapacity);
             const Uint32 stagingSize = buildinfo->num_instances * (Uint32)sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
             D3D12Buffer *staging = D3D12_INTERNAL_CreateBuffer(
                 renderer,
@@ -9999,14 +10004,8 @@ static void D3D12_BuildAccelerationStructure(
                 D3D12_BUFFER_TYPE_UPLOAD,
                 "SDL_GPU TLAS Instances");
             if (staging == NULL) {
-                return;
+                return false;
             }
-            EXPAND_ARRAY_IF_NEEDED(
-                d3d12CommandBuffer->transientRTStagingBuffers,
-                D3D12Buffer *,
-                d3d12CommandBuffer->transientRTStagingBufferCount + 1,
-                d3d12CommandBuffer->transientRTStagingBufferCapacity,
-                d3d12CommandBuffer->transientRTStagingBufferCapacity ? d3d12CommandBuffer->transientRTStagingBufferCapacity * 2 : 4);
             d3d12CommandBuffer->transientRTStagingBuffers[d3d12CommandBuffer->transientRTStagingBufferCount] = staging;
             d3d12CommandBuffer->transientRTStagingBufferCount += 1;
 
@@ -10041,6 +10040,7 @@ static void D3D12_BuildAccelerationStructure(
     uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     uavBarrier.UAV.pResource = NULL;
     ID3D12GraphicsCommandList_ResourceBarrier(d3d12CommandBuffer->graphicsCommandList, 1, &uavBarrier);
+    return true;
 }
 
 static void D3D12_CopyAccelerationStructure(
