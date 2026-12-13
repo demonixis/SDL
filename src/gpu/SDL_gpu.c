@@ -5861,6 +5861,56 @@ void SDL_CopyGPUAccelerationStructure(
         mode);
 }
 
+bool SDL_WriteGPUAccelerationStructureCompactedSize(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    SDL_GPUAccelerationStructure *source,
+    SDL_GPUBuffer *dst_buffer,
+    Uint32 dst_offset)
+{
+    CHECK_PARAM(as_pass == NULL) {
+        return SDL_InvalidParamError("as_pass");
+    }
+    CHECK_PARAM(source == NULL) {
+        return SDL_InvalidParamError("source");
+    }
+    CHECK_PARAM(dst_buffer == NULL) {
+        return SDL_InvalidParamError("dst_buffer");
+    }
+
+    if ((dst_offset % sizeof(Uint64)) != 0) {
+        return SDL_SetError("Compacted size destination offset must be 8-byte aligned");
+    }
+
+    BufferCommonHeader *dstHeader = (BufferCommonHeader *)dst_buffer;
+    if (dst_offset > dstHeader->size || (dstHeader->size - dst_offset) < sizeof(Uint64)) {
+        return SDL_SetError("Compacted size destination range exceeds buffer size");
+    }
+    if (!(dstHeader->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE)) {
+        return SDL_SetError("Compacted size destination buffer must have SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE");
+    }
+
+    if (!ACCELERATIONSTRUCTUREPASS_DEVICE->supports_raytracing_inline ||
+        !ACCELERATIONSTRUCTUREPASS_DEVICE->supports_raytracing_compaction) {
+        return SDL_SetError("Acceleration structure compaction is not supported by this device");
+    }
+
+    if (ACCELERATIONSTRUCTUREPASS_DEVICE->debug_mode) {
+        if (!((Pass *)as_pass)->in_progress) {
+            return SDL_SetError("Acceleration structure pass not in progress");
+        }
+    }
+
+    if (ACCELERATIONSTRUCTUREPASS_DEVICE->WriteAccelerationStructureCompactedSize == NULL) {
+        return SDL_Unsupported();
+    }
+
+    return ACCELERATIONSTRUCTUREPASS_DEVICE->WriteAccelerationStructureCompactedSize(
+        ACCELERATIONSTRUCTUREPASS_COMMAND_BUFFER,
+        source,
+        dst_buffer,
+        dst_offset);
+}
+
 void SDL_EndGPUAccelerationStructurePass(
     SDL_GPUAccelerationStructurePass *as_pass)
 {

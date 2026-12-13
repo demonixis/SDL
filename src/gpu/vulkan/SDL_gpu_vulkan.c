@@ -1247,6 +1247,13 @@ typedef struct VulkanCommandBuffer
     Sint32 transientRTStagingBufferCount;
     Sint32 transientRTStagingBufferCapacity;
 
+    VkQueryPool *asCompactionQueryPools;
+    Uint32 *asCompactionQueryPoolCapacities;
+    Uint32 asCompactionQueryPoolCount;
+    Uint32 asCompactionQueryPoolCapacity;
+    Uint32 asCompactionActivePoolIndex;
+    Uint32 asCompactionNextQueryIndex;
+
     bool asPassHasPendingWrite;
     struct {
         VkBuffer buffer;
@@ -1474,6 +1481,7 @@ struct VulkanRenderer
     VkDescriptorSetLayout bindlessDescriptorSetLayout;
 
     bool supportsRayTracing;
+    bool supportsRayTracingCompaction;
     bool supportsBufferDeviceAddress;
     Uint32 rtScratchAlignment;
     PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress;
@@ -1483,6 +1491,7 @@ struct VulkanRenderer
     PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR;
     PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructuresKHR;
     PFN_vkCmdCopyAccelerationStructureKHR vkCmdCopyAccelerationStructureKHR;
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR vkCmdWriteAccelerationStructuresPropertiesKHR;
 
     VulkanAccelerationStructure **accelerationStructuresToDestroy;
     Uint32 accelerationStructuresToDestroyCount;
@@ -4052,6 +4061,16 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
         SDL_free(commandBuffer->usedResourceTables);
         SDL_free(commandBuffer->usedAccelerationStructures);
         SDL_free(commandBuffer->transientRTStagingBuffers);
+        for (Uint32 j = 0; j < commandBuffer->asCompactionQueryPoolCount; j += 1) {
+            if (commandBuffer->asCompactionQueryPools[j] != VK_NULL_HANDLE) {
+                renderer->vkDestroyQueryPool(
+                    renderer->logicalDevice,
+                    commandBuffer->asCompactionQueryPools[j],
+                    NULL);
+            }
+        }
+        SDL_free(commandBuffer->asCompactionQueryPools);
+        SDL_free(commandBuffer->asCompactionQueryPoolCapacities);
         SDL_free(commandBuffer->usedGraphicsPipelines);
         SDL_free(commandBuffer->usedComputePipelines);
         SDL_free(commandBuffer->usedFramebuffers);
@@ -12409,6 +12428,8 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
     commandBuffer->asPassHasPendingWrite = false;
     commandBuffer->asPassScratchRangeCount = 0;
     commandBuffer->asPassWrittenBlasCount = 0;
+    commandBuffer->asCompactionActivePoolIndex = 0;
+    commandBuffer->asCompactionNextQueryIndex = 0;
 
     /* Reset the command buffer here to avoid resets being called
      * from a separate thread than where the command buffer was acquired
@@ -14250,6 +14271,146 @@ static void VULKAN_CopyAccelerationStructure(
     vulkanCommandBuffer->asPassHasPendingWrite = true;
 }
 
+static bool VULKAN_INTERNAL_AcquireASCompactionQuerySlot(
+    VulkanRenderer *renderer,
+    VulkanCommandBuffer *commandBuffer,
+    VkQueryPool *outPool,
+    Uint32 *outIndex)
+{
+    if (commandBuffer->asCompactionActivePoolIndex < commandBuffer->asCompactionQueryPoolCount &&
+        commandBuffer->asCompactionNextQueryIndex >=
+            commandBuffer->asCompactionQueryPoolCapacities[commandBuffer->asCompactionActivePoolIndex]) {
+        commandBuffer->asCompactionActivePoolIndex += 1;
+        commandBuffer->asCompactionNextQueryIndex = 0;
+    }
+
+    if (commandBuffer->asCompactionActivePoolIndex >= commandBuffer->asCompactionQueryPoolCount) {
+        Uint32 newQueryCount = 64;
+        if (commandBuffer->asCompactionQueryPoolCount > 0) {
+            const Uint32 prevCount = commandBuffer->asCompactionQueryPoolCapacities[commandBuffer->asCompactionQueryPoolCount - 1];
+            newQueryCount = (prevCount < 2048u) ? (prevCount * 2u) : 4096u;
+        }
+
+        if (commandBuffer->asCompactionQueryPoolCount >= commandBuffer->asCompactionQueryPoolCapacity) {
+            const Uint32 newCap = commandBuffer->asCompactionQueryPoolCapacity
+                ? (commandBuffer->asCompactionQueryPoolCapacity * 2u)
+                : 4u;
+            VkQueryPool *newPools = (VkQueryPool *)SDL_realloc(
+                commandBuffer->asCompactionQueryPools,
+                (size_t)newCap * sizeof(VkQueryPool));
+            if (newPools == NULL) {
+                return false;
+            }
+            commandBuffer->asCompactionQueryPools = newPools;
+            Uint32 *newCaps = (Uint32 *)SDL_realloc(
+                commandBuffer->asCompactionQueryPoolCapacities,
+                (size_t)newCap * sizeof(Uint32));
+            if (newCaps == NULL) {
+                return false;
+            }
+            commandBuffer->asCompactionQueryPoolCapacities = newCaps;
+            commandBuffer->asCompactionQueryPoolCapacity = newCap;
+        }
+
+        VkQueryPoolCreateInfo poolInfo;
+        SDL_zero(poolInfo);
+        poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        poolInfo.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        poolInfo.queryCount = newQueryCount;
+
+        VkQueryPool newPool = VK_NULL_HANDLE;
+        VkResult vkResult = renderer->vkCreateQueryPool(
+            renderer->logicalDevice,
+            &poolInfo,
+            NULL,
+            &newPool);
+        CHECK_VULKAN_ERROR_AND_RETURN(vkResult, vkCreateQueryPool, false);
+
+        const Uint32 poolIdx = commandBuffer->asCompactionQueryPoolCount;
+        commandBuffer->asCompactionQueryPools[poolIdx] = newPool;
+        commandBuffer->asCompactionQueryPoolCapacities[poolIdx] = newQueryCount;
+        commandBuffer->asCompactionQueryPoolCount += 1;
+        commandBuffer->asCompactionActivePoolIndex = poolIdx;
+        commandBuffer->asCompactionNextQueryIndex = 0;
+    }
+
+    *outPool = commandBuffer->asCompactionQueryPools[commandBuffer->asCompactionActivePoolIndex];
+    *outIndex = commandBuffer->asCompactionNextQueryIndex;
+    commandBuffer->asCompactionNextQueryIndex += 1;
+    return true;
+}
+
+static bool VULKAN_WriteAccelerationStructureCompactedSize(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *source,
+    SDL_GPUBuffer *dstBuffer,
+    Uint32 dstOffset)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanAccelerationStructure *srcAS = (VulkanAccelerationStructure *)source;
+    VulkanBuffer *dstVkBuffer = ((VulkanBufferContainer *)dstBuffer)->activeBuffer;
+
+    if (!renderer->supportsRayTracingCompaction ||
+        renderer->vkCmdWriteAccelerationStructuresPropertiesKHR == NULL ||
+        renderer->vkCmdCopyQueryPoolResults == NULL) {
+        return SDL_SetError("Vulkan acceleration structure compaction query is not supported on this device");
+    }
+
+    VkQueryPool queryPool = VK_NULL_HANDLE;
+    Uint32 queryIndex = 0;
+    if (!VULKAN_INTERNAL_AcquireASCompactionQuerySlot(renderer, vulkanCommandBuffer, &queryPool, &queryIndex)) {
+        return false;
+    }
+
+    if (vulkanCommandBuffer->asPassHasPendingWrite) {
+        VULKAN_INTERNAL_EmitASBuildBarrier(renderer, vulkanCommandBuffer);
+        vulkanCommandBuffer->asPassHasPendingWrite = false;
+    }
+
+    VULKAN_INTERNAL_TrackAccelerationStructure(vulkanCommandBuffer, srcAS);
+    VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, dstVkBuffer);
+    VULKAN_INTERNAL_TrackBufferTransfer(vulkanCommandBuffer, dstVkBuffer);
+
+    renderer->vkCmdResetQueryPool(
+        vulkanCommandBuffer->commandBuffer,
+        queryPool,
+        queryIndex,
+        1);
+
+    renderer->vkCmdWriteAccelerationStructuresPropertiesKHR(
+        vulkanCommandBuffer->commandBuffer,
+        1,
+        &srcAS->handle,
+        VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+        queryPool,
+        queryIndex);
+
+    VULKAN_INTERNAL_BufferTransitionFromDefaultUsage(
+        renderer,
+        vulkanCommandBuffer,
+        VULKAN_BUFFER_USAGE_MODE_COPY_DESTINATION,
+        dstVkBuffer);
+
+    renderer->vkCmdCopyQueryPoolResults(
+        vulkanCommandBuffer->commandBuffer,
+        queryPool,
+        queryIndex,
+        1,
+        dstVkBuffer->buffer,
+        (VkDeviceSize)dstOffset,
+        (VkDeviceSize)sizeof(Uint64),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+
+    VULKAN_INTERNAL_BufferTransitionToDefaultUsage(
+        renderer,
+        vulkanCommandBuffer,
+        VULKAN_BUFFER_USAGE_MODE_COPY_DESTINATION,
+        dstVkBuffer);
+
+    return true;
+}
+
 static void VULKAN_EndAccelerationStructurePass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
@@ -15366,6 +15527,8 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
     commandBuffer->asPassHasPendingWrite = false;
     commandBuffer->asPassScratchRangeCount = 0;
     commandBuffer->asPassWrittenBlasCount = 0;
+    commandBuffer->asCompactionActivePoolIndex = 0;
+    commandBuffer->asCompactionNextQueryIndex = 0;
 
     for (Sint32 i = 0; i < commandBuffer->usedAccelerationStructureCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedAccelerationStructures[i]->referenceCount);
@@ -18040,6 +18203,8 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
             renderer->logicalDevice, "vkCmdBuildAccelerationStructuresKHR");
         renderer->vkCmdCopyAccelerationStructureKHR = (PFN_vkCmdCopyAccelerationStructureKHR)renderer->vkGetDeviceProcAddr(
             renderer->logicalDevice, "vkCmdCopyAccelerationStructureKHR");
+        renderer->vkCmdWriteAccelerationStructuresPropertiesKHR = (PFN_vkCmdWriteAccelerationStructuresPropertiesKHR)renderer->vkGetDeviceProcAddr(
+            renderer->logicalDevice, "vkCmdWriteAccelerationStructuresPropertiesKHR");
         if (!renderer->vkGetBufferDeviceAddress ||
             !renderer->vkGetAccelerationStructureBuildSizesKHR ||
             !renderer->vkCreateAccelerationStructureKHR ||
@@ -18048,8 +18213,15 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
             !renderer->vkCmdBuildAccelerationStructuresKHR ||
             !renderer->vkCmdCopyAccelerationStructureKHR) {
             renderer->supportsRayTracing = false;
+            renderer->supportsRayTracingCompaction = false;
             renderer->rtScratchAlignment = 0;
+        } else {
+            renderer->supportsRayTracingCompaction =
+                (renderer->vkCmdWriteAccelerationStructuresPropertiesKHR != NULL &&
+                 renderer->vkCmdCopyQueryPoolResults != NULL);
         }
+    } else {
+        renderer->supportsRayTracingCompaction = false;
     }
 
     renderer->vkGetDeviceQueue(
@@ -18063,6 +18235,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
 retry_without_raytracing:
     SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan ray tracing device request failed, retrying without ray tracing");
     renderer->supportsRayTracing = false;
+    renderer->supportsRayTracingCompaction = false;
     renderer->supportsBufferDeviceAddress = false;
     renderer->rtScratchAlignment = 0;
     features->requestRayTracing = false;
@@ -19181,7 +19354,7 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     SDL_SetBooleanProperty(
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_COMPACTION_BOOLEAN,
-        renderer->supportsRayTracing);
+        renderer->supportsRayTracingCompaction);
     SDL_SetNumberProperty(
         renderer->props,
         SDL_PROP_GPU_DEVICE_CAP_RAYTRACING_SCRATCH_ALIGNMENT_NUMBER,

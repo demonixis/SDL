@@ -6969,6 +6969,47 @@ extern SDL_DECLSPEC void SDLCALL SDL_CopyGPUAccelerationStructure(
     SDL_GPUAccelerationStructure *dst,
     SDL_GPUAccelerationStructureCopyMode mode);
 
+#define SDL_GPU_HAS_ACCELERATION_STRUCTURE_COMPACTION_QUERY 1
+
+/**
+ * Records a GPU query writing the compacted byte size (`Uint64`) of a built
+ * acceleration structure into a destination GPU buffer.
+ *
+ * The source acceleration structure must have been built with
+ * `SDL_GPU_ACCELERATIONSTRUCTUREBUILD_ALLOW_COMPACTION`.
+ *
+ * Writes a single 8-byte `Uint64` byte size into `dst_buffer` at `dst_offset`
+ * (which must be 8-byte aligned with at least 8 bytes remaining in
+ * `dst_buffer`). `dst_buffer` must have been created with
+ * `SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE` for portability across Metal,
+ * Vulkan, and Direct3D 12; after the pass ends, callers may read back the
+ * value via SDL_DownloadFromGPUBuffer() or read it in a compute shader, then
+ * allocate a compacted destination structure and call
+ * SDL_CopyGPUAccelerationStructure() with
+ * `SDL_GPU_ACCELERATIONSTRUCTURECOPYMODE_COMPACT`.
+ *
+ * \param as_pass an active acceleration structure pass handle.
+ * \param source the built acceleration structure to query.
+ * \param dst_buffer destination buffer created with
+ *                   `SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE`.
+ * \param dst_offset 8-byte aligned byte offset into `dst_buffer`.
+ * \returns true if recorded, or false if the parameters are invalid,
+ *          compaction queries are unsupported, or backend recording fails;
+ *          call SDL_GetError() for details.
+ *
+ * \since This function is available since SDL 3.5.0.
+ *
+ * \sa SDL_CopyGPUAccelerationStructure
+ * \sa SDL_BeginGPUAccelerationStructurePass
+ * \sa SDL_EndGPUAccelerationStructurePass
+ * \sa SDL_DownloadFromGPUBuffer
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_WriteGPUAccelerationStructureCompactedSize(
+    SDL_GPUAccelerationStructurePass *as_pass,
+    SDL_GPUAccelerationStructure *source,
+    SDL_GPUBuffer *dst_buffer,
+    Uint32 dst_offset);
+
 /**
  * Ends an active acceleration structure pass and synchronizes writes for
  * subsequent ray tracing compute dispatches.

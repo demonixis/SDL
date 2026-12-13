@@ -270,10 +270,30 @@ static bool TestSwapchainTransformAPI(void)
 
 static int recorded;
 static bool failBuild;
+static int compactionQueriesRecorded;
+static bool failCompactionQuery;
+static Uint32 lastCompactionOffset;
 
 static void SetPass(SDL_GPUCommandBuffer *commandBuffer)
 {
     (void)commandBuffer;
+}
+
+static bool RecordCompactionQuery(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *source,
+    SDL_GPUBuffer *dstBuffer,
+    Uint32 dstOffset)
+{
+    (void)commandBuffer;
+    (void)source;
+    (void)dstBuffer;
+    ++compactionQueriesRecorded;
+    lastCompactionOffset = dstOffset;
+    if (failCompactionQuery) {
+        return SDL_SetError("Simulated query pool creation failure");
+    }
+    return true;
 }
 
 static bool RecordBuild(SDL_GPUCommandBuffer *commandBuffer,
@@ -339,6 +359,71 @@ static bool TestRecording(void)
     return true;
 }
 
+static bool TestCompactedSizeQuery(void)
+{
+    SDL_GPUDevice device;
+    CommandBufferCommonHeader command;
+    AccelerationStructureCommonHeader blas;
+    BufferCommonHeader dstBuf;
+    SDL_GPUAccelerationStructurePass *pass;
+
+    SDL_zero(device);
+    SDL_zero(command);
+    SDL_zero(blas);
+    SDL_zero(dstBuf);
+    compactionQueriesRecorded = 0;
+    failCompactionQuery = false;
+    lastCompactionOffset = 0;
+
+    command.device = &device;
+    device.supports_raytracing_inline = true;
+    device.supports_raytracing_compaction = true;
+    device.debug_mode = true;
+    device.BeginAccelerationStructurePass = SetPass;
+    device.WriteAccelerationStructureCompactedSize = RecordCompactionQuery;
+    device.EndAccelerationStructurePass = SetPass;
+    blas.type = SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL;
+    dstBuf.size = 16;
+    dstBuf.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
+
+    pass = SDL_BeginGPUAccelerationStructurePass((SDL_GPUCommandBuffer *)&command);
+    CHECK(pass);
+
+    /* Null checks, 8-byte alignment, bounds, and usage validation. */
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(NULL, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 0));
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, NULL, (SDL_GPUBuffer *)&dstBuf, 0));
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, NULL, 0));
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 4));
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 16));
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 0xFFFFFFF8u));
+    dstBuf.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 0));
+    dstBuf.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
+    CHECK(compactionQueriesRecorded == 0);
+
+    /* Compaction capability gate returns gracefully without invoking backend. */
+    device.supports_raytracing_compaction = false;
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 0));
+    CHECK(compactionQueriesRecorded == 0);
+    device.supports_raytracing_compaction = true;
+
+    /* Valid 8-byte aligned offsets succeed and propagate backend failures cleanly. */
+    CHECK(SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 8));
+    CHECK(compactionQueriesRecorded == 1 && lastCompactionOffset == 8);
+
+    failCompactionQuery = true;
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 0));
+    CHECK(compactionQueriesRecorded == 2 && SDL_strcmp(SDL_GetError(), "Simulated query pool creation failure") == 0);
+
+    SDL_EndGPUAccelerationStructurePass(pass);
+
+    /* Calling outside an active AS pass fails in debug mode. */
+    failCompactionQuery = false;
+    CHECK(!SDL_WriteGPUAccelerationStructureCompactedSize(pass, (SDL_GPUAccelerationStructure *)&blas, (SDL_GPUBuffer *)&dstBuf, 0));
+    CHECK(compactionQueriesRecorded == 2);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -349,5 +434,5 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
-    return TestResourceTableLifetimes() && TestTextureBackings() && TestSwapchainTransformAPI() && TestRecording() ? 0 : 1;
+    return TestResourceTableLifetimes() && TestTextureBackings() && TestSwapchainTransformAPI() && TestRecording() && TestCompactedSizeQuery() ? 0 : 1;
 }

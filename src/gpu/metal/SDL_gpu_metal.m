@@ -6405,6 +6405,37 @@ static void METAL_CopyAccelerationStructure(
     }
 }
 
+static bool METAL_WriteAccelerationStructureCompactedSize(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *source,
+    SDL_GPUBuffer *dstBuffer,
+    Uint32 dstOffset)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalAccelerationStructure *srcAS = (MetalAccelerationStructure *)source;
+        MetalBuffer *dstMetalBuffer = ((MetalBufferContainer *)dstBuffer)->activeBuffer;
+
+        if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
+            id<MTLAccelerationStructureCommandEncoder> encoder =
+                (id<MTLAccelerationStructureCommandEncoder>)metalCommandBuffer->asEncoder;
+            if (encoder == nil) {
+                return SDL_SetError("Failed to get Metal acceleration structure command encoder");
+            }
+
+            METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, srcAS);
+            METAL_INTERNAL_TrackBuffer(metalCommandBuffer, dstMetalBuffer);
+
+            [encoder writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)srcAS->handle
+                                                    toBuffer:dstMetalBuffer->handle
+                                                      offset:(NSUInteger)dstOffset
+                                                sizeDataType:MTLDataTypeULong];
+            return true;
+        }
+        return SDL_Unsupported();
+    }
+}
+
 static void METAL_EndAccelerationStructurePass(
     SDL_GPUCommandBuffer *commandBuffer)
 {

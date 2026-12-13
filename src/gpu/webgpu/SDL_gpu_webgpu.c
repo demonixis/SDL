@@ -2187,6 +2187,19 @@ static void WEBGPU_CopyAccelerationStructure(
     (void)mode;
 }
 
+static bool WEBGPU_WriteAccelerationStructureCompactedSize(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *source,
+    SDL_GPUBuffer *dstBuffer,
+    Uint32 dstOffset)
+{
+    (void)commandBuffer;
+    (void)source;
+    (void)dstBuffer;
+    (void)dstOffset;
+    return SDL_Unsupported();
+}
+
 static void WEBGPU_EndAccelerationStructurePass(
     SDL_GPUCommandBuffer *commandBuffer)
 {

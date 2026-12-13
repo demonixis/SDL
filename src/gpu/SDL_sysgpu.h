@@ -1479,6 +1479,12 @@ struct SDL_GPUDevice
         SDL_GPUAccelerationStructure *dst,
         SDL_GPUAccelerationStructureCopyMode mode);
 
+    bool (*WriteAccelerationStructureCompactedSize)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUAccelerationStructure *source,
+        SDL_GPUBuffer *dstBuffer,
+        Uint32 dstOffset);
+
     void (*EndAccelerationStructurePass)(
         SDL_GPUCommandBuffer *commandBuffer);
 
@@ -1660,6 +1666,7 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(BeginAccelerationStructurePass, name)       \
     ASSIGN_DRIVER_FUNC(BuildAccelerationStructure, name)           \
     ASSIGN_DRIVER_FUNC(CopyAccelerationStructure, name)            \
+    ASSIGN_DRIVER_FUNC(WriteAccelerationStructureCompactedSize, name) \
     ASSIGN_DRIVER_FUNC(EndAccelerationStructurePass, name)         \
     ASSIGN_DRIVER_FUNC(BindComputeAccelerationStructures, name)
 

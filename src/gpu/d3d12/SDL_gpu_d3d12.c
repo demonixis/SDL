@@ -10185,6 +10185,51 @@ static void D3D12_CopyAccelerationStructure(
     ID3D12GraphicsCommandList_ResourceBarrier(d3d12CommandBuffer->graphicsCommandList, 1, &uavBarrier);
 }
 
+static bool D3D12_WriteAccelerationStructureCompactedSize(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *source,
+    SDL_GPUBuffer *dstBuffer,
+    Uint32 dstOffset)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    if (d3d12CommandBuffer->graphicsCommandList4 == NULL) {
+        return SDL_SetError("D3D12 ray tracing requires ID3D12GraphicsCommandList4");
+    }
+
+    D3D12AccelerationStructure *srcAS = (D3D12AccelerationStructure *)source;
+    D3D12Buffer *dstD3D12Buffer = ((D3D12BufferContainer *)dstBuffer)->activeBuffer;
+    if (dstD3D12Buffer->isUploadHeap ||
+        !(dstD3D12Buffer->container->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE)) {
+        return SDL_SetError("D3D12 compacted size destination buffer must have SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE");
+    }
+
+    D3D12_INTERNAL_TrackAccelerationStructure(d3d12CommandBuffer, srcAS);
+    D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, dstD3D12Buffer);
+
+    D3D12_INTERNAL_BufferTransitionFromDefaultUsage(
+        d3d12CommandBuffer,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        dstD3D12Buffer);
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC postbuildDesc;
+    SDL_zero(postbuildDesc);
+    postbuildDesc.DestBuffer = dstD3D12Buffer->virtualAddress + dstOffset;
+    postbuildDesc.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
+
+    const D3D12_GPU_VIRTUAL_ADDRESS srcAddress = srcAS->gpuVirtualAddress;
+    ID3D12GraphicsCommandList4_EmitRaytracingAccelerationStructurePostbuildInfo(
+        d3d12CommandBuffer->graphicsCommandList4,
+        &postbuildDesc,
+        1,
+        &srcAddress);
+
+    D3D12_INTERNAL_BufferTransitionToDefaultUsage(
+        d3d12CommandBuffer,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        dstD3D12Buffer);
+    return true;
+}
+
 static void D3D12_EndAccelerationStructurePass(
     SDL_GPUCommandBuffer *commandBuffer)
 {
