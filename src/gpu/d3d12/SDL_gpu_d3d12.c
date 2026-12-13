@@ -35,6 +35,7 @@
 #endif
 
 #include "../SDL_sysgpu.h"
+#include "sdl_d3d12_resource_table.h"
 
 #ifdef __IDXGIInfoQueue_INTERFACE_DEFINED__
 #define HAVE_IDXGIINFOQUEUE
@@ -889,6 +890,7 @@ struct D3D12Texture
     Uint32 layeredAttachmentViewCapacity;
 
     SDL_AtomicInt referenceCount;
+    SDL_AtomicInt resourceTableRefCount;
 
     // XR swapchain images are managed by OpenXR runtime
     bool externallyManaged;
@@ -1182,6 +1184,8 @@ struct D3D12CommandBuffer
     D3D12_CPU_DESCRIPTOR_HANDLE computeReadOnlyStorageBufferDescriptorHandles[MAX_STORAGE_BUFFERS_PER_STAGE];
     D3D12_CPU_DESCRIPTOR_HANDLE computeAccelerationStructureDescriptorHandles[MAX_COMPUTE_ACCELERATION_STRUCTURES];
 
+    D3D12ResourceTableUses usedResourceTables;
+    bool resourceTableTrackingFailed;
     struct D3D12ResourceTable *boundRenderResourceTable;
     struct D3D12ResourceTable *boundComputeResourceTable;
     bool needBindRenderResourceTable;
@@ -1269,6 +1273,8 @@ struct D3D12Shader
 typedef struct D3D12ResourceTable
 {
     ResourceTableCommonHeader header;
+    SDL_Mutex *lock;
+    D3D12ResourceTableViews *views;
     D3D12DescriptorHeap *viewStagingHeap;
     D3D12DescriptorHeap *samplerStagingHeap;
     Uint32 bufferBaseOffset;
@@ -1372,6 +1378,7 @@ struct D3D12Buffer
     D3D12_GPU_VIRTUAL_ADDRESS virtualAddress;
     Uint8 *mapPointer; // NULL except for upload, persistent-mapped, and fast uniform buffers
     SDL_AtomicInt referenceCount;
+    SDL_AtomicInt resourceTableRefCount;
     bool transitioned; // used for initial resource barrier
     bool isUploadHeap; // UPLOAD heap resources stay permanently in GENERIC_READ
 };
@@ -2020,6 +2027,8 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
         D3D12_INTERNAL_DestroyTimingSlot(commandBuffer->timingSlot);
     }
     SDL_free(commandBuffer->presentDatas);
+    D3D12_INTERNAL_ReleaseTableUses(&commandBuffer->usedResourceTables);
+    SDL_free(commandBuffer->usedResourceTables.entries);
     SDL_free(commandBuffer->usedTextures);
     SDL_free(commandBuffer->usedBuffers);
     SDL_free(commandBuffer->usedSamplers);
@@ -6318,14 +6327,10 @@ static void D3D12_INTERNAL_DestroyResourceTable(
     if (table == NULL) {
         return;
     }
-    if (table->viewStagingHeap != NULL) {
-        ID3D12DescriptorHeap_Release(table->viewStagingHeap->handle);
-        SDL_free(table->viewStagingHeap);
-    }
-    if (table->samplerStagingHeap != NULL) {
-        ID3D12DescriptorHeap_Release(table->samplerStagingHeap->handle);
-        SDL_free(table->samplerStagingHeap);
-    }
+    D3D12_INTERNAL_ReleaseTableViews(table->views);
+    SDL_DestroyMutex(table->lock);
+    D3D12_INTERNAL_DestroyDescriptorHeap(table->viewStagingHeap);
+    D3D12_INTERNAL_DestroyDescriptorHeap(table->samplerStagingHeap);
     SDL_free(table);
 }
 
@@ -6339,10 +6344,20 @@ static void D3D12_INTERNAL_UploadResourceTableToGPUHeaps(
     D3D12DescriptorHeap *viewHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
     D3D12DescriptorHeap *samplerHeap = commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER];
 
+    SDL_LockMutex(table->lock);
     if (commandBuffer->cachedBindlessTable == table &&
         commandBuffer->cachedBindlessViewHeap == viewHeap &&
         commandBuffer->cachedBindlessSamplerHeap == samplerHeap &&
         commandBuffer->cachedBindlessGeneration == table->generation) {
+        SDL_UnlockMutex(table->lock);
+        return;
+    }
+
+    // Keep the exact generation copied to the shader-visible heaps, even when
+    // the same command buffer later uploads a replacement for the same slot.
+    if (!D3D12_INTERNAL_TrackTableViews(&commandBuffer->usedResourceTables, &table->referenceCount, table->views)) {
+        commandBuffer->resourceTableTrackingFailed = true;
+        SDL_UnlockMutex(table->lock);
         return;
     }
 
@@ -6393,6 +6408,7 @@ static void D3D12_INTERNAL_UploadResourceTableToGPUHeaps(
     commandBuffer->cachedBindlessViewHeap = viewHeap;
     commandBuffer->cachedBindlessSamplerHeap = samplerHeap;
     commandBuffer->cachedBindlessGeneration = table->generation;
+    SDL_UnlockMutex(table->lock);
 }
 
 static void D3D12_BindVertexStorageTextures(
@@ -6603,7 +6619,7 @@ static void D3D12_INTERNAL_WriteGPUDescriptors(
     }
 }
 
-static void D3D12_INTERNAL_BindGraphicsResources(
+static bool D3D12_INTERNAL_BindGraphicsResources(
     D3D12CommandBuffer *commandBuffer)
 {
     D3D12GraphicsPipeline *graphicsPipeline = commandBuffer->currentGraphicsPipeline;
@@ -6820,6 +6836,9 @@ static void D3D12_INTERNAL_BindGraphicsResources(
         graphicsPipeline->rootSignature->bindlessTextureRootIndex >= 0) {
         D3D12ResourceTable *table = commandBuffer->boundRenderResourceTable;
         D3D12_INTERNAL_UploadResourceTableToGPUHeaps(commandBuffer, table);
+        if (commandBuffer->resourceTableTrackingFailed) {
+            return false;
+        }
         if (table->header.max_textures > 0) {
             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
                 commandBuffer->graphicsCommandList,
@@ -6840,6 +6859,7 @@ static void D3D12_INTERNAL_BindGraphicsResources(
         }
         commandBuffer->needBindRenderResourceTable = false;
     }
+    return !commandBuffer->resourceTableTrackingFailed;
 }
 
 static void D3D12_DrawIndexedPrimitives(
@@ -6851,7 +6871,9 @@ static void D3D12_DrawIndexedPrimitives(
     Uint32 firstInstance)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_DrawIndexedInstanced(
         d3d12CommandBuffer->graphicsCommandList,
@@ -6870,7 +6892,9 @@ static void D3D12_DrawPrimitives(
     Uint32 firstInstance)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_DrawInstanced(
         d3d12CommandBuffer->graphicsCommandList,
@@ -6889,7 +6913,9 @@ static void D3D12_DrawPrimitivesIndirect(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
 
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
@@ -6912,7 +6938,9 @@ static void D3D12_DrawIndexedPrimitivesIndirect(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
 
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
@@ -6942,7 +6970,9 @@ static void D3D12_DrawPrimitivesIndirectCount(
         return;
     }
 
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
@@ -6973,7 +7003,9 @@ static void D3D12_DrawIndexedPrimitivesIndirectCount(
         return;
     }
 
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
@@ -7419,7 +7451,7 @@ static void D3D12_PushComputeUniformData(
         length);
 }
 
-static void D3D12_INTERNAL_BindComputeResources(
+static bool D3D12_INTERNAL_BindComputeResources(
     D3D12CommandBuffer *commandBuffer)
 {
     D3D12ComputePipeline *computePipeline = commandBuffer->currentComputePipeline;
@@ -7550,6 +7582,9 @@ static void D3D12_INTERNAL_BindComputeResources(
         computePipeline->rootSignature->bindlessTextureRootIndex >= 0) {
         D3D12ResourceTable *table = commandBuffer->boundComputeResourceTable;
         D3D12_INTERNAL_UploadResourceTableToGPUHeaps(commandBuffer, table);
+        if (commandBuffer->resourceTableTrackingFailed) {
+            return false;
+        }
         if (table->header.max_textures > 0) {
             ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
                 commandBuffer->graphicsCommandList,
@@ -7570,6 +7605,7 @@ static void D3D12_INTERNAL_BindComputeResources(
         }
         commandBuffer->needBindComputeResourceTable = false;
     }
+    return !commandBuffer->resourceTableTrackingFailed;
 }
 
 static void D3D12_DispatchCompute(
@@ -7580,7 +7616,9 @@ static void D3D12_DispatchCompute(
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
 
-    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer)) {
+        return;
+    }
     ID3D12GraphicsCommandList_Dispatch(
         d3d12CommandBuffer->graphicsCommandList,
         groupcountX,
@@ -7596,7 +7634,9 @@ static void D3D12_DispatchComputeIndirect(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
 
-    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer)) {
+        return;
+    }
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
         d3d12CommandBuffer->renderer->indirectDispatchCommandSignature,
@@ -9406,6 +9446,7 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
     commandBuffer->cachedBindlessViewHeap = NULL;
     commandBuffer->cachedBindlessSamplerHeap = NULL;
     commandBuffer->cachedBindlessGeneration = 0;
+    commandBuffer->resourceTableTrackingFailed = false;
 
     return (SDL_GPUCommandBuffer *)commandBuffer;
 }
@@ -9430,8 +9471,19 @@ static SDL_GPUResourceTable *D3D12_CreateResourceTable(
     table->generation = 1;
     SDL_SetAtomicInt(&table->referenceCount, 0);
 
+    table->lock = SDL_CreateMutex();
+    if (!table->lock) {
+        D3D12_INTERNAL_DestroyResourceTable(table);
+        return NULL;
+    }
+
     const Uint32 totalViews = createinfo->max_textures + createinfo->max_storage_buffers;
     if (totalViews > 0) {
+        table->views = D3D12_INTERNAL_CreateTableViews(totalViews);
+        if (!table->views) {
+            D3D12_INTERNAL_DestroyResourceTable(table);
+            return NULL;
+        }
         table->viewStagingHeap = D3D12_INTERNAL_CreateDescriptorHeap(
             renderer,
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -9532,21 +9584,36 @@ static bool D3D12_UpdateResourceTableTextures(
     nullTexSrv.Texture2D.MipLevels = 1;
 
     for (Uint32 i = 0; i < count; i += 1) {
+        D3D12TextureContainer *container = (D3D12TextureContainer *)textures[i];
+        if (container && (!(container->header.info.usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) || !container->activeTexture->srvHandle.heap)) {
+            return SDL_SetError("Resource table texture has no readable shader view");
+        }
+    }
+
+    SDL_LockMutex(table->lock);
+    if (!D3D12_INTERNAL_PrepareTableUpdate(&table->views)) {
+        SDL_UnlockMutex(table->lock);
+        return false;
+    }
+    for (Uint32 i = 0; i < count; i += 1) {
         D3D12_CPU_DESCRIPTOR_HANDLE dst;
         dst.ptr = table->viewStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)(firstSlot + i) * table->viewStagingHeap->descriptorSize;
-        if (textures[i] != NULL) {
-            D3D12TextureContainer *container = (D3D12TextureContainer *)textures[i];
+        D3D12TextureContainer *container = (D3D12TextureContainer *)textures[i];
+        D3D12Texture *resource = container ? container->activeTexture : NULL;
+        D3D12_INTERNAL_SetTableView(table->views, firstSlot + i, resource ? &resource->resourceTableRefCount : NULL);
+        if (resource) {
             ID3D12Device_CopyDescriptorsSimple(
                 renderer->device,
                 1,
                 dst,
-                container->activeTexture->srvHandle.cpuHandle,
+                resource->srvHandle.cpuHandle,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         } else {
             ID3D12Device_CreateShaderResourceView(renderer->device, NULL, &nullTexSrv, dst);
         }
     }
     table->generation += 1;
+    SDL_UnlockMutex(table->lock);
     return true;
 }
 
@@ -9568,6 +9635,7 @@ static bool D3D12_UpdateResourceTableSamplers(
     defaultSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     defaultSampler.MaxLOD = D3D12_FLOAT32_MAX;
 
+    SDL_LockMutex(table->lock);
     for (Uint32 i = 0; i < count; i += 1) {
         D3D12_CPU_DESCRIPTOR_HANDLE dst;
         dst.ptr = table->samplerStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)(firstSlot + i) * table->samplerStagingHeap->descriptorSize;
@@ -9584,6 +9652,7 @@ static bool D3D12_UpdateResourceTableSamplers(
         }
     }
     table->generation += 1;
+    SDL_UnlockMutex(table->lock);
     return true;
 }
 
@@ -9606,22 +9675,51 @@ static bool D3D12_UpdateResourceTableStorageBuffers(
     nullBufSrv.Buffer.NumElements = 1;
 
     for (Uint32 i = 0; i < count; i += 1) {
+        D3D12BufferContainer *container = (D3D12BufferContainer *)buffers[i];
+        if (container && !container->activeBuffer->srvDescriptor.heap) {
+            return SDL_SetError("Resource table buffer has no readable shader view");
+        }
+    }
+
+    SDL_LockMutex(table->lock);
+    if (!D3D12_INTERNAL_PrepareTableUpdate(&table->views)) {
+        SDL_UnlockMutex(table->lock);
+        return false;
+    }
+    for (Uint32 i = 0; i < count; i += 1) {
         D3D12_CPU_DESCRIPTOR_HANDLE dst;
         dst.ptr = table->viewStagingHeap->descriptorHeapCPUStart.ptr + (SIZE_T)(table->bufferBaseOffset + firstSlot + i) * table->viewStagingHeap->descriptorSize;
-        if (buffers[i] != NULL) {
-            D3D12BufferContainer *container = (D3D12BufferContainer *)buffers[i];
+        D3D12BufferContainer *container = (D3D12BufferContainer *)buffers[i];
+        D3D12Buffer *resource = container ? container->activeBuffer : NULL;
+        D3D12_INTERNAL_SetTableView(table->views, table->bufferBaseOffset + firstSlot + i, resource ? &resource->resourceTableRefCount : NULL);
+        if (resource) {
             ID3D12Device_CopyDescriptorsSimple(
                 renderer->device,
                 1,
                 dst,
-                container->activeBuffer->srvDescriptor.cpuHandle,
+                resource->srvDescriptor.cpuHandle,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         } else {
             ID3D12Device_CreateShaderResourceView(renderer->device, NULL, &nullBufSrv, dst);
         }
     }
     table->generation += 1;
+    SDL_UnlockMutex(table->lock);
     return true;
+}
+
+// Descriptor upload is deferred until the next draw or dispatch. Retain the
+// staging table as soon as it is bound, independently of its view generations.
+static D3D12ResourceTable *D3D12_INTERNAL_BindResourceTable(
+    D3D12CommandBuffer *commandBuffer,
+    SDL_GPUResourceTable *resourceTable)
+{
+    D3D12ResourceTable *table = (D3D12ResourceTable *)resourceTable;
+    if (table && !D3D12_INTERNAL_TrackTableViews(&commandBuffer->usedResourceTables, &table->referenceCount, NULL)) {
+        commandBuffer->resourceTableTrackingFailed = true;
+        return NULL;
+    }
+    return table;
 }
 
 static void D3D12_BindRenderPassResourceTable(
@@ -9629,8 +9727,8 @@ static void D3D12_BindRenderPassResourceTable(
     SDL_GPUResourceTable *resourceTable)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    d3d12CommandBuffer->boundRenderResourceTable = (D3D12ResourceTable *)resourceTable;
-    d3d12CommandBuffer->needBindRenderResourceTable = (resourceTable != NULL);
+    d3d12CommandBuffer->boundRenderResourceTable = D3D12_INTERNAL_BindResourceTable(d3d12CommandBuffer, resourceTable);
+    d3d12CommandBuffer->needBindRenderResourceTable = (d3d12CommandBuffer->boundRenderResourceTable != NULL);
 }
 
 static void D3D12_BindComputeResourceTable(
@@ -9638,8 +9736,8 @@ static void D3D12_BindComputeResourceTable(
     SDL_GPUResourceTable *resourceTable)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    d3d12CommandBuffer->boundComputeResourceTable = (D3D12ResourceTable *)resourceTable;
-    d3d12CommandBuffer->needBindComputeResourceTable = (resourceTable != NULL);
+    d3d12CommandBuffer->boundComputeResourceTable = D3D12_INTERNAL_BindResourceTable(d3d12CommandBuffer, resourceTable);
+    d3d12CommandBuffer->needBindComputeResourceTable = (d3d12CommandBuffer->boundComputeResourceTable != NULL);
 }
 
 // Ray Tracing Acceleration Structures
@@ -10280,8 +10378,19 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
 {
     SDL_LockMutex(renderer->disposeLock);
 
+    // Drop table pins before checking the referenced buffers and textures.
+    for (Sint32 i = renderer->resourceTablesToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->resourceTablesToDestroy[i]->referenceCount) == 0) {
+            D3D12_INTERNAL_DestroyResourceTable(renderer->resourceTablesToDestroy[i]);
+            renderer->resourceTablesToDestroy[i] =
+                renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount - 1];
+            renderer->resourceTablesToDestroyCount -= 1;
+        }
+    }
+
     for (Sint32 i = renderer->buffersToDestroyCount - 1; i >= 0; i -= 1) {
-        if (SDL_GetAtomicInt(&renderer->buffersToDestroy[i]->referenceCount) == 0) {
+        if (SDL_GetAtomicInt(&renderer->buffersToDestroy[i]->referenceCount) == 0 &&
+            SDL_GetAtomicInt(&renderer->buffersToDestroy[i]->resourceTableRefCount) == 0) {
             D3D12_INTERNAL_DestroyBuffer(
                 renderer->buffersToDestroy[i]);
 
@@ -10291,7 +10400,8 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
     }
 
     for (Sint32 i = renderer->texturesToDestroyCount - 1; i >= 0; i -= 1) {
-        if (SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->referenceCount) == 0) {
+        if (SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->referenceCount) == 0 &&
+            SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->resourceTableRefCount) == 0) {
             D3D12_INTERNAL_DestroyTexture(
                 renderer->texturesToDestroy[i]);
 
@@ -10318,15 +10428,6 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
             renderer->timestampQueryPoolsToDestroy[i] =
                 renderer->timestampQueryPoolsToDestroy[renderer->timestampQueryPoolsToDestroyCount - 1];
             renderer->timestampQueryPoolsToDestroyCount -= 1;
-        }
-    }
-
-    for (Sint32 i = renderer->resourceTablesToDestroyCount - 1; i >= 0; i -= 1) {
-        if (SDL_GetAtomicInt(&renderer->resourceTablesToDestroy[i]->referenceCount) == 0) {
-            D3D12_INTERNAL_DestroyResourceTable(renderer->resourceTablesToDestroy[i]);
-            renderer->resourceTablesToDestroy[i] =
-                renderer->resourceTablesToDestroy[renderer->resourceTablesToDestroyCount - 1];
-            renderer->resourceTablesToDestroyCount -= 1;
         }
     }
 
@@ -10419,6 +10520,7 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     bool result = true;
 
     SDL_GPU_ClearPreSubmitCallbacks((SDL_GPUCommandBuffer *)commandBuffer);
+    D3D12_INTERNAL_ReleaseTableUses(&commandBuffer->usedResourceTables);
 
     // Perform deferred texture data copies
     for (i = 0; i < commandBuffer->textureDownloadCount; i += 1) {
@@ -10562,6 +10664,8 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     return true;
 }
 
+static bool D3D12_Cancel(SDL_GPUCommandBuffer *commandBuffer);
+
 static bool D3D12_INTERNAL_Submit(
     SDL_GPUCommandBuffer *commandBuffer,
     SDL_GPUFence **fence)
@@ -10570,6 +10674,15 @@ static bool D3D12_INTERNAL_Submit(
     D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
     ID3D12CommandList *commandLists[1];
     HRESULT res;
+
+    // Binding functions return void. Never execute commands whose descriptors
+    // could not be retained until completion.
+    if (d3d12CommandBuffer->resourceTableTrackingFailed) {
+        if (!D3D12_Cancel(commandBuffer)) {
+            return false;
+        }
+        return SDL_OutOfMemory();
+    }
 
     SDL_LockMutex(renderer->submitLock);
 
@@ -10649,8 +10762,10 @@ static bool D3D12_INTERNAL_Submit(
 #endif
     if (FAILED(res)) {
         SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
+        D3D12_INTERNAL_ReleaseTableUses(&d3d12CommandBuffer->usedResourceTables);
+        SDL_UnlockMutex(renderer->submitLock);
+        CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
     }
-    CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
 
     res = ID3D12GraphicsCommandList_QueryInterface(
         d3d12CommandBuffer->graphicsCommandList,
@@ -10658,6 +10773,7 @@ static bool D3D12_INTERNAL_Submit(
         (void **)&commandLists[0]);
     if (FAILED(res)) {
         SDL_GPU_ClearPreSubmitCallbacks(commandBuffer);
+        D3D12_INTERNAL_ReleaseTableUses(&d3d12CommandBuffer->usedResourceTables);
         SDL_UnlockMutex(renderer->submitLock);
         CHECK_D3D12_ERROR_AND_RETURN("Failed to convert command list!", false);
     }
@@ -10820,7 +10936,10 @@ static bool D3D12_Cancel(
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
     D3D12_INTERNAL_DrainInfoQueueMessages(renderer);
 #endif
-    CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_ReleaseTableUses(&d3d12CommandBuffer->usedResourceTables);
+        CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
+    }
 
     d3d12CommandBuffer->autoReleaseFence = false;
     SDL_LockMutex(renderer->submitLock);

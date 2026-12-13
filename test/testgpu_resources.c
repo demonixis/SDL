@@ -78,6 +78,58 @@ static bool TestMappedMemory(void)
 }
 #endif
 
+#include "../src/gpu/d3d12/sdl_d3d12_resource_table.h"
+
+static bool TestResourceTableLifetimes(void)
+{
+    SDL_AtomicInt table = { 0 }, texture = { 0 }, oldBuffer = { 0 }, newBuffer = { 0 };
+    D3D12ResourceTableUses first = { 0 }, second = { 0 };
+    D3D12ResourceTableViews *views = D3D12_INTERNAL_CreateTableViews(3);
+    D3D12ResourceTableViews *original = views;
+    CHECK(views != NULL);
+    D3D12_INTERNAL_SetTableView(views, 0, &texture);
+    D3D12_INTERNAL_SetTableView(views, 1, &oldBuffer);
+    D3D12_INTERNAL_SetTableView(views, 2, &oldBuffer);
+    D3D12_INTERNAL_SetTableView(views, 2, &oldBuffer);
+    CHECK(SDL_GetAtomicInt(&oldBuffer) == 2);
+
+    // A bind retains the staging table. Each upload pins the descriptor generation once.
+    CHECK(D3D12_INTERNAL_TrackTableViews(&first, &table, NULL));
+    CHECK(SDL_GetAtomicInt(&table) == 1);
+    CHECK(D3D12_INTERNAL_PrepareTableUpdate(&views));
+    CHECK(views == original);
+    CHECK(D3D12_INTERNAL_TrackTableViews(&first, &table, views));
+    CHECK(D3D12_INTERNAL_TrackTableViews(&first, &table, views));
+    CHECK(first.count == 2);
+    CHECK(D3D12_INTERNAL_TrackTableViews(&second, &table, views));
+
+    // Replace and clear slots before either recording has completed.
+    CHECK(D3D12_INTERNAL_PrepareTableUpdate(&views));
+    CHECK(views != original);
+    D3D12_INTERNAL_SetTableView(views, 1, &newBuffer);
+    D3D12_INTERNAL_SetTableView(views, 2, NULL);
+    CHECK(SDL_GetAtomicInt(&oldBuffer) == 2);
+    CHECK(SDL_GetAtomicInt(&newBuffer) == 1);
+    CHECK(SDL_GetAtomicInt(&texture) == 2);
+    CHECK(D3D12_INTERNAL_TrackTableViews(&first, &table, views));
+
+    // Cancelling one recording must preserve the older generation for the other.
+    D3D12_INTERNAL_ReleaseTableUses(&first);
+    CHECK(SDL_GetAtomicInt(&oldBuffer) == 2);
+    CHECK(SDL_GetAtomicInt(&table) == 1);
+    D3D12_INTERNAL_ReleaseTableUses(&second);
+    CHECK(SDL_GetAtomicInt(&oldBuffer) == 0);
+    CHECK(SDL_GetAtomicInt(&table) == 0);
+    CHECK(SDL_GetAtomicInt(&texture) == 1);
+    CHECK(SDL_GetAtomicInt(&newBuffer) == 1);
+    D3D12_INTERNAL_ReleaseTableViews(views);
+    CHECK(SDL_GetAtomicInt(&newBuffer) == 0);
+    CHECK(SDL_GetAtomicInt(&texture) == 0);
+    SDL_free(first.entries);
+    SDL_free(second.entries);
+    return true;
+}
+
 static bool TestTextureBackings(void)
 {
     TextureCommonHeader header;
@@ -184,5 +236,5 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
-    return TestTextureBackings() && TestRecording() ? 0 : 1;
+    return TestResourceTableLifetimes() && TestTextureBackings() && TestRecording() ? 0 : 1;
 }
