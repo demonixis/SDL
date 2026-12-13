@@ -60,7 +60,9 @@
         }                                                        \
                                                                  \
         if (commandBuffer->count == commandBuffer->capacity) {   \
-            commandBuffer->capacity += 1;                        \
+            commandBuffer->capacity = commandBuffer->capacity    \
+                ? (commandBuffer->capacity * 2)                  \
+                : 8;                                             \
             commandBuffer->array = SDL_realloc(                  \
                 commandBuffer->array,                            \
                 commandBuffer->capacity * sizeof(type));         \
@@ -487,6 +489,8 @@ typedef struct MetalTextureContainer
 typedef struct MetalFence
 {
     id<MTLCommandBuffer> commandBuffer;
+    id<MTLCommandBuffer> prevCommandBuffer;
+    CFTimeInterval prevGpuEnd;
     SDL_AtomicInt referenceCount;
     bool timingEnabled;
 } MetalFence;
@@ -543,6 +547,9 @@ typedef struct MetalResourceTable
     void **retainedBuffers;
     __unsafe_unretained id<MTLResource> *residentResources;
     Uint32 residentResourceCount;
+    Uint32 maxTextureSlot;
+    Uint32 maxBufferSlot;
+    SDL_AtomicInt residencyVersion;
     bool residencyDirty;
     SDL_AtomicInt referenceCount;
     SDL_Mutex *lock;
@@ -552,9 +559,10 @@ typedef struct MetalAccelerationStructure
 {
     AccelerationStructureCommonHeader header;
     id handle; /* id<MTLAccelerationStructure> */
-    void **retainedBlases;
+    id cachedBlasArray; /* NSArray<id<MTLAccelerationStructure>> * */
     __unsafe_unretained id<MTLResource> *residentBlasResources;
     Uint32 residentBlasCount;
+    Uint32 residentBlasCapacity;
     SDL_AtomicInt referenceCount;
 } MetalAccelerationStructure;
 
@@ -597,10 +605,36 @@ typedef struct MetalUniformBuffer
     Uint32 drawOffset;
 } MetalUniformBuffer;
 
+typedef enum MetalTimestampSlotKind
+{
+    METAL_TS_SLOT_NONE = 0,
+    METAL_TS_SLOT_SINGLE_BEGIN = 1,
+    METAL_TS_SLOT_SINGLE_END = 2,
+    METAL_TS_SLOT_GROUP_BEGIN = 3,
+    METAL_TS_SLOT_GROUP_END = 4,
+    METAL_TS_SLOT_POINT = 5
+} MetalTimestampSlotKind;
+
+typedef enum MetalTimestampPassType
+{
+    METAL_TS_PASS_ENCODER = 0,
+    METAL_TS_PASS_RENDER = 1
+} MetalTimestampPassType;
+
+typedef struct MetalTimestampSlotMeta
+{
+    Uint32 partnerIndex;
+    Uint32 interiorCount;
+    Uint8 kind;
+    Uint8 passType;
+} MetalTimestampSlotMeta;
+
 typedef struct MetalTimestampQueryPool
 {
     TimestampQueryPoolCommonHeader header;
     id sampleBuffer; /* id<MTLCounterSampleBuffer> */
+    Uint32 samplesPerQuery;
+    MetalTimestampSlotMeta *slots;
 } MetalTimestampQueryPool;
 
 typedef struct MetalRasterizationRateMap
@@ -626,6 +660,9 @@ typedef struct MetalCommandBuffer
     MetalTimestampQueryPool *pendingTimestampPool;
     Uint32 pendingTimestampBegin;
     Uint32 pendingTimestampEnd;
+    MetalTimestampQueryPool *activeTimestampGroupPool;
+    Uint32 activeTimestampGroupBegin;
+    Uint32 activeTimestampGroupInteriorCount;
 
     // Presentation
     MetalWindowData **windowDatas;
@@ -722,17 +759,23 @@ typedef struct MetalCommandBuffer
 
     MetalResourceTable *boundRenderResourceTable;
     MetalResourceTable *boundComputeResourceTable;
+    MetalResourceTable *activeRenderResourceTable;
+    MetalResourceTable *activeComputeResourceTable;
+    Uint32 activeRenderResourceTableStages; /* bit 0 = vertex, bit 1 = fragment */
+    int activeRenderResourceTableVersion;
+    int activeComputeResourceTableVersion;
     bool needBindRenderResourceTable;
     bool needBindComputeResourceTable;
 
     MetalAccelerationStructure *computeAccelerationStructures[MAX_COMPUTE_ACCELERATION_STRUCTURES];
+    MetalAccelerationStructure *activeComputeResidentTlas[MAX_COMPUTE_ACCELERATION_STRUCTURES];
     MetalAccelerationStructure **usedAccelerationStructures;
     Uint32 usedAccelerationStructureCount;
     Uint32 usedAccelerationStructureCapacity;
 
-    void **transientBuffers;
-    Uint32 transientBufferCount;
-    Uint32 transientBufferCapacity;
+    void **usedRTStagingBuffers;
+    Uint32 usedRTStagingBufferCount;
+    Uint32 usedRTStagingBufferCapacity;
 } MetalCommandBuffer;
 
 typedef struct MetalSampler
@@ -753,6 +796,8 @@ struct MetalRenderer
 
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    id<MTLCommandBuffer> lastSubmittedCommandBuffer;
+    CFTimeInterval lastSubmittedGpuEnd;
     id timestampCounterSet; /* id<MTLCounterSet> */
     bool supportsTimestampQueries;
     bool supportsBlitBoundaryTimestamps;
@@ -797,6 +842,10 @@ struct MetalRenderer
     Uint32 uniformBufferPoolCount;
     Uint32 uniformBufferPoolCapacity;
 
+    void **rtStagingBufferPool;
+    Uint32 rtStagingBufferPoolCount;
+    Uint32 rtStagingBufferPoolCapacity;
+
     MetalBufferContainer **bufferContainersToDestroy;
     Uint32 bufferContainersToDestroyCount;
     Uint32 bufferContainersToDestroyCapacity;
@@ -832,6 +881,7 @@ struct MetalRenderer
     SDL_Mutex *submitLock;
     SDL_Mutex *acquireCommandBufferLock;
     SDL_Mutex *acquireUniformBufferLock;
+    SDL_Mutex *rtStagingBufferPoolLock;
     SDL_Mutex *disposeLock;
     SDL_Mutex *fenceLock;
     SDL_Mutex *windowLock;
@@ -886,6 +936,15 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     }
     SDL_free(renderer->uniformBufferPool);
 
+    // Release pooled RT staging buffers
+    for (Uint32 i = 0; i < renderer->rtStagingBufferPoolCount; i += 1) {
+        if (renderer->rtStagingBufferPool[i] != NULL) {
+            CFBridgingRelease(renderer->rtStagingBufferPool[i]);
+            renderer->rtStagingBufferPool[i] = NULL;
+        }
+    }
+    SDL_free(renderer->rtStagingBufferPool);
+
     // Release destroyed resource lists
     SDL_free(renderer->bufferContainersToDestroy);
     SDL_free(renderer->textureContainersToDestroy);
@@ -899,12 +958,12 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(commandBuffer->usedTextures);
         SDL_free(commandBuffer->usedResourceTables);
         SDL_free(commandBuffer->usedAccelerationStructures);
-        for (Uint32 j = 0; j < commandBuffer->transientBufferCount; j += 1) {
-            if (commandBuffer->transientBuffers[j] != NULL) {
-                CFBridgingRelease(commandBuffer->transientBuffers[j]);
+        for (Uint32 j = 0; j < commandBuffer->usedRTStagingBufferCount; j += 1) {
+            if (commandBuffer->usedRTStagingBuffers[j] != NULL) {
+                CFBridgingRelease(commandBuffer->usedRTStagingBuffers[j]);
             }
         }
-        SDL_free(commandBuffer->transientBuffers);
+        SDL_free(commandBuffer->usedRTStagingBuffers);
         SDL_free(commandBuffer->usedUniformBuffers);
         SDL_free(commandBuffer->windowDatas);
         METAL_INTERNAL_ClearExternalPresents(commandBuffer);
@@ -918,6 +977,8 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
 
     // Release fence infrastructure
     for (Uint32 i = 0; i < renderer->availableFenceCount; i += 1) {
+        renderer->availableFences[i]->commandBuffer = nil;
+        renderer->availableFences[i]->prevCommandBuffer = nil;
         SDL_free(renderer->availableFences[i]);
     }
     SDL_free(renderer->availableFences);
@@ -926,12 +987,14 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
     SDL_DestroyMutex(renderer->submitLock);
     SDL_DestroyMutex(renderer->acquireCommandBufferLock);
     SDL_DestroyMutex(renderer->acquireUniformBufferLock);
+    SDL_DestroyMutex(renderer->rtStagingBufferPoolLock);
     SDL_DestroyMutex(renderer->disposeLock);
     SDL_DestroyMutex(renderer->fenceLock);
     SDL_DestroyMutex(renderer->windowLock);
     SDL_DestroyMutex(renderer->layeredViewLock);
 
     // Release the command queue and device
+    renderer->lastSubmittedCommandBuffer = nil;
     renderer->timestampCounterSet = nil;
     renderer->queue = nil;
     renderer->device = nil;
@@ -1018,35 +1081,122 @@ static void METAL_INTERNAL_TrackAccelerationStructure(
         usedAccelerationStructureCapacity);
 }
 
-static bool METAL_INTERNAL_TrackTransientBuffer(
+#define METAL_RT_STAGING_POOL_MAX_BUFFERS 8
+
+static id<MTLBuffer> METAL_INTERNAL_AcquireRTStagingBuffer(
     MetalCommandBuffer *commandBuffer,
-    id<MTLBuffer> buffer)
+    size_t minSize)
 {
-    RESERVE_ARRAY_SLOT_OR_RETURN_FALSE(
-        commandBuffer->transientBuffers,
-        commandBuffer->transientBufferCount,
-        commandBuffer->transientBufferCapacity);
-    commandBuffer->transientBuffers[commandBuffer->transientBufferCount] = (void *)CFBridgingRetain(buffer);
-    commandBuffer->transientBufferCount += 1;
-    return true;
+    MetalRenderer *renderer = commandBuffer->renderer;
+    void *retainedBuf = NULL;
+
+    // Reserve command-buffer slot before pulling from pool or allocating.
+    if (commandBuffer->usedRTStagingBufferCount >= commandBuffer->usedRTStagingBufferCapacity) {
+        size_t newCapacity = commandBuffer->usedRTStagingBufferCapacity
+            ? (size_t)commandBuffer->usedRTStagingBufferCapacity * 2
+            : 4;
+        void **resized = (void **)SDL_realloc(
+            commandBuffer->usedRTStagingBuffers,
+            newCapacity * sizeof(void *));
+        if (resized == NULL) {
+            return nil;
+        }
+        commandBuffer->usedRTStagingBuffers = resized;
+        commandBuffer->usedRTStagingBufferCapacity = (Uint32)newCapacity;
+    }
+
+    SDL_LockMutex(renderer->rtStagingBufferPoolLock);
+    Sint32 bestIndex = -1;
+    NSUInteger bestLength = NSUIntegerMax;
+    const size_t maxReuseSize = SDL_max((size_t)65536, (minSize <= (SIZE_MAX / 4)) ? (minSize * 4) : SIZE_MAX);
+    for (Uint32 i = 0; i < renderer->rtStagingBufferPoolCount; i += 1) {
+        id<MTLBuffer> candidate = (__bridge id<MTLBuffer>)renderer->rtStagingBufferPool[i];
+        const NSUInteger len = candidate.length;
+        if (len >= minSize && len <= maxReuseSize && len < bestLength) {
+            bestLength = len;
+            bestIndex = (Sint32)i;
+        }
+    }
+    if (bestIndex >= 0) {
+        retainedBuf = renderer->rtStagingBufferPool[bestIndex];
+        renderer->rtStagingBufferPool[bestIndex] =
+            renderer->rtStagingBufferPool[renderer->rtStagingBufferPoolCount - 1];
+        renderer->rtStagingBufferPoolCount -= 1;
+    }
+    SDL_UnlockMutex(renderer->rtStagingBufferPoolLock);
+
+    if (retainedBuf != NULL) {
+        commandBuffer->usedRTStagingBuffers[commandBuffer->usedRTStagingBufferCount] = retainedBuf;
+        commandBuffer->usedRTStagingBufferCount += 1;
+        return (__bridge id<MTLBuffer>)retainedBuf;
+    }
+
+    size_t allocSize = 4096;
+    while (allocSize < minSize && allocSize <= (SIZE_MAX / 2)) {
+        allocSize *= 2;
+    }
+    if (allocSize < minSize) {
+        allocSize = minSize;
+    }
+
+    id<MTLBuffer> newBuffer = [renderer->device newBufferWithLength:(NSUInteger)allocSize
+                                                            options:MTLResourceStorageModeShared];
+    if (newBuffer == nil || newBuffer.contents == NULL) {
+        return nil;
+    }
+    commandBuffer->usedRTStagingBuffers[commandBuffer->usedRTStagingBufferCount] =
+        (void *)CFBridgingRetain(newBuffer);
+    commandBuffer->usedRTStagingBufferCount += 1;
+    return newBuffer;
+}
+
+static void METAL_INTERNAL_ReturnRTStagingBuffers(
+    MetalRenderer *renderer,
+    MetalCommandBuffer *commandBuffer)
+{
+    if (commandBuffer->usedRTStagingBufferCount == 0) {
+        return;
+    }
+    SDL_LockMutex(renderer->rtStagingBufferPoolLock);
+    for (Uint32 i = 0; i < commandBuffer->usedRTStagingBufferCount; i += 1) {
+        void *retainedBuf = commandBuffer->usedRTStagingBuffers[i];
+        commandBuffer->usedRTStagingBuffers[i] = NULL;
+        if (retainedBuf == NULL) {
+            continue;
+        }
+        if (renderer->rtStagingBufferPoolCount < METAL_RT_STAGING_POOL_MAX_BUFFERS) {
+            if (renderer->rtStagingBufferPoolCount >= renderer->rtStagingBufferPoolCapacity) {
+                Uint32 newCap = renderer->rtStagingBufferPoolCapacity
+                    ? (renderer->rtStagingBufferPoolCapacity * 2)
+                    : 4;
+                void **resized = (void **)SDL_realloc(
+                    renderer->rtStagingBufferPool,
+                    (size_t)newCap * sizeof(void *));
+                if (resized == NULL) {
+                    CFBridgingRelease(retainedBuf);
+                    continue;
+                }
+                renderer->rtStagingBufferPool = resized;
+                renderer->rtStagingBufferPoolCapacity = newCap;
+            }
+            renderer->rtStagingBufferPool[renderer->rtStagingBufferPoolCount] = retainedBuf;
+            renderer->rtStagingBufferPoolCount += 1;
+        } else {
+            CFBridgingRelease(retainedBuf);
+        }
+    }
+    commandBuffer->usedRTStagingBufferCount = 0;
+    SDL_UnlockMutex(renderer->rtStagingBufferPoolLock);
 }
 
 static void METAL_INTERNAL_ClearAccelerationStructureBlasList(
     MetalAccelerationStructure *as)
 {
-    if (as->retainedBlases != NULL) {
-        for (Uint32 i = 0; i < as->residentBlasCount; i += 1) {
-            if (as->retainedBlases[i] != NULL) {
-                CFBridgingRelease(as->retainedBlases[i]);
-                as->retainedBlases[i] = NULL;
-            }
-        }
-        SDL_free(as->retainedBlases);
-        as->retainedBlases = NULL;
-    }
+    as->cachedBlasArray = nil;
     SDL_free(as->residentBlasResources);
     as->residentBlasResources = NULL;
     as->residentBlasCount = 0;
+    as->residentBlasCapacity = 0;
 }
 
 static void METAL_INTERNAL_DestroyAccelerationStructure(
@@ -1101,18 +1251,28 @@ static void METAL_INTERNAL_RebuildResourceTableResidency(
         return;
     }
     Uint32 count = 0;
-    for (Uint32 i = 0; i < table->header.max_textures; i += 1) {
+    Uint32 newMaxTex = 0;
+    const Uint32 texLimit = SDL_min(table->maxTextureSlot, table->header.max_textures);
+    for (Uint32 i = 0; i < texLimit; i += 1) {
         if (table->retainedTextures[i] != NULL) {
             table->residentResources[count] = (__bridge id<MTLResource>)table->retainedTextures[i];
             count += 1;
+            newMaxTex = i + 1;
         }
     }
-    for (Uint32 i = 0; i < table->header.max_storage_buffers; i += 1) {
+    table->maxTextureSlot = newMaxTex;
+
+    Uint32 newMaxBuf = 0;
+    const Uint32 bufLimit = SDL_min(table->maxBufferSlot, table->header.max_storage_buffers);
+    for (Uint32 i = 0; i < bufLimit; i += 1) {
         if (table->retainedBuffers[i] != NULL) {
             table->residentResources[count] = (__bridge id<MTLResource>)table->retainedBuffers[i];
             count += 1;
+            newMaxBuf = i + 1;
         }
     }
+    table->maxBufferSlot = newMaxBuf;
+
     table->residentResourceCount = count;
     table->residencyDirty = false;
 }
@@ -1129,7 +1289,9 @@ static void METAL_INTERNAL_TrackUniformBuffer(
     }
 
     if (commandBuffer->usedUniformBufferCount == commandBuffer->usedUniformBufferCapacity) {
-        commandBuffer->usedUniformBufferCapacity += 1;
+        commandBuffer->usedUniformBufferCapacity = commandBuffer->usedUniformBufferCapacity
+            ? (commandBuffer->usedUniformBufferCapacity * 2)
+            : 8;
         commandBuffer->usedUniformBuffers = SDL_realloc(
             commandBuffer->usedUniformBuffers,
             commandBuffer->usedUniformBufferCapacity * sizeof(MetalUniformBuffer *));
@@ -1137,6 +1299,257 @@ static void METAL_INTERNAL_TrackUniformBuffer(
 
     commandBuffer->usedUniformBuffers[commandBuffer->usedUniformBufferCount] = uniformBuffer;
     commandBuffer->usedUniformBufferCount += 1;
+}
+
+typedef struct MetalPassTimestampBinding
+{
+    MetalTimestampQueryPool *pool;
+    Uint32 sampleBase;
+    Uint32 legacyBegin;
+    Uint32 legacyEnd;
+    bool attachAllStages;
+} MetalPassTimestampBinding;
+
+static void METAL_INTERNAL_ConsumePassTimestamps(
+    MetalCommandBuffer *commandBuffer,
+    MetalTimestampPassType passType,
+    MetalPassTimestampBinding *out)
+{
+    out->pool = NULL;
+    out->sampleBase = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    out->legacyBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    out->legacyEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    out->attachAllStages = false;
+
+    if (commandBuffer->pendingTimestampPool == NULL) {
+        if (commandBuffer->activeTimestampGroupPool != NULL) {
+            commandBuffer->activeTimestampGroupInteriorCount += 1;
+        }
+        return;
+    }
+
+    MetalTimestampQueryPool *tsPool = commandBuffer->pendingTimestampPool;
+    const Uint32 tsBegin = commandBuffer->pendingTimestampBegin;
+    const Uint32 tsEnd = commandBuffer->pendingTimestampEnd;
+
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+
+    if (tsPool->samplesPerQuery != 4 || tsPool->slots == NULL) {
+        out->pool = tsPool;
+        out->legacyBegin = tsBegin;
+        out->legacyEnd = tsEnd;
+        out->attachAllStages = false;
+        return;
+    }
+
+    if (tsBegin != SDL_GPU_TIMESTAMP_DONT_SAMPLE && tsEnd != SDL_GPU_TIMESTAMP_DONT_SAMPLE) {
+        // Single-pass timing: sample all stage boundaries into tsBegin's 4-slot block.
+        commandBuffer->activeTimestampGroupPool = NULL;
+        commandBuffer->activeTimestampGroupBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        commandBuffer->activeTimestampGroupInteriorCount = 0;
+
+        if (tsBegin < tsPool->header.capacity && tsEnd < tsPool->header.capacity) {
+            tsPool->slots[tsBegin].kind = METAL_TS_SLOT_SINGLE_BEGIN;
+            tsPool->slots[tsBegin].passType = (Uint8)passType;
+            tsPool->slots[tsBegin].partnerIndex = tsEnd;
+            tsPool->slots[tsBegin].interiorCount = 0;
+
+            if (tsEnd != tsBegin) {
+                tsPool->slots[tsEnd].kind = METAL_TS_SLOT_SINGLE_END;
+                tsPool->slots[tsEnd].passType = (Uint8)passType;
+                tsPool->slots[tsEnd].partnerIndex = tsBegin;
+                tsPool->slots[tsEnd].interiorCount = 0;
+            }
+
+            out->pool = tsPool;
+            out->sampleBase = tsBegin * 4u;
+            out->attachAllStages = true;
+        }
+    } else if (tsBegin != SDL_GPU_TIMESTAMP_DONT_SAMPLE) {
+        // Multi-pass group start: sample First pass's stage boundaries into tsBegin's 4-slot block.
+        if (tsBegin < tsPool->header.capacity) {
+            commandBuffer->activeTimestampGroupPool = tsPool;
+            commandBuffer->activeTimestampGroupBegin = tsBegin;
+            commandBuffer->activeTimestampGroupInteriorCount = 0;
+
+            tsPool->slots[tsBegin].kind = METAL_TS_SLOT_GROUP_BEGIN;
+            tsPool->slots[tsBegin].passType = (Uint8)passType;
+            tsPool->slots[tsBegin].partnerIndex = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+            tsPool->slots[tsBegin].interiorCount = 0;
+
+            out->pool = tsPool;
+            out->sampleBase = tsBegin * 4u;
+            out->attachAllStages = true;
+        }
+    } else if (tsEnd != SDL_GPU_TIMESTAMP_DONT_SAMPLE) {
+        // Multi-pass group end: sample Last pass's stage boundaries into tsEnd's 4-slot block.
+        if (tsEnd < tsPool->header.capacity) {
+            Uint32 beginIdx = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+            Uint32 interiorCount = 0;
+            if (commandBuffer->activeTimestampGroupPool == tsPool &&
+                commandBuffer->activeTimestampGroupBegin < tsPool->header.capacity) {
+                beginIdx = commandBuffer->activeTimestampGroupBegin;
+                interiorCount = commandBuffer->activeTimestampGroupInteriorCount;
+                tsPool->slots[beginIdx].partnerIndex = tsEnd;
+                tsPool->slots[beginIdx].interiorCount = interiorCount;
+            }
+
+            tsPool->slots[tsEnd].kind = METAL_TS_SLOT_GROUP_END;
+            tsPool->slots[tsEnd].passType = (Uint8)passType;
+            tsPool->slots[tsEnd].partnerIndex = beginIdx;
+            tsPool->slots[tsEnd].interiorCount = interiorCount;
+
+            out->pool = tsPool;
+            out->sampleBase = tsEnd * 4u;
+            out->attachAllStages = true;
+        }
+        commandBuffer->activeTimestampGroupPool = NULL;
+        commandBuffer->activeTimestampGroupBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        commandBuffer->activeTimestampGroupInteriorCount = 0;
+    }
+}
+
+typedef struct MetalTimestampInterval
+{
+    Uint64 start;
+    Uint64 end;
+} MetalTimestampInterval;
+
+static inline bool METAL_INTERNAL_IsValidTimestamp(Uint64 ts) API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0))
+{
+    return ts != 0 && ts != MTLCounterErrorValue;
+}
+
+static Uint32 METAL_INTERNAL_ExtractPassIntervals(
+    const MTLCounterResultTimestamp *slotSamples,
+    Uint8 passType,
+    MetalTimestampInterval outIntervals[2]) API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0))
+{
+    if (passType == METAL_TS_PASS_RENDER) {
+        const Uint64 v0 = slotSamples[0].timestamp;
+        const Uint64 v1 = slotSamples[1].timestamp;
+        const Uint64 f0 = slotSamples[2].timestamp;
+        const Uint64 f1 = slotSamples[3].timestamp;
+        const bool vOk = METAL_INTERNAL_IsValidTimestamp(v0) && METAL_INTERNAL_IsValidTimestamp(v1) && v1 >= v0;
+        const bool fOk = METAL_INTERNAL_IsValidTimestamp(f0) && METAL_INTERNAL_IsValidTimestamp(f1) && f1 >= f0;
+
+        Uint32 count = 0;
+        if (vOk) {
+            outIntervals[count].start = v0;
+            outIntervals[count].end = v1;
+            count += 1;
+        }
+        if (fOk) {
+            outIntervals[count].start = f0;
+            outIntervals[count].end = f1;
+            count += 1;
+        }
+        if (count > 0) {
+            return count;
+        }
+        if (METAL_INTERNAL_IsValidTimestamp(v0) && METAL_INTERNAL_IsValidTimestamp(f1)) {
+            outIntervals[0].start = v0;
+            outIntervals[0].end = (f1 >= v0) ? f1 : v0;
+            return 1;
+        }
+        for (Uint32 k = 0; k < 4; k += 1) {
+            if (METAL_INTERNAL_IsValidTimestamp(slotSamples[k].timestamp)) {
+                outIntervals[0].start = slotSamples[k].timestamp;
+                outIntervals[0].end = slotSamples[k].timestamp;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    const Uint64 s = slotSamples[0].timestamp;
+    const Uint64 e = slotSamples[1].timestamp;
+    if (METAL_INTERNAL_IsValidTimestamp(s) && METAL_INTERNAL_IsValidTimestamp(e)) {
+        outIntervals[0].start = s;
+        outIntervals[0].end = (e >= s) ? e : s;
+        return 1;
+    }
+    if (METAL_INTERNAL_IsValidTimestamp(s)) {
+        outIntervals[0].start = s;
+        outIntervals[0].end = s;
+        return 1;
+    }
+    if (METAL_INTERNAL_IsValidTimestamp(e)) {
+        outIntervals[0].start = e;
+        outIntervals[0].end = e;
+        return 1;
+    }
+    return 0;
+}
+
+static void METAL_INTERNAL_ComputeIntervalUnion(
+    MetalTimestampInterval *intervals,
+    Uint32 count,
+    Uint64 *outDuration,
+    Uint64 *outEnd)
+{
+    for (Uint32 i = 1; i < count; i += 1) {
+        MetalTimestampInterval key = intervals[i];
+        Uint32 j = i;
+        while (j > 0 && intervals[j - 1].start > key.start) {
+            intervals[j] = intervals[j - 1];
+            j -= 1;
+        }
+        intervals[j] = key;
+    }
+
+    Uint64 totalDuration = 0;
+    Uint64 curStart = intervals[0].start;
+    Uint64 curEnd = intervals[0].end;
+    for (Uint32 i = 1; i < count; i += 1) {
+        if (intervals[i].start <= curEnd) {
+            if (intervals[i].end > curEnd) {
+                curEnd = intervals[i].end;
+            }
+        } else {
+            totalDuration += (curEnd - curStart);
+            curStart = intervals[i].start;
+            curEnd = intervals[i].end;
+        }
+    }
+    totalDuration += (curEnd - curStart);
+
+    *outDuration = totalDuration;
+    *outEnd = curEnd;
+}
+
+static Uint64 METAL_INTERNAL_EffectiveGroupStart(
+    const MetalTimestampInterval *intervals,
+    Uint32 count)
+{
+    if (count == 2) {
+        const Uint64 v0 = intervals[0].start;
+        const Uint64 v1 = intervals[0].end;
+        const Uint64 f0 = intervals[1].start;
+        if (f0 > v1) {
+            const Uint64 vDur = v1 - v0;
+            return (f0 >= vDur) ? (f0 - vDur) : v0;
+        }
+        return SDL_min(v0, f0);
+    }
+    return intervals[0].start;
+}
+
+static Uint64 METAL_INTERNAL_EffectiveGroupEnd(
+    const MetalTimestampInterval *intervals,
+    Uint32 count)
+{
+    if (count == 2) {
+        return SDL_max(intervals[0].end, intervals[1].end);
+    }
+    return intervals[0].end;
+}
+
+static inline Uint64 METAL_INTERNAL_ScaleTimestamp(Uint64 raw, double scale)
+{
+    return (scale == 1.0) ? raw : (Uint64)((double)raw * scale);
 }
 
 // Shader Compilation
@@ -2692,22 +3105,22 @@ static void METAL_BeginCopyPass(
 {
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
-        MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
-        const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
-        const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+        MetalPassTimestampBinding tsBinding;
+        METAL_INTERNAL_ConsumePassTimestamps(metalCommandBuffer, METAL_TS_PASS_ENCODER, &tsBinding);
 
-        metalCommandBuffer->pendingTimestampPool = NULL;
-        metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-        metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-
-        if (tsPool != NULL) {
+        if (tsBinding.pool != NULL) {
             if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
                 MTLBlitPassDescriptor *blitDescriptor = [MTLBlitPassDescriptor blitPassDescriptor];
-                blitDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
-                blitDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex =
-                    (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
-                blitDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex =
-                    (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
+                blitDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsBinding.pool->sampleBuffer;
+                if (tsBinding.attachAllStages) {
+                    blitDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = tsBinding.sampleBase + 0;
+                    blitDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = tsBinding.sampleBase + 1;
+                } else {
+                    blitDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex =
+                        (tsBinding.legacyBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyBegin;
+                    blitDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex =
+                        (tsBinding.legacyEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyEnd;
+                }
                 metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoderWithDescriptor:blitDescriptor];
                 return;
             }
@@ -3053,6 +3466,8 @@ static bool METAL_INTERNAL_AcquireFence(
     // Associate the fence with the command buffer
     commandBuffer->fence = fence;
     fence->commandBuffer = commandBuffer->handle;
+    fence->prevCommandBuffer = nil;
+    fence->prevGpuEnd = 0.0;
     fence->timingEnabled = commandBuffer->timingEnabled;
     (void)SDL_AtomicIncRef(&commandBuffer->fence->referenceCount);
 
@@ -3074,6 +3489,22 @@ static SDL_GPUCommandBuffer *METAL_AcquireCommandBuffer(
         commandBuffer->pendingTimestampPool = NULL;
         commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
         commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        commandBuffer->activeTimestampGroupPool = NULL;
+        commandBuffer->activeTimestampGroupBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        commandBuffer->activeTimestampGroupInteriorCount = 0;
+
+        commandBuffer->boundRenderResourceTable = NULL;
+        commandBuffer->boundComputeResourceTable = NULL;
+        commandBuffer->activeRenderResourceTable = NULL;
+        commandBuffer->activeComputeResourceTable = NULL;
+        commandBuffer->activeRenderResourceTableStages = 0;
+        commandBuffer->activeRenderResourceTableVersion = 0;
+        commandBuffer->activeComputeResourceTableVersion = 0;
+        commandBuffer->needBindRenderResourceTable = false;
+        commandBuffer->needBindComputeResourceTable = false;
+        for (Uint32 i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+            commandBuffer->activeComputeResidentTlas[i] = NULL;
+        }
 
         commandBuffer->graphics_pipeline = NULL;
         commandBuffer->compute_pipeline = NULL;
@@ -3462,23 +3893,27 @@ static bool METAL_INTERNAL_BeginRenderPass(
             METAL_INTERNAL_TrackTexture(metalCommandBuffer, texture);
         }
 
-        if (metalCommandBuffer->pendingTimestampPool != NULL) {
-            MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
-            const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
-            const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+        {
+            MetalPassTimestampBinding tsBinding;
+            METAL_INTERNAL_ConsumePassTimestamps(metalCommandBuffer, METAL_TS_PASS_RENDER, &tsBinding);
 
-            metalCommandBuffer->pendingTimestampPool = NULL;
-            metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-            metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-
-            if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
-                passDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
-                passDescriptor.sampleBufferAttachments[0].startOfVertexSampleIndex =
-                    (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
-                passDescriptor.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
-                passDescriptor.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
-                passDescriptor.sampleBufferAttachments[0].endOfFragmentSampleIndex =
-                    (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
+            if (tsBinding.pool != NULL) {
+                if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+                    passDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsBinding.pool->sampleBuffer;
+                    if (tsBinding.attachAllStages) {
+                        passDescriptor.sampleBufferAttachments[0].startOfVertexSampleIndex = tsBinding.sampleBase + 0;
+                        passDescriptor.sampleBufferAttachments[0].endOfVertexSampleIndex = tsBinding.sampleBase + 1;
+                        passDescriptor.sampleBufferAttachments[0].startOfFragmentSampleIndex = tsBinding.sampleBase + 2;
+                        passDescriptor.sampleBufferAttachments[0].endOfFragmentSampleIndex = tsBinding.sampleBase + 3;
+                    } else {
+                        passDescriptor.sampleBufferAttachments[0].startOfVertexSampleIndex =
+                            (tsBinding.legacyBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyBegin;
+                        passDescriptor.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+                        passDescriptor.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+                        passDescriptor.sampleBufferAttachments[0].endOfFragmentSampleIndex =
+                            (tsBinding.legacyEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyEnd;
+                    }
+                }
             }
         }
 
@@ -3575,6 +4010,9 @@ static bool METAL_INTERNAL_BeginRenderPass(
             0);
 
         metalCommandBuffer->boundRenderResourceTable = NULL;
+        metalCommandBuffer->activeRenderResourceTable = NULL;
+        metalCommandBuffer->activeRenderResourceTableStages = 0;
+        metalCommandBuffer->activeRenderResourceTableVersion = 0;
         metalCommandBuffer->needBindRenderResourceTable = false;
 
         return true;
@@ -3641,14 +4079,15 @@ static void METAL_BindGraphicsPipeline(
                 setDepthStencilState:pipeline->depth_stencil_state];
         }
 
-        // Mark that bindings are needed
+        // Mark that bindings are needed. Bindless resource table residency persists
+        // across pipeline switches on the same render encoder and is validated by
+        // active table, version, and required stages in METAL_INTERNAL_BindGraphicsResources.
         metalCommandBuffer->needVertexSamplerBind = true;
         metalCommandBuffer->needVertexStorageTextureBind = true;
         metalCommandBuffer->needVertexStorageBufferBind = true;
         metalCommandBuffer->needFragmentSamplerBind = true;
         metalCommandBuffer->needFragmentStorageTextureBind = true;
         metalCommandBuffer->needFragmentStorageBufferBind = true;
-        metalCommandBuffer->needBindRenderResourceTable = true;
 
         for (i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
             metalCommandBuffer->needVertexUniformBufferBind[i] = true;
@@ -3989,53 +4428,81 @@ static void METAL_INTERNAL_BindGraphicsResources(
     }
 
     // Bindless Resource Table
-    if (commandBuffer->needBindRenderResourceTable &&
-        commandBuffer->boundRenderResourceTable != NULL &&
+    if (commandBuffer->boundRenderResourceTable != NULL &&
         (graphicsPipeline->usesVertexResourceTable || graphicsPipeline->usesFragmentResourceTable)) {
         MetalResourceTable *table = commandBuffer->boundRenderResourceTable;
-        SDL_LockMutex(table->lock);
-        METAL_INTERNAL_RebuildResourceTableResidency(table);
-        METAL_INTERNAL_TrackResourceTable(commandBuffer, table);
+        const Uint32 reqStages =
+            (graphicsPipeline->usesVertexResourceTable ? 1u : 0u) |
+            (graphicsPipeline->usesFragmentResourceTable ? 2u : 0u);
+        const int currentVersion = SDL_GetAtomicInt(&table->residencyVersion);
+        const bool sameTableAndVersion =
+            (commandBuffer->activeRenderResourceTable == table) &&
+            (commandBuffer->activeRenderResourceTableVersion == currentVersion);
+        const Uint32 missingStages = sameTableAndVersion
+            ? (reqStages & ~commandBuffer->activeRenderResourceTableStages)
+            : reqStages;
 
-        if (graphicsPipeline->usesVertexResourceTable) {
-            if (table->textureIdBuffer != nil) {
-                [commandBuffer->renderEncoder setVertexBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
+        if (missingStages != 0) {
+            SDL_LockMutex(table->lock);
+            const int lockedVersion = SDL_GetAtomicInt(&table->residencyVersion);
+            const bool stillSame =
+                (commandBuffer->activeRenderResourceTable == table) &&
+                (commandBuffer->activeRenderResourceTableVersion == lockedVersion);
+            const Uint32 stagesToBind = stillSame
+                ? (reqStages & ~commandBuffer->activeRenderResourceTableStages)
+                : reqStages;
+
+            METAL_INTERNAL_RebuildResourceTableResidency(table);
+            if (commandBuffer->activeRenderResourceTable != table) {
+                METAL_INTERNAL_TrackResourceTable(commandBuffer, table);
             }
-            if (table->samplerIdBuffer != nil) {
-                [commandBuffer->renderEncoder setVertexBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
-            }
-            if (table->storageBufferAddrBuffer != nil) {
-                [commandBuffer->renderEncoder setVertexBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
-            }
-        }
-        if (graphicsPipeline->usesFragmentResourceTable) {
-            if (table->textureIdBuffer != nil) {
-                [commandBuffer->renderEncoder setFragmentBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
-            }
-            if (table->samplerIdBuffer != nil) {
-                [commandBuffer->renderEncoder setFragmentBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
-            }
-            if (table->storageBufferAddrBuffer != nil) {
-                [commandBuffer->renderEncoder setFragmentBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
-            }
-        }
-        if (table->residentResourceCount > 0) {
-            if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *)) {
-                MTLRenderStages stages = 0;
-                if (graphicsPipeline->usesVertexResourceTable) {
-                    stages |= MTLRenderStageVertex;
+
+            if (stagesToBind & 1u) {
+                if (table->textureIdBuffer != nil) {
+                    [commandBuffer->renderEncoder setVertexBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
                 }
-                if (graphicsPipeline->usesFragmentResourceTable) {
-                    stages |= MTLRenderStageFragment;
+                if (table->samplerIdBuffer != nil) {
+                    [commandBuffer->renderEncoder setVertexBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
                 }
-                [commandBuffer->renderEncoder
-                    useResources:table->residentResources
-                           count:table->residentResourceCount
-                           usage:MTLResourceUsageRead
-                          stages:stages];
+                if (table->storageBufferAddrBuffer != nil) {
+                    [commandBuffer->renderEncoder setVertexBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
+                }
             }
+            if (stagesToBind & 2u) {
+                if (table->textureIdBuffer != nil) {
+                    [commandBuffer->renderEncoder setFragmentBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
+                }
+                if (table->samplerIdBuffer != nil) {
+                    [commandBuffer->renderEncoder setFragmentBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
+                }
+                if (table->storageBufferAddrBuffer != nil) {
+                    [commandBuffer->renderEncoder setFragmentBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
+                }
+            }
+            if (table->residentResourceCount > 0 && stagesToBind != 0) {
+                if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *)) {
+                    MTLRenderStages stages = 0;
+                    if (stagesToBind & 1u) {
+                        stages |= MTLRenderStageVertex;
+                    }
+                    if (stagesToBind & 2u) {
+                        stages |= MTLRenderStageFragment;
+                    }
+                    [commandBuffer->renderEncoder
+                        useResources:table->residentResources
+                               count:table->residentResourceCount
+                               usage:MTLResourceUsageRead
+                              stages:stages];
+                }
+            }
+            SDL_UnlockMutex(table->lock);
+
+            commandBuffer->activeRenderResourceTable = table;
+            commandBuffer->activeRenderResourceTableVersion = lockedVersion;
+            commandBuffer->activeRenderResourceTableStages = stillSame
+                ? (commandBuffer->activeRenderResourceTableStages | stagesToBind)
+                : stagesToBind;
         }
-        SDL_UnlockMutex(table->lock);
         commandBuffer->needBindRenderResourceTable = false;
     }
 }
@@ -4090,32 +4557,40 @@ static void METAL_INTERNAL_BindComputeResources(
     }
 
     // Bindless Resource Table
-    if (commandBuffer->needBindComputeResourceTable &&
-        commandBuffer->boundComputeResourceTable != NULL &&
+    if (commandBuffer->boundComputeResourceTable != NULL &&
         computePipeline->header.uses_resource_table) {
         MetalResourceTable *table = commandBuffer->boundComputeResourceTable;
-        SDL_LockMutex(table->lock);
-        METAL_INTERNAL_RebuildResourceTableResidency(table);
-        METAL_INTERNAL_TrackResourceTable(commandBuffer, table);
-
-        if (table->textureIdBuffer != nil) {
-            [commandBuffer->computeEncoder setBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
-        }
-        if (table->samplerIdBuffer != nil) {
-            [commandBuffer->computeEncoder setBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
-        }
-        if (table->storageBufferAddrBuffer != nil) {
-            [commandBuffer->computeEncoder setBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
-        }
-        if (table->residentResourceCount > 0) {
-            if (@available(macOS 10.13, iOS 11.0, tvOS 11.0, *)) {
-                [commandBuffer->computeEncoder
-                    useResources:table->residentResources
-                           count:table->residentResourceCount
-                           usage:MTLResourceUsageRead];
+        const int currentVersion = SDL_GetAtomicInt(&table->residencyVersion);
+        if (commandBuffer->activeComputeResourceTable != table ||
+            commandBuffer->activeComputeResourceTableVersion != currentVersion) {
+            SDL_LockMutex(table->lock);
+            const int lockedVersion = SDL_GetAtomicInt(&table->residencyVersion);
+            const bool needBuffers = (commandBuffer->activeComputeResourceTable != table);
+            METAL_INTERNAL_RebuildResourceTableResidency(table);
+            if (needBuffers) {
+                METAL_INTERNAL_TrackResourceTable(commandBuffer, table);
+                if (table->textureIdBuffer != nil) {
+                    [commandBuffer->computeEncoder setBuffer:table->textureIdBuffer offset:0 atIndex:METAL_BINDLESS_TEXTURE_BUFFER_SLOT];
+                }
+                if (table->samplerIdBuffer != nil) {
+                    [commandBuffer->computeEncoder setBuffer:table->samplerIdBuffer offset:0 atIndex:METAL_BINDLESS_SAMPLER_BUFFER_SLOT];
+                }
+                if (table->storageBufferAddrBuffer != nil) {
+                    [commandBuffer->computeEncoder setBuffer:table->storageBufferAddrBuffer offset:0 atIndex:METAL_BINDLESS_STORAGE_BUFFER_SLOT];
+                }
             }
+            if (table->residentResourceCount > 0) {
+                if (@available(macOS 10.13, iOS 11.0, tvOS 11.0, *)) {
+                    [commandBuffer->computeEncoder
+                        useResources:table->residentResources
+                               count:table->residentResourceCount
+                               usage:MTLResourceUsageRead];
+                }
+            }
+            SDL_UnlockMutex(table->lock);
+            commandBuffer->activeComputeResourceTable = table;
+            commandBuffer->activeComputeResourceTableVersion = lockedVersion;
         }
-        SDL_UnlockMutex(table->lock);
         commandBuffer->needBindComputeResourceTable = false;
     }
 
@@ -4133,11 +4608,14 @@ static void METAL_INTERNAL_BindComputeResources(
                         [commandBuffer->computeEncoder
                             setAccelerationStructure:(id<MTLAccelerationStructure>)tlas->handle
                                        atBufferIndex:baseSlot + i];
-                        if (tlas->residentBlasCount > 0 && tlas->residentBlasResources != NULL) {
-                            [commandBuffer->computeEncoder
-                                useResources:tlas->residentBlasResources
-                                       count:tlas->residentBlasCount
-                                       usage:MTLResourceUsageRead];
+                        if (commandBuffer->activeComputeResidentTlas[i] != tlas) {
+                            if (tlas->residentBlasCount > 0 && tlas->residentBlasResources != NULL) {
+                                [commandBuffer->computeEncoder
+                                    useResources:tlas->residentBlasResources
+                                           count:tlas->residentBlasCount
+                                           usage:MTLResourceUsageRead];
+                            }
+                            commandBuffer->activeComputeResidentTlas[i] = tlas;
                         }
                     }
                 }
@@ -4312,6 +4790,11 @@ static void METAL_EndRenderPass(
             metalCommandBuffer->vertexStorageBuffers[i] = nil;
             metalCommandBuffer->fragmentStorageBuffers[i] = nil;
         }
+        metalCommandBuffer->boundRenderResourceTable = NULL;
+        metalCommandBuffer->activeRenderResourceTable = NULL;
+        metalCommandBuffer->activeRenderResourceTableStages = 0;
+        metalCommandBuffer->activeRenderResourceTableVersion = 0;
+        metalCommandBuffer->needBindRenderResourceTable = false;
     }
 }
 
@@ -4466,28 +4949,30 @@ static void METAL_BeginComputePass(
         MetalBufferContainer *bufferContainer;
         MetalBuffer *buffer;
 
-        if (metalCommandBuffer->pendingTimestampPool != NULL) {
-            MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
-            const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
-            const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+        {
+            MetalPassTimestampBinding tsBinding;
+            METAL_INTERNAL_ConsumePassTimestamps(metalCommandBuffer, METAL_TS_PASS_ENCODER, &tsBinding);
 
-            metalCommandBuffer->pendingTimestampPool = NULL;
-            metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-            metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-
-            if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
-                MTLComputePassDescriptor *computeDescriptor = [MTLComputePassDescriptor computePassDescriptor];
-                computeDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
-                computeDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex =
-                    (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
-                computeDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex =
-                    (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
-                metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoderWithDescriptor:computeDescriptor];
+            if (tsBinding.pool != NULL) {
+                if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+                    MTLComputePassDescriptor *computeDescriptor = [MTLComputePassDescriptor computePassDescriptor];
+                    computeDescriptor.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsBinding.pool->sampleBuffer;
+                    if (tsBinding.attachAllStages) {
+                        computeDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = tsBinding.sampleBase + 0;
+                        computeDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = tsBinding.sampleBase + 1;
+                    } else {
+                        computeDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex =
+                            (tsBinding.legacyBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyBegin;
+                        computeDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex =
+                            (tsBinding.legacyEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyEnd;
+                    }
+                    metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoderWithDescriptor:computeDescriptor];
+                } else {
+                    metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoder];
+                }
             } else {
                 metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoder];
             }
-        } else {
-            metalCommandBuffer->computeEncoder = [metalCommandBuffer->handle computeCommandEncoder];
         }
 
         for (Uint32 i = 0; i < numStorageTextureBindings; i += 1) {
@@ -4502,6 +4987,7 @@ static void METAL_BeginComputePass(
 
             const bool bindAllLayers = (storageTextureBindings[i].layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS);
             const SDL_GPUTextureType texType = textureContainer->header.info.type;
+            const MTLPixelFormat targetFormat = SDLToMetal_TextureFormat(textureContainer->header.info.format);
             MTLTextureType viewType = SDLToMetal_TextureType(texType, false);
             NSRange sliceRange;
             if (bindAllLayers) {
@@ -4517,10 +5003,19 @@ static void METAL_BeginComputePass(
                 sliceRange = NSMakeRange(storageTextureBindings[i].layer, 1);
             }
 
-            textureView = [texture->handle newTextureViewWithPixelFormat:SDLToMetal_TextureFormat(textureContainer->header.info.format)
-                                                             textureType:viewType
-                                                                  levels:NSMakeRange(storageTextureBindings[i].mip_level, 1)
-                                                                  slices:sliceRange];
+            if (texture->handle.pixelFormat == targetFormat &&
+                texture->handle.textureType == viewType &&
+                storageTextureBindings[i].mip_level == 0 &&
+                texture->handle.mipmapLevelCount == 1 &&
+                sliceRange.location == 0 &&
+                sliceRange.length == texture->handle.arrayLength) {
+                textureView = texture->handle;
+            } else {
+                textureView = [texture->handle newTextureViewWithPixelFormat:targetFormat
+                                                                 textureType:viewType
+                                                                      levels:NSMakeRange(storageTextureBindings[i].mip_level, 1)
+                                                                      slices:sliceRange];
+            }
 
             metalCommandBuffer->computeReadWriteTextures[i] = textureView;
         }
@@ -4540,7 +5035,12 @@ static void METAL_BeginComputePass(
             metalCommandBuffer->computeReadWriteBuffers[i] = buffer->handle;
         }
         metalCommandBuffer->boundComputeResourceTable = NULL;
+        metalCommandBuffer->activeComputeResourceTable = NULL;
+        metalCommandBuffer->activeComputeResourceTableVersion = 0;
         metalCommandBuffer->needBindComputeResourceTable = false;
+        for (Uint32 i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+            metalCommandBuffer->activeComputeResidentTlas[i] = NULL;
+        }
     }
 }
 
@@ -4570,7 +5070,6 @@ static void METAL_BindComputePipeline(
         metalCommandBuffer->needComputeSamplerBind = true;
         metalCommandBuffer->needComputeReadOnlyStorageTextureBind = true;
         metalCommandBuffer->needComputeReadOnlyStorageBufferBind = true;
-        metalCommandBuffer->needBindComputeResourceTable = true;
         metalCommandBuffer->needComputeAccelerationStructureBind = true;
 
         // Bind write-only resources
@@ -4764,8 +5263,13 @@ static void METAL_EndComputePass(
         }
         for (Uint32 i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
             metalCommandBuffer->computeAccelerationStructures[i] = NULL;
+            metalCommandBuffer->activeComputeResidentTlas[i] = NULL;
         }
         metalCommandBuffer->needComputeAccelerationStructureBind = false;
+        metalCommandBuffer->boundComputeResourceTable = NULL;
+        metalCommandBuffer->activeComputeResourceTable = NULL;
+        metalCommandBuffer->activeComputeResourceTableVersion = 0;
+        metalCommandBuffer->needBindComputeResourceTable = false;
     }
 }
 
@@ -4798,6 +5302,8 @@ static void METAL_ReleaseFence(
     if (SDL_AtomicDecRef(&metalFence->referenceCount)) {
         // Nothing references the fence anymore, so the command buffer can go too.
         metalFence->commandBuffer = nil;
+        metalFence->prevCommandBuffer = nil;
+        metalFence->prevGpuEnd = 0.0;
         METAL_INTERNAL_ReleaseFenceToPool(
             (MetalRenderer *)driverData,
             (MetalFence *)fence);
@@ -4860,6 +5366,11 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     commandBuffer->usedResourceTableCount = 0;
     commandBuffer->boundRenderResourceTable = NULL;
     commandBuffer->boundComputeResourceTable = NULL;
+    commandBuffer->activeRenderResourceTable = NULL;
+    commandBuffer->activeComputeResourceTable = NULL;
+    commandBuffer->activeRenderResourceTableStages = 0;
+    commandBuffer->activeRenderResourceTableVersion = 0;
+    commandBuffer->activeComputeResourceTableVersion = 0;
     commandBuffer->needBindRenderResourceTable = false;
     commandBuffer->needBindComputeResourceTable = false;
 
@@ -4869,17 +5380,19 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     commandBuffer->usedAccelerationStructureCount = 0;
     for (i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
         commandBuffer->computeAccelerationStructures[i] = NULL;
+        commandBuffer->activeComputeResidentTlas[i] = NULL;
     }
     commandBuffer->needComputeAccelerationStructureBind = false;
     commandBuffer->asEncoder = nil;
 
-    for (i = 0; i < commandBuffer->transientBufferCount; i += 1) {
-        if (commandBuffer->transientBuffers[i] != NULL) {
-            CFBridgingRelease(commandBuffer->transientBuffers[i]);
-            commandBuffer->transientBuffers[i] = NULL;
-        }
-    }
-    commandBuffer->transientBufferCount = 0;
+    commandBuffer->pendingTimestampPool = NULL;
+    commandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activeTimestampGroupPool = NULL;
+    commandBuffer->activeTimestampGroupBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    commandBuffer->activeTimestampGroupInteriorCount = 0;
+
+    METAL_INTERNAL_ReturnRTStagingBuffers(renderer, commandBuffer);
 
     // Reset presentation
     commandBuffer->windowDataCount = 0;
@@ -5046,6 +5559,7 @@ static SDL_GPUResourceTable *METAL_CreateResourceTable(
         table->header.max_storage_buffers = createinfo->max_storage_buffers;
         table->lock = SDL_CreateMutex();
         SDL_SetAtomicInt(&table->referenceCount, 0);
+        SDL_SetAtomicInt(&table->residencyVersion, 0);
 
         const char *debugName = (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_RESOURCETABLE_CREATE_NAME_STRING))
             ? SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_RESOURCETABLE_CREATE_NAME_STRING, NULL)
@@ -5136,22 +5650,37 @@ static bool METAL_UpdateResourceTableTextures(
             SDL_LockMutex(table->lock);
             MTLResourceID *dst = (MTLResourceID *)table->textureIdBuffer.contents;
             Uint64 *dstRaw = (Uint64 *)table->textureIdBuffer.contents;
+            bool changed = false;
             for (Uint32 i = 0; i < count; i += 1) {
                 const Uint32 slot = firstSlot + i;
+                id<MTLTexture> newTex = nil;
+                if (textures[i] != NULL) {
+                    MetalTextureContainer *container = (MetalTextureContainer *)textures[i];
+                    newTex = container->activeTexture->handle;
+                }
+                id<MTLTexture> oldTex = (__bridge id<MTLTexture>)table->retainedTextures[slot];
+                if (oldTex == newTex) {
+                    continue;
+                }
                 if (table->retainedTextures[slot] != NULL) {
                     CFBridgingRelease(table->retainedTextures[slot]);
                     table->retainedTextures[slot] = NULL;
                 }
-                if (textures[i] != NULL) {
-                    MetalTextureContainer *container = (MetalTextureContainer *)textures[i];
-                    id<MTLTexture> tex = container->activeTexture->handle;
-                    table->retainedTextures[slot] = (void *)CFBridgingRetain(tex);
-                    dst[slot] = tex.gpuResourceID;
+                if (newTex != nil) {
+                    table->retainedTextures[slot] = (void *)CFBridgingRetain(newTex);
+                    dst[slot] = newTex.gpuResourceID;
+                    if (slot + 1 > table->maxTextureSlot) {
+                        table->maxTextureSlot = slot + 1;
+                    }
                 } else {
                     dstRaw[slot] = 0;
                 }
+                changed = true;
             }
-            table->residencyDirty = true;
+            if (changed) {
+                table->residencyDirty = true;
+                SDL_AddAtomicInt(&table->residencyVersion, 1);
+            }
             SDL_UnlockMutex(table->lock);
             return true;
         }
@@ -5202,22 +5731,37 @@ static bool METAL_UpdateResourceTableStorageBuffers(
         if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
             SDL_LockMutex(table->lock);
             Uint64 *dst = (Uint64 *)table->storageBufferAddrBuffer.contents;
+            bool changed = false;
             for (Uint32 i = 0; i < count; i += 1) {
                 const Uint32 slot = firstSlot + i;
+                id<MTLBuffer> newBuf = nil;
+                if (buffers[i] != NULL) {
+                    MetalBufferContainer *container = (MetalBufferContainer *)buffers[i];
+                    newBuf = container->activeBuffer->handle;
+                }
+                id<MTLBuffer> oldBuf = (__bridge id<MTLBuffer>)table->retainedBuffers[slot];
+                if (oldBuf == newBuf) {
+                    continue;
+                }
                 if (table->retainedBuffers[slot] != NULL) {
                     CFBridgingRelease(table->retainedBuffers[slot]);
                     table->retainedBuffers[slot] = NULL;
                 }
-                if (buffers[i] != NULL) {
-                    MetalBufferContainer *container = (MetalBufferContainer *)buffers[i];
-                    id<MTLBuffer> buf = container->activeBuffer->handle;
-                    table->retainedBuffers[slot] = (void *)CFBridgingRetain(buf);
-                    dst[slot] = buf.gpuAddress;
+                if (newBuf != nil) {
+                    table->retainedBuffers[slot] = (void *)CFBridgingRetain(newBuf);
+                    dst[slot] = newBuf.gpuAddress;
+                    if (slot + 1 > table->maxBufferSlot) {
+                        table->maxBufferSlot = slot + 1;
+                    }
                 } else {
                     dst[slot] = 0;
                 }
+                changed = true;
             }
-            table->residencyDirty = true;
+            if (changed) {
+                table->residencyDirty = true;
+                SDL_AddAtomicInt(&table->residencyVersion, 1);
+            }
             SDL_UnlockMutex(table->lock);
             return true;
         }
@@ -5452,23 +5996,23 @@ static void METAL_BeginAccelerationStructurePass(
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
         if (@available(macOS 12.0, iOS 15.0, tvOS 16.0, *)) {
-            if (metalCommandBuffer->pendingTimestampPool != NULL) {
-                MetalTimestampQueryPool *tsPool = metalCommandBuffer->pendingTimestampPool;
-                const Uint32 tsBegin = metalCommandBuffer->pendingTimestampBegin;
-                const Uint32 tsEnd = metalCommandBuffer->pendingTimestampEnd;
+            MetalPassTimestampBinding tsBinding;
+            METAL_INTERNAL_ConsumePassTimestamps(metalCommandBuffer, METAL_TS_PASS_ENCODER, &tsBinding);
 
-                metalCommandBuffer->pendingTimestampPool = NULL;
-                metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-                metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-
+            if (tsBinding.pool != NULL) {
                 if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
                     MTLAccelerationStructurePassDescriptor *passDesc =
                         [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
-                    passDesc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsPool->sampleBuffer;
-                    passDesc.sampleBufferAttachments[0].startOfEncoderSampleIndex =
-                        (tsBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBegin;
-                    passDesc.sampleBufferAttachments[0].endOfEncoderSampleIndex =
-                        (tsEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsEnd;
+                    passDesc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)tsBinding.pool->sampleBuffer;
+                    if (tsBinding.attachAllStages) {
+                        passDesc.sampleBufferAttachments[0].startOfEncoderSampleIndex = tsBinding.sampleBase + 0;
+                        passDesc.sampleBufferAttachments[0].endOfEncoderSampleIndex = tsBinding.sampleBase + 1;
+                    } else {
+                        passDesc.sampleBufferAttachments[0].startOfEncoderSampleIndex =
+                            (tsBinding.legacyBegin == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyBegin;
+                        passDesc.sampleBufferAttachments[0].endOfEncoderSampleIndex =
+                            (tsBinding.legacyEnd == SDL_GPU_TIMESTAMP_DONT_SAMPLE) ? MTLCounterDontSample : tsBinding.legacyEnd;
+                    }
                     metalCommandBuffer->asEncoder =
                         [metalCommandBuffer->handle accelerationStructureCommandEncoderWithDescriptor:passDesc];
                 } else {
@@ -5491,7 +6035,6 @@ static bool METAL_BuildAccelerationStructure(
 {
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
-        MetalRenderer *renderer = metalCommandBuffer->renderer;
         MetalAccelerationStructure *dstAS = (MetalAccelerationStructure *)dst;
         MetalAccelerationStructure *srcAS = (MetalAccelerationStructure *)(src != NULL ? src : dst);
 
@@ -5519,58 +6062,175 @@ static bool METAL_BuildAccelerationStructure(
                 instDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
                 instDesc.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
 
-                NSMutableArray<id<MTLAccelerationStructure>> *uniqueBlases =
-                    [NSMutableArray array];
-                if (uniqueBlases == nil) {
-                    return SDL_OutOfMemory();
-                }
-                MetalAccelerationStructure **uniqueBlasPtrs = NULL;
+                typedef struct MetalBlasHashEntry
+                {
+                    MetalAccelerationStructure *blas;
+                    Uint32 index;
+                } MetalBlasHashEntry;
+
+                MetalBlasHashEntry stackHash[1024];
+                MetalAccelerationStructure *stackUniqueBlas[512];
+                MetalBlasHashEntry *hashTable = stackHash;
+                Uint32 hashCapacity = 1024;
+                Uint32 hashMask = 1023;
+                bool hashOnHeap = false;
+
+                MetalAccelerationStructure **uniqueBlasPtrs = stackUniqueBlas;
                 Uint32 uniqueBlasCount = 0;
-                size_t uniqueBlasCapacity = 0;
+                Uint32 uniqueBlasCapacity = 512;
+                bool uniqueOnHeap = false;
 
                 if (buildinfo->num_instances > 0) {
                     size_t stagingSize;
                     if (!SDL_size_mul_check_overflow(buildinfo->num_instances, sizeof(MTLAccelerationStructureUserIDInstanceDescriptor), &stagingSize)) {
                         return SDL_SetError("Metal TLAS instance staging buffer is too large");
                     }
-                    id<MTLBuffer> stagingBuffer = [renderer->device newBufferWithLength:stagingSize
-                                                                                options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> stagingBuffer = METAL_INTERNAL_AcquireRTStagingBuffer(
+                        metalCommandBuffer,
+                        stagingSize);
                     if (stagingBuffer == nil || stagingBuffer.contents == NULL) {
                         return SDL_SetError("Failed to allocate Metal TLAS instance staging buffer");
                     }
-                    if (!METAL_INTERNAL_TrackTransientBuffer(metalCommandBuffer, stagingBuffer)) {
-                        return false;
-                    }
+
+                    SDL_memset(stackHash, 0, sizeof(stackHash));
 
                     MTLAccelerationStructureUserIDInstanceDescriptor *dstInstances =
                         (MTLAccelerationStructureUserIDInstanceDescriptor *)stagingBuffer.contents;
+                    const Uint32 initialUsedASCount = metalCommandBuffer->usedAccelerationStructureCount;
+                    MetalAccelerationStructure *lastBlas = NULL;
+                    Uint32 lastBlasIndex = 0;
 
                     for (Uint32 i = 0; i < buildinfo->num_instances; i += 1) {
                         const SDL_GPUAccelerationStructureInstance *inst = &buildinfo->instances[i];
                         MetalAccelerationStructure *blas = (MetalAccelerationStructure *)inst->blas;
 
-                        Uint32 blasIndex = uniqueBlasCount;
-                        for (Uint32 j = 0; j < uniqueBlasCount; j += 1) {
-                            if (uniqueBlasPtrs[j] == blas) {
-                                blasIndex = j;
-                                break;
+                        Uint32 blasIndex;
+                        if (blas == lastBlas) {
+                            blasIndex = lastBlasIndex;
+                        } else {
+                            uintptr_t key = (uintptr_t)blas;
+                            key ^= key >> 33;
+                            key *= (uintptr_t)0xff51afd7ed558ccdULL;
+                            key ^= key >> 33;
+                            Uint32 slot = (Uint32)key & hashMask;
+                            while (hashTable[slot].blas != NULL && hashTable[slot].blas != blas) {
+                                slot = (slot + 1) & hashMask;
                             }
-                        }
-                        if (blasIndex == uniqueBlasCount) {
-                            if (uniqueBlasCount == uniqueBlasCapacity) {
-                                uniqueBlasCapacity = uniqueBlasCapacity ? uniqueBlasCapacity * 2 : 8;
-                                MetalAccelerationStructure **resized = SDL_realloc(
-                                    uniqueBlasPtrs, uniqueBlasCapacity * sizeof(*uniqueBlasPtrs));
-                                if (!resized) {
-                                    SDL_free(uniqueBlasPtrs);
-                                    return false;
+
+                            if (hashTable[slot].blas == blas) {
+                                blasIndex = hashTable[slot].index;
+                            } else {
+                                if ((uniqueBlasCount + 1) * 2 > hashCapacity) {
+                                    const Uint32 newHashCap = hashCapacity * 2;
+                                    MetalBlasHashEntry *newHash = (MetalBlasHashEntry *)SDL_calloc(
+                                        newHashCap, sizeof(MetalBlasHashEntry));
+                                    if (newHash == NULL) {
+                                        if (hashOnHeap) {
+                                            SDL_free(hashTable);
+                                        }
+                                        if (uniqueOnHeap) {
+                                            SDL_free(uniqueBlasPtrs);
+                                        }
+                                        return false;
+                                    }
+                                    const Uint32 newMask = newHashCap - 1;
+                                    for (Uint32 k = 0; k < hashCapacity; k += 1) {
+                                        if (hashTable[k].blas != NULL) {
+                                            uintptr_t rk = (uintptr_t)hashTable[k].blas;
+                                            rk ^= rk >> 33;
+                                            rk *= (uintptr_t)0xff51afd7ed558ccdULL;
+                                            rk ^= rk >> 33;
+                                            Uint32 rslot = (Uint32)rk & newMask;
+                                            while (newHash[rslot].blas != NULL) {
+                                                rslot = (rslot + 1) & newMask;
+                                            }
+                                            newHash[rslot] = hashTable[k];
+                                        }
+                                    }
+                                    if (hashOnHeap) {
+                                        SDL_free(hashTable);
+                                    }
+                                    hashTable = newHash;
+                                    hashCapacity = newHashCap;
+                                    hashMask = newMask;
+                                    hashOnHeap = true;
+
+                                    slot = (Uint32)key & hashMask;
+                                    while (hashTable[slot].blas != NULL) {
+                                        slot = (slot + 1) & hashMask;
+                                    }
                                 }
-                                uniqueBlasPtrs = resized;
+
+                                if (uniqueBlasCount == uniqueBlasCapacity) {
+                                    const Uint32 newUniqueCap = uniqueBlasCapacity * 2;
+                                    MetalAccelerationStructure **resized;
+                                    if (!uniqueOnHeap) {
+                                        resized = (MetalAccelerationStructure **)SDL_malloc(
+                                            (size_t)newUniqueCap * sizeof(*uniqueBlasPtrs));
+                                        if (resized != NULL) {
+                                            SDL_memcpy(resized, uniqueBlasPtrs,
+                                                (size_t)uniqueBlasCount * sizeof(*uniqueBlasPtrs));
+                                        }
+                                    } else {
+                                        resized = (MetalAccelerationStructure **)SDL_realloc(
+                                            uniqueBlasPtrs, (size_t)newUniqueCap * sizeof(*uniqueBlasPtrs));
+                                    }
+                                    if (resized == NULL) {
+                                        if (hashOnHeap) {
+                                            SDL_free(hashTable);
+                                        }
+                                        if (uniqueOnHeap) {
+                                            SDL_free(uniqueBlasPtrs);
+                                        }
+                                        return false;
+                                    }
+                                    uniqueBlasPtrs = resized;
+                                    uniqueBlasCapacity = newUniqueCap;
+                                    uniqueOnHeap = true;
+                                }
+
+                                blasIndex = uniqueBlasCount;
+                                hashTable[slot].blas = blas;
+                                hashTable[slot].index = blasIndex;
+                                uniqueBlasPtrs[uniqueBlasCount] = blas;
+                                uniqueBlasCount += 1;
+
+                                // Every newly inserted unique BLAS is distinct from other entries
+                                // added in this loop, so only check pre-existing CB references.
+                                bool alreadyTracked = false;
+                                for (Uint32 k = 0; k < initialUsedASCount; k += 1) {
+                                    if (metalCommandBuffer->usedAccelerationStructures[k] == blas) {
+                                        alreadyTracked = true;
+                                        break;
+                                    }
+                                }
+                                if (!alreadyTracked) {
+                                    if (metalCommandBuffer->usedAccelerationStructureCount == metalCommandBuffer->usedAccelerationStructureCapacity) {
+                                        const Uint32 newCap = metalCommandBuffer->usedAccelerationStructureCapacity
+                                            ? (metalCommandBuffer->usedAccelerationStructureCapacity * 2)
+                                            : 8;
+                                        MetalAccelerationStructure **resizedAS = (MetalAccelerationStructure **)SDL_realloc(
+                                            metalCommandBuffer->usedAccelerationStructures,
+                                            (size_t)newCap * sizeof(MetalAccelerationStructure *));
+                                        if (resizedAS == NULL) {
+                                            if (hashOnHeap) {
+                                                SDL_free(hashTable);
+                                            }
+                                            if (uniqueOnHeap) {
+                                                SDL_free(uniqueBlasPtrs);
+                                            }
+                                            return false;
+                                        }
+                                        metalCommandBuffer->usedAccelerationStructures = resizedAS;
+                                        metalCommandBuffer->usedAccelerationStructureCapacity = newCap;
+                                    }
+                                    metalCommandBuffer->usedAccelerationStructures[metalCommandBuffer->usedAccelerationStructureCount] = blas;
+                                    metalCommandBuffer->usedAccelerationStructureCount += 1;
+                                    SDL_AtomicIncRef(&blas->referenceCount);
+                                }
                             }
-                            uniqueBlasPtrs[uniqueBlasCount] = blas;
-                            uniqueBlasCount += 1;
-                            [uniqueBlases addObject:(id<MTLAccelerationStructure>)blas->handle];
-                            METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, blas);
+                            lastBlas = blas;
+                            lastBlasIndex = blasIndex;
                         }
 
                         MTLAccelerationStructureUserIDInstanceDescriptor *outInst = &dstInstances[i];
@@ -5594,32 +6254,70 @@ static bool METAL_BuildAccelerationStructure(
                     instDesc.instanceDescriptorBufferOffset = 0;
                 }
 
-                instDesc.instancedAccelerationStructures = uniqueBlases;
-
                 // Retain deduplicated BLAS list on the TLAS for automatic compute useResources: residency.
+                // Reuse the cached NSArray and residency buffer verbatim when the BLAS list is unchanged.
                 if (uniqueBlasCount > 0) {
-                    void **retained = (void **)SDL_calloc(uniqueBlasCount, sizeof(void *));
-                    __unsafe_unretained id<MTLResource> *resident =
-                        (__unsafe_unretained id<MTLResource> *)SDL_calloc(uniqueBlasCount, sizeof(id<MTLResource>));
-                    if (!retained || !resident) {
-                        SDL_free(retained);
-                        SDL_free(resident);
-                        SDL_free(uniqueBlasPtrs);
-                        return false;
+                    bool blasListSame = (dstAS->residentBlasCount == uniqueBlasCount) &&
+                                        (dstAS->cachedBlasArray != nil) &&
+                                        (dstAS->residentBlasResources != NULL);
+                    if (blasListSame) {
+                        for (Uint32 i = 0; i < uniqueBlasCount; i += 1) {
+                            if (dstAS->residentBlasResources[i] != (id<MTLResource>)uniqueBlasPtrs[i]->handle) {
+                                blasListSame = false;
+                                break;
+                            }
+                        }
                     }
-                    METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
-                    dstAS->retainedBlases = retained;
-                    dstAS->residentBlasResources = resident;
-                    dstAS->residentBlasCount = uniqueBlasCount;
-                    for (Uint32 i = 0; i < uniqueBlasCount; i += 1) {
-                        id<MTLAccelerationStructure> blasHandle = (id<MTLAccelerationStructure>)uniqueBlasPtrs[i]->handle;
-                        dstAS->retainedBlases[i] = (void *)CFBridgingRetain(blasHandle);
-                        dstAS->residentBlasResources[i] = blasHandle;
+
+                    if (!blasListSame) {
+                        if (uniqueBlasCount > dstAS->residentBlasCapacity) {
+                            __unsafe_unretained id<MTLResource> *resizedResident =
+                                (__unsafe_unretained id<MTLResource> *)SDL_realloc(
+                                    dstAS->residentBlasResources,
+                                    (size_t)uniqueBlasCount * sizeof(id<MTLResource>));
+                            if (resizedResident == NULL) {
+                                if (hashOnHeap) {
+                                    SDL_free(hashTable);
+                                }
+                                if (uniqueOnHeap) {
+                                    SDL_free(uniqueBlasPtrs);
+                                }
+                                return false;
+                            }
+                            dstAS->residentBlasResources = resizedResident;
+                            dstAS->residentBlasCapacity = uniqueBlasCount;
+                        }
+                        for (Uint32 i = 0; i < uniqueBlasCount; i += 1) {
+                            dstAS->residentBlasResources[i] = (id<MTLResource>)uniqueBlasPtrs[i]->handle;
+                        }
+                        dstAS->residentBlasCount = uniqueBlasCount;
+                        NSArray<id<MTLAccelerationStructure>> *newBlasArray =
+                            [NSArray arrayWithObjects:(id<MTLAccelerationStructure> __unsafe_unretained *)dstAS->residentBlasResources
+                                                count:uniqueBlasCount];
+                        if (newBlasArray == nil) {
+                            if (hashOnHeap) {
+                                SDL_free(hashTable);
+                            }
+                            if (uniqueOnHeap) {
+                                SDL_free(uniqueBlasPtrs);
+                            }
+                            return SDL_OutOfMemory();
+                        }
+                        dstAS->cachedBlasArray = newBlasArray;
                     }
+                    instDesc.instancedAccelerationStructures =
+                        (NSArray<id<MTLAccelerationStructure>> *)dstAS->cachedBlasArray;
                 } else {
                     METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
+                    instDesc.instancedAccelerationStructures = @[];
                 }
-                SDL_free(uniqueBlasPtrs);
+
+                if (hashOnHeap) {
+                    SDL_free(hashTable);
+                }
+                if (uniqueOnHeap) {
+                    SDL_free(uniqueBlasPtrs);
+                }
 
                 desc = instDesc;
             }
@@ -5673,17 +6371,27 @@ static void METAL_CopyAccelerationStructure(
             METAL_INTERNAL_TrackAccelerationStructure(metalCommandBuffer, dstAS);
 
             // Propagate retained BLAS residency list if copying a TLAS.
-            METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
             if (srcAS->residentBlasCount > 0 && srcAS->residentBlasResources != NULL) {
-                dstAS->retainedBlases = (void **)SDL_calloc(srcAS->residentBlasCount, sizeof(void *));
-                dstAS->residentBlasResources =
-                    (__unsafe_unretained id<MTLResource> *)SDL_calloc(srcAS->residentBlasCount, sizeof(id<MTLResource>));
-                dstAS->residentBlasCount = srcAS->residentBlasCount;
-                for (Uint32 i = 0; i < srcAS->residentBlasCount; i += 1) {
-                    id<MTLResource> res = srcAS->residentBlasResources[i];
-                    dstAS->retainedBlases[i] = (void *)CFBridgingRetain(res);
-                    dstAS->residentBlasResources[i] = res;
+                if (dstAS->residentBlasCapacity < srcAS->residentBlasCount) {
+                    __unsafe_unretained id<MTLResource> *resizedResident =
+                        (__unsafe_unretained id<MTLResource> *)SDL_realloc(
+                            dstAS->residentBlasResources,
+                            (size_t)srcAS->residentBlasCount * sizeof(id<MTLResource>));
+                    if (resizedResident != NULL) {
+                        dstAS->residentBlasResources = resizedResident;
+                        dstAS->residentBlasCapacity = srcAS->residentBlasCount;
+                    }
                 }
+                if (dstAS->residentBlasCapacity >= srcAS->residentBlasCount) {
+                    SDL_memcpy(
+                        dstAS->residentBlasResources,
+                        srcAS->residentBlasResources,
+                        (size_t)srcAS->residentBlasCount * sizeof(id<MTLResource>));
+                    dstAS->residentBlasCount = srcAS->residentBlasCount;
+                    dstAS->cachedBlasArray = srcAS->cachedBlasArray;
+                }
+            } else {
+                METAL_INTERNAL_ClearAccelerationStructureBlasList(dstAS);
             }
 
             if (mode == SDL_GPU_ACCELERATIONSTRUCTURECOPYMODE_COMPACT) {
@@ -5814,8 +6522,23 @@ static bool METAL_GetFenceCommandBufferTimeNS(
             if (gpuStart <= 0.0 || gpuEnd < gpuStart) {
                 return false;
             }
-            const Uint64 s = (Uint64)(gpuStart * 1.0e9);
-            const Uint64 dur = (Uint64)((gpuEnd - gpuStart) * 1.0e9);
+            CFTimeInterval prevEnd = metalFence->prevGpuEnd;
+            id<MTLCommandBuffer> prevBuffer = metalFence->prevCommandBuffer;
+            if (prevBuffer != nil && prevBuffer.status == MTLCommandBufferStatusCompleted) {
+                const CFTimeInterval completedPrevEnd = prevBuffer.GPUEndTime;
+                if (completedPrevEnd > 0.0) {
+                    prevEnd = completedPrevEnd;
+                }
+            }
+            CFTimeInterval effectiveStart = gpuStart;
+            if (prevEnd > gpuStart && prevEnd < gpuEnd) {
+                const Uint64 clampedDur = (Uint64)((gpuEnd - prevEnd) * 1.0e9);
+                if (clampedDur > 0) {
+                    effectiveStart = prevEnd;
+                }
+            }
+            const Uint64 s = (Uint64)(effectiveStart * 1.0e9);
+            const Uint64 dur = (Uint64)((gpuEnd - effectiveStart) * 1.0e9);
             if (startNS != NULL) {
                 *startNS = s;
             }
@@ -5842,11 +6565,26 @@ static SDL_GPUTimestampQueryPool *METAL_CreateTimestampQueryPool(
             MTLCounterSampleBufferDescriptor *desc = [MTLCounterSampleBufferDescriptor new];
             desc.counterSet = (id<MTLCounterSet>)renderer->timestampCounterSet;
             desc.storageMode = MTLStorageModeShared;
-            desc.sampleCount = capacity;
 
+            // Allocate 4 hardware counter samples per user query so render passes
+            // can sample start/end of both Vertex and Fragment stages independently
+            // and exclude TBDR vertex-to-fragment idle gaps. Fall back to 1 sample
+            // per query if a very large pool exceeds the device sample buffer limit.
+            Uint32 samplesPerQuery = 1;
             NSError *error = nil;
-            id<MTLCounterSampleBuffer> sampleBuffer =
-                [renderer->device newCounterSampleBufferWithDescriptor:desc error:&error];
+            id<MTLCounterSampleBuffer> sampleBuffer = nil;
+            if (capacity > 0 && capacity <= (SDL_MAX_UINT32 / 4u)) {
+                desc.sampleCount = (NSUInteger)capacity * 4u;
+                sampleBuffer = [renderer->device newCounterSampleBufferWithDescriptor:desc error:&error];
+                if (sampleBuffer != nil) {
+                    samplesPerQuery = 4;
+                }
+            }
+            if (sampleBuffer == nil) {
+                error = nil;
+                desc.sampleCount = capacity;
+                sampleBuffer = [renderer->device newCounterSampleBufferWithDescriptor:desc error:&error];
+            }
             if (sampleBuffer == nil) {
                 SDL_SetError("Failed to create Metal counter sample buffer: %s",
                     error ? error.localizedDescription.UTF8String : "unknown error");
@@ -5857,8 +6595,16 @@ static SDL_GPUTimestampQueryPool *METAL_CreateTimestampQueryPool(
             if (pool == NULL) {
                 return NULL;
             }
+            if (samplesPerQuery == 4) {
+                pool->slots = (MetalTimestampSlotMeta *)SDL_calloc(capacity, sizeof(MetalTimestampSlotMeta));
+                if (pool->slots == NULL) {
+                    SDL_free(pool);
+                    return NULL;
+                }
+            }
             pool->header.capacity = capacity;
             pool->sampleBuffer = sampleBuffer;
+            pool->samplesPerQuery = samplesPerQuery;
             return (SDL_GPUTimestampQueryPool *)pool;
         }
         SDL_SetError("GPU timestamp query pools require macOS 11.0+, iOS 14.0+, tvOS 14.0+, or visionOS");
@@ -5874,6 +6620,7 @@ static void METAL_ReleaseTimestampQueryPool(
     @autoreleasepool {
         MetalTimestampQueryPool *metalPool = (MetalTimestampQueryPool *)pool;
         metalPool->sampleBuffer = nil;
+        SDL_free(metalPool->slots);
         SDL_free(metalPool);
     }
 }
@@ -5884,11 +6631,16 @@ static void METAL_ResetTimestampQueryPool(
     Uint32 firstQuery,
     Uint32 queryCount)
 {
-    // Metal counter sample buffers overwrite slots directly without explicit resets.
+    // Metal counter sample buffers overwrite hardware slots directly, but we
+    // clear per-slot stage-sampling metadata so cancelled or reused ranges start clean.
     (void)commandBuffer;
-    (void)pool;
-    (void)firstQuery;
-    (void)queryCount;
+    MetalTimestampQueryPool *metalPool = (MetalTimestampQueryPool *)pool;
+    if (metalPool != NULL && metalPool->slots != NULL && firstQuery < metalPool->header.capacity) {
+        const Uint32 clampedCount = SDL_min(queryCount, metalPool->header.capacity - firstQuery);
+        if (clampedCount > 0) {
+            SDL_memset(&metalPool->slots[firstQuery], 0, (size_t)clampedCount * sizeof(MetalTimestampSlotMeta));
+        }
+    }
 }
 
 static void METAL_SetNextPassTimestamps(
@@ -5898,9 +6650,18 @@ static void METAL_SetNextPassTimestamps(
     Uint32 endQueryIndex)
 {
     MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+    if (pool == NULL) {
+        metalCommandBuffer->pendingTimestampPool = NULL;
+        metalCommandBuffer->pendingTimestampBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        metalCommandBuffer->pendingTimestampEnd = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        metalCommandBuffer->activeTimestampGroupPool = NULL;
+        metalCommandBuffer->activeTimestampGroupBegin = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+        metalCommandBuffer->activeTimestampGroupInteriorCount = 0;
+        return;
+    }
     metalCommandBuffer->pendingTimestampPool = (MetalTimestampQueryPool *)pool;
-    metalCommandBuffer->pendingTimestampBegin = (pool != NULL) ? beginQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
-    metalCommandBuffer->pendingTimestampEnd = (pool != NULL) ? endQueryIndex : SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+    metalCommandBuffer->pendingTimestampBegin = beginQueryIndex;
+    metalCommandBuffer->pendingTimestampEnd = endQueryIndex;
 }
 
 static void METAL_WriteTimestamp(
@@ -5919,9 +6680,16 @@ static void METAL_WriteTimestamp(
             return;
         }
         if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+            if (metalPool->slots != NULL && queryIndex < metalPool->header.capacity) {
+                metalPool->slots[queryIndex].kind = METAL_TS_SLOT_POINT;
+                metalPool->slots[queryIndex].partnerIndex = SDL_GPU_TIMESTAMP_DONT_SAMPLE;
+                metalPool->slots[queryIndex].interiorCount = 0;
+                metalPool->slots[queryIndex].passType = METAL_TS_PASS_ENCODER;
+            }
+            const NSUInteger sampleIndex = (NSUInteger)queryIndex * (NSUInteger)metalPool->samplesPerQuery;
             id<MTLBlitCommandEncoder> blit = [metalCommandBuffer->handle blitCommandEncoder];
             [blit sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)metalPool->sampleBuffer
-                           atSampleIndex:queryIndex
+                           atSampleIndex:sampleIndex
                              withBarrier:YES];
             [blit endEncoding];
         }
@@ -5942,20 +6710,15 @@ static bool METAL_GetTimestampQueryResultsNS(
         if (!renderer->supportsTimestampQueries || metalPool->sampleBuffer == nil) {
             return false;
         }
+        if (queryCount == 0) {
+            return true;
+        }
+        if (firstQuery >= metalPool->header.capacity || queryCount > metalPool->header.capacity - firstQuery) {
+            return false;
+        }
 
         if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
             id<MTLCounterSampleBuffer> sampleBuffer = (id<MTLCounterSampleBuffer>)metalPool->sampleBuffer;
-            NSData *data = [sampleBuffer resolveCounterRange:NSMakeRange(firstQuery, queryCount)];
-            if (data == nil || data.length < (NSUInteger)queryCount * sizeof(MTLCounterResultTimestamp)) {
-                return false;
-            }
-
-            const MTLCounterResultTimestamp *samples = (const MTLCounterResultTimestamp *)data.bytes;
-            for (Uint32 i = 0; i < queryCount; i += 1) {
-                if (samples[i].timestamp == MTLCounterErrorValue || samples[i].timestamp == 0) {
-                    return false;
-                }
-            }
 
             double scale = 1.0;
             if (!renderer->timestampIsNanoseconds) {
@@ -5968,14 +6731,177 @@ static bool METAL_GetTimestampQueryResultsNS(
                 }
             }
 
-            if (scale == 1.0) {
-                for (Uint32 i = 0; i < queryCount; i += 1) {
-                    outTimestampsNS[i] = samples[i].timestamp;
+            if (metalPool->samplesPerQuery != 4 || metalPool->slots == NULL) {
+                NSData *data = [sampleBuffer resolveCounterRange:NSMakeRange(firstQuery, queryCount)];
+                if (data == nil || data.length < (NSUInteger)queryCount * sizeof(MTLCounterResultTimestamp)) {
+                    return false;
                 }
-            } else {
+                const MTLCounterResultTimestamp *samples = (const MTLCounterResultTimestamp *)data.bytes;
                 for (Uint32 i = 0; i < queryCount; i += 1) {
-                    outTimestampsNS[i] = (Uint64)((double)samples[i].timestamp * scale);
+                    if (!METAL_INTERNAL_IsValidTimestamp(samples[i].timestamp)) {
+                        return false;
+                    }
                 }
+                for (Uint32 i = 0; i < queryCount; i += 1) {
+                    outTimestampsNS[i] = METAL_INTERNAL_ScaleTimestamp(samples[i].timestamp, scale);
+                }
+                return true;
+            }
+
+            const NSUInteger hwFirst = (NSUInteger)firstQuery * 4u;
+            const NSUInteger hwCount = (NSUInteger)queryCount * 4u;
+            NSData *data = [sampleBuffer resolveCounterRange:NSMakeRange(hwFirst, hwCount)];
+            if (data == nil || data.length < hwCount * sizeof(MTLCounterResultTimestamp)) {
+                return false;
+            }
+            const MTLCounterResultTimestamp *samples = (const MTLCounterResultTimestamp *)data.bytes;
+
+            for (Uint32 i = 0; i < queryCount; ) {
+                const Uint32 q = firstQuery + i;
+                const MetalTimestampSlotMeta *meta = &metalPool->slots[q];
+
+                // Fast path: adjacent single-pass pair (q, q+1).
+                if (meta->kind == METAL_TS_SLOT_SINGLE_BEGIN &&
+                    i + 1 < queryCount &&
+                    meta->partnerIndex == q + 1) {
+                    MetalTimestampInterval intervals[2];
+                    const Uint32 n = METAL_INTERNAL_ExtractPassIntervals(&samples[(size_t)i * 4u], meta->passType, intervals);
+                    if (n == 0) {
+                        return false;
+                    }
+                    Uint64 dur = 0;
+                    Uint64 anchorEnd = 0;
+                    METAL_INTERNAL_ComputeIntervalUnion(intervals, n, &dur, &anchorEnd);
+                    const Uint64 endNS = METAL_INTERNAL_ScaleTimestamp(anchorEnd, scale);
+                    const Uint64 durNS = METAL_INTERNAL_ScaleTimestamp(dur, scale);
+                    outTimestampsNS[i] = (endNS >= durNS) ? (endNS - durNS) : 0;
+                    outTimestampsNS[i + 1] = endNS;
+                    i += 2;
+                    continue;
+                }
+
+                // Fast path: adjacent multi-pass group pair (q, q+1).
+                if (meta->kind == METAL_TS_SLOT_GROUP_BEGIN &&
+                    i + 1 < queryCount &&
+                    meta->partnerIndex == q + 1) {
+                    const MetalTimestampSlotMeta *endMeta = &metalPool->slots[q + 1];
+                    MetalTimestampInterval firstIntervals[2];
+                    MetalTimestampInterval lastIntervals[2];
+                    const Uint32 nFirst = METAL_INTERNAL_ExtractPassIntervals(
+                        &samples[(size_t)i * 4u], meta->passType, firstIntervals);
+                    const Uint32 nLast = METAL_INTERNAL_ExtractPassIntervals(
+                        &samples[(size_t)(i + 1) * 4u], endMeta->passType, lastIntervals);
+                    if (nFirst == 0 || nLast == 0) {
+                        return false;
+                    }
+
+                    Uint64 dur = 0;
+                    Uint64 anchorEnd = 0;
+                    if (meta->interiorCount == 0) {
+                        // 2-pass group (e.g. GTAO trace + bilateral): exact active interval union.
+                        MetalTimestampInterval combined[4];
+                        Uint32 total = 0;
+                        for (Uint32 k = 0; k < nFirst; k += 1) {
+                            combined[total++] = firstIntervals[k];
+                        }
+                        for (Uint32 k = 0; k < nLast; k += 1) {
+                            combined[total++] = lastIntervals[k];
+                        }
+                        METAL_INTERNAL_ComputeIntervalUnion(combined, total, &dur, &anchorEnd);
+                    } else {
+                        // 3+ pass group (e.g. Bloom, SMAA, HiZ, RT denoise): slide Pass 1's early
+                        // vertex gap to Fragment start while preserving coalesced interior passes.
+                        const Uint64 startTs = METAL_INTERNAL_EffectiveGroupStart(firstIntervals, nFirst);
+                        anchorEnd = METAL_INTERNAL_EffectiveGroupEnd(lastIntervals, nLast);
+                        dur = (anchorEnd > startTs) ? (anchorEnd - startTs) : 0;
+                    }
+
+                    const Uint64 endNS = METAL_INTERNAL_ScaleTimestamp(anchorEnd, scale);
+                    const Uint64 durNS = METAL_INTERNAL_ScaleTimestamp(dur, scale);
+                    outTimestampsNS[i] = (endNS >= durNS) ? (endNS - durNS) : 0;
+                    outTimestampsNS[i + 1] = endNS;
+                    i += 2;
+                    continue;
+                }
+
+                // General / non-adjacent or standalone query slot handling.
+                if (meta->kind == METAL_TS_SLOT_SINGLE_BEGIN) {
+                    MetalTimestampInterval intervals[2];
+                    const Uint32 n = METAL_INTERNAL_ExtractPassIntervals(&samples[(size_t)i * 4u], meta->passType, intervals);
+                    if (n == 0) {
+                        return false;
+                    }
+                    Uint64 dur = 0;
+                    Uint64 anchorEnd = 0;
+                    METAL_INTERNAL_ComputeIntervalUnion(intervals, n, &dur, &anchorEnd);
+                    const Uint64 endNS = METAL_INTERNAL_ScaleTimestamp(anchorEnd, scale);
+                    const Uint64 durNS = METAL_INTERNAL_ScaleTimestamp(dur, scale);
+                    outTimestampsNS[i] = (endNS >= durNS) ? (endNS - durNS) : 0;
+                    i += 1;
+                    continue;
+                }
+
+                if (meta->kind == METAL_TS_SLOT_SINGLE_END) {
+                    const Uint32 partner = meta->partnerIndex;
+                    const MTLCounterResultTimestamp *partnerSamples = NULL;
+                    NSData *partnerData = nil;
+                    if (partner >= firstQuery && partner < firstQuery + queryCount) {
+                        partnerSamples = &samples[(size_t)(partner - firstQuery) * 4u];
+                    } else if (partner < metalPool->header.capacity) {
+                        partnerData = [sampleBuffer resolveCounterRange:NSMakeRange((NSUInteger)partner * 4u, 4u)];
+                        if (partnerData != nil && partnerData.length >= 4u * sizeof(MTLCounterResultTimestamp)) {
+                            partnerSamples = (const MTLCounterResultTimestamp *)partnerData.bytes;
+                        }
+                    }
+                    if (partnerSamples == NULL) {
+                        return false;
+                    }
+                    MetalTimestampInterval intervals[2];
+                    const Uint32 n = METAL_INTERNAL_ExtractPassIntervals(partnerSamples, meta->passType, intervals);
+                    if (n == 0) {
+                        return false;
+                    }
+                    Uint64 dur = 0;
+                    Uint64 anchorEnd = 0;
+                    METAL_INTERNAL_ComputeIntervalUnion(intervals, n, &dur, &anchorEnd);
+                    outTimestampsNS[i] = METAL_INTERNAL_ScaleTimestamp(anchorEnd, scale);
+                    i += 1;
+                    continue;
+                }
+
+                if (meta->kind == METAL_TS_SLOT_GROUP_BEGIN) {
+                    MetalTimestampInterval firstIntervals[2];
+                    const Uint32 nFirst = METAL_INTERNAL_ExtractPassIntervals(
+                        &samples[(size_t)i * 4u], meta->passType, firstIntervals);
+                    if (nFirst == 0) {
+                        return false;
+                    }
+                    const Uint64 startTs = METAL_INTERNAL_EffectiveGroupStart(firstIntervals, nFirst);
+                    outTimestampsNS[i] = METAL_INTERNAL_ScaleTimestamp(startTs, scale);
+                    i += 1;
+                    continue;
+                }
+
+                if (meta->kind == METAL_TS_SLOT_GROUP_END) {
+                    MetalTimestampInterval lastIntervals[2];
+                    const Uint32 nLast = METAL_INTERNAL_ExtractPassIntervals(
+                        &samples[(size_t)i * 4u], meta->passType, lastIntervals);
+                    if (nLast == 0) {
+                        return false;
+                    }
+                    const Uint64 endTs = METAL_INTERNAL_EffectiveGroupEnd(lastIntervals, nLast);
+                    outTimestampsNS[i] = METAL_INTERNAL_ScaleTimestamp(endTs, scale);
+                    i += 1;
+                    continue;
+                }
+
+                // Standalone point timestamp (METAL_WriteTimestamp) or raw slot.
+                const Uint64 ts = samples[(size_t)i * 4u].timestamp;
+                if (!METAL_INTERNAL_IsValidTimestamp(ts)) {
+                    return false;
+                }
+                outTimestampsNS[i] = METAL_INTERNAL_ScaleTimestamp(ts, scale);
+                i += 1;
             }
             return true;
         }
@@ -6442,6 +7368,23 @@ static bool METAL_INTERNAL_Submit(
             METAL_INTERNAL_ClearExternalPresents(metalCommandBuffer);
             SDL_UnlockMutex(renderer->submitLock);
             return false;
+        }
+
+        if (@available(macOS 10.15, iOS 10.3, tvOS 10.3, *)) {
+            if (renderer->lastSubmittedCommandBuffer != nil &&
+                renderer->lastSubmittedCommandBuffer.status == MTLCommandBufferStatusCompleted) {
+                const CFTimeInterval prevEnd = renderer->lastSubmittedCommandBuffer.GPUEndTime;
+                if (prevEnd > 0.0) {
+                    renderer->lastSubmittedGpuEnd = prevEnd;
+                }
+                renderer->lastSubmittedCommandBuffer = nil;
+            }
+            if (metalCommandBuffer->timingEnabled) {
+                metalCommandBuffer->fence->prevCommandBuffer = renderer->lastSubmittedCommandBuffer;
+                metalCommandBuffer->fence->prevGpuEnd = renderer->lastSubmittedGpuEnd;
+            }
+            renderer->lastSubmittedCommandBuffer = handle;
+            renderer->lastSubmittedGpuEnd = 0.0;
         }
 
         // Give the caller its own reference while submitLock is held, another
@@ -7811,6 +8754,7 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         renderer->submitLock = SDL_CreateMutex();
         renderer->acquireCommandBufferLock = SDL_CreateMutex();
         renderer->acquireUniformBufferLock = SDL_CreateMutex();
+        renderer->rtStagingBufferPoolLock = SDL_CreateMutex();
         renderer->disposeLock = SDL_CreateMutex();
         renderer->fenceLock = SDL_CreateMutex();
         renderer->windowLock = SDL_CreateMutex();
