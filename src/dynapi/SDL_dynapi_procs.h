@@ -1409,3 +1409,4 @@ SDL_DYNAPI_PROC(void,SDL_BindGPUComputeAccelerationStructures,(SDL_GPUComputePas
 SDL_DYNAPI_PROC(bool,SDL_TryBuildGPUAccelerationStructure,(SDL_GPUAccelerationStructurePass *a,const SDL_GPUAccelerationStructureBuildInfo *b,SDL_GPUAccelerationStructure *c,SDL_GPUAccelerationStructure *d,SDL_GPUBuffer *e,Uint64 f),(a,b,c,d,e,f),return)
 SDL_DYNAPI_PROC(Uint32,SDL_GetGPUTextureBackingCount,(SDL_GPUTexture *a),(a),return)
 SDL_DYNAPI_PROC(Uint32,SDL_GetGPUTextureTransientBackingCount,(SDL_GPUTexture *a),(a),return)
+SDL_DYNAPI_PROC(SDL_GPUSwapchainTransform,SDL_GetGPUSwapchainTransform,(SDL_GPUDevice *a,SDL_Window *b),(a,b),return)

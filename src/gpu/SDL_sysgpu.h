@@ -1264,6 +1264,10 @@ struct SDL_GPUDevice
         SDL_GPURenderer *driverData,
         SDL_Window *window);
 
+    SDL_GPUSwapchainTransform (*GetSwapchainTransform)(
+        SDL_GPURenderer *driverData,
+        SDL_Window *window);
+
     SDL_GPUCommandBuffer *(*AcquireCommandBuffer)(
         SDL_GPURenderer *driverData);
 
@@ -1615,6 +1619,7 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(SetSwapchainParameters, name)        \
     ASSIGN_DRIVER_FUNC(SetAllowedFramesInFlight, name)      \
     ASSIGN_DRIVER_FUNC(GetSwapchainTextureFormat, name)     \
+    ASSIGN_DRIVER_FUNC(GetSwapchainTransform, name)         \
     ASSIGN_DRIVER_FUNC(AcquireCommandBuffer, name)          \
     ASSIGN_DRIVER_FUNC(AcquireSwapchainTexture, name)       \
     ASSIGN_DRIVER_FUNC(WaitForSwapchain, name)              \

@@ -1374,3 +1374,4 @@ _SDL_BindGPUComputeAccelerationStructures
 _SDL_TryBuildGPUAccelerationStructure
 _SDL_GetGPUTextureBackingCount
 _SDL_GetGPUTextureTransientBackingCount
+_SDL_GetGPUSwapchainTransform

@@ -3520,6 +3520,7 @@ static void WEBGPU_ReleaseSampler(SDL_GPURenderer *device, SDL_GPUSampler *sampl
 // forward decl
 static bool WEBGPU_SupportsSwapchainComposition(SDL_GPURenderer *driverData, SDL_Window *window, SDL_GPUSwapchainComposition swapchainComposition);
 static SDL_GPUTextureFormat WEBGPU_GetSwapchainTextureFormat(SDL_GPURenderer *device, SDL_Window *window);
+static SDL_GPUSwapchainTransform WEBGPU_GetSwapchainTransform(SDL_GPURenderer *device, SDL_Window *window);
 
 static WGPUSurfaceConfiguration WEBGPU_INTERNAL_GetSurfaceConfigurationForWindow(WebGPURenderer *renderer, WebGPUWindowData *windowData)
 {
@@ -5923,6 +5924,17 @@ static SDL_GPUTextureFormat WEBGPU_GetSwapchainTextureFormat(SDL_GPURenderer *de
         SDL_SetError("Window pointer is NULL!");
         return SDL_GPU_TEXTUREFORMAT_INVALID;
     }
+}
+
+static SDL_GPUSwapchainTransform WEBGPU_GetSwapchainTransform(SDL_GPURenderer *device, SDL_Window *window)
+{
+    WebGPUWindowData *windowData = SDL_GetPointerProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA, NULL);
+
+    (void)device;
+    if (windowData == NULL) {
+        SDL_SetError("Cannot get swapchain transform, window has not been claimed!");
+    }
+    return SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY;
 }
 
 static bool WEBGPU_SupportsSwapchainComposition(SDL_GPURenderer *driverData, SDL_Window *window, SDL_GPUSwapchainComposition swapchainComposition)

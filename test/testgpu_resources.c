@@ -58,6 +58,94 @@ typedef struct VulkanMemoryUsedRegion
 } VulkanMemoryUsedRegion;
 
 #include "../src/gpu/vulkan/sdl_vulkan_mapped_memory.h"
+#include "../src/gpu/vulkan/sdl_vulkan_swapchain_transform.h"
+
+static bool TestSwapchainPreTransform(void)
+{
+    VkSurfaceCapabilitiesKHR caps;
+    VulkanSwapchainTransformSelection sel;
+
+    SDL_zero(caps);
+    caps.minImageExtent.width = 1;
+    caps.minImageExtent.height = 1;
+    caps.maxImageExtent.width = 16384;
+    caps.maxImageExtent.height = 16384;
+    caps.currentExtent.width = 2400;
+    caps.currentExtent.height = 1080;
+    caps.supportedTransforms =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR |
+        VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+        VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR |
+        VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    caps.currentTransform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+
+    /* Android default (opt-in disabled): preserves IDENTITY and unswapped extent, ignores SUBOPTIMAL. */
+    sel = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(&caps, 2400, 1080, false, false, true);
+    CHECK(sel.preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
+    CHECK(sel.sdlTransform == SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+    CHECK(sel.imageExtent.width == 2400 && sel.imageExtent.height == 1080);
+    CHECK(!sel.matchedCurrentTransform);
+    CHECK(!VULKAN_INTERNAL_ShouldRecreateOnSuboptimal(true, false, sel.matchedCurrentTransform));
+
+    /* Android opted-in LandscapeLeft (ROTATE_90): swaps imageExtent to native portrait panel 1080x2400. */
+    sel = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(&caps, 2400, 1080, true, false, true);
+    CHECK(sel.preTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR);
+    CHECK(sel.sdlTransform == SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_90);
+    CHECK(sel.imageExtent.width == 1080 && sel.imageExtent.height == 2400);
+    CHECK(sel.matchedCurrentTransform);
+    CHECK(VULKAN_INTERNAL_ShouldRecreateOnSuboptimal(true, true, sel.matchedCurrentTransform));
+
+    /* Orientation flip to LandscapeRight (ROTATE_270): swaps imageExtent and keeps suboptimal recreation active. */
+    caps.currentTransform = VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    sel = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(&caps, 2400, 1080, true, false, true);
+    CHECK(sel.preTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+    CHECK(sel.sdlTransform == SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_270);
+    CHECK(sel.imageExtent.width == 1080 && sel.imageExtent.height == 2400);
+    CHECK(sel.matchedCurrentTransform);
+    CHECK(VULKAN_INTERNAL_ShouldRecreateOnSuboptimal(true, true, sel.matchedCurrentTransform));
+
+    /* ROTATE_180 preserves unswapped dimensions. */
+    caps.currentTransform = VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR;
+    caps.currentExtent.width = 1080;
+    caps.currentExtent.height = 2400;
+    sel = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(&caps, 1080, 2400, true, false, true);
+    CHECK(sel.preTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR);
+    CHECK(sel.sdlTransform == SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_180);
+    CHECK(sel.imageExtent.width == 1080 && sel.imageExtent.height == 2400);
+    CHECK(sel.matchedCurrentTransform);
+
+    /* Fresh currentExtent overrides stale cached portrait dimensions during rotation race. */
+    caps.currentTransform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+    caps.currentExtent.width = 2400;
+    caps.currentExtent.height = 1080;
+    sel = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(&caps, 1080, 2400, true, false, true);
+    CHECK(sel.imageExtent.width == 1080 && sel.imageExtent.height == 2400);
+
+    /* Special undefined currentExtent falls back to cached window size and clamps to [min, max]. */
+    caps.currentExtent.width = 0xFFFFFFFFu;
+    caps.currentExtent.height = 0xFFFFFFFFu;
+    caps.maxImageExtent.width = 1000;
+    caps.maxImageExtent.height = 2000;
+    sel = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(&caps, 2400, 1080, true, false, true);
+    CHECK(sel.imageExtent.width == 1000 && sel.imageExtent.height == 2000);
+
+    /* Unsupported mirror transform falls back to IDENTITY without triggering Android SUBOPTIMAL loops. */
+    caps.maxImageExtent.width = 16384;
+    caps.maxImageExtent.height = 16384;
+    caps.currentExtent.width = 2400;
+    caps.currentExtent.height = 1080;
+    caps.currentTransform = VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR;
+    sel = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(&caps, 2400, 1080, true, false, true);
+    CHECK(sel.preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
+    CHECK(sel.sdlTransform == SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+    CHECK(sel.imageExtent.width == 2400 && sel.imageExtent.height == 1080);
+    CHECK(!sel.matchedCurrentTransform);
+    CHECK(!VULKAN_INTERNAL_ShouldRecreateOnSuboptimal(true, true, sel.matchedCurrentTransform));
+
+    /* Non-Android always recreates on SUBOPTIMAL. */
+    CHECK(VULKAN_INTERNAL_ShouldRecreateOnSuboptimal(false, false, false));
+    return true;
+}
 
 static bool TestMappedMemory(void)
 {
@@ -155,6 +243,31 @@ static bool TestTextureBackings(void)
     return true;
 }
 
+static SDL_GPUSwapchainTransform ReturnRotate90(
+    SDL_GPURenderer *driverData,
+    SDL_Window *window)
+{
+    (void)driverData;
+    (void)window;
+    return SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_90;
+}
+
+static bool TestSwapchainTransformAPI(void)
+{
+    SDL_GPUDevice device;
+    int dummyWindow = 0;
+    SDL_Window *window = (SDL_Window *)&dummyWindow;
+
+    SDL_zero(device);
+    CHECK(SDL_GetGPUSwapchainTransform(NULL, window) == SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+    CHECK(SDL_GetGPUSwapchainTransform(&device, NULL) == SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+    CHECK(SDL_GetGPUSwapchainTransform(&device, window) == SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+
+    device.GetSwapchainTransform = ReturnRotate90;
+    CHECK(SDL_GetGPUSwapchainTransform(&device, window) == SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_90);
+    return true;
+}
+
 static int recorded;
 static bool failBuild;
 
@@ -232,9 +345,9 @@ int main(int argc, char **argv)
     (void)argv;
 
 #ifdef SDL_GPU_VULKAN
-    if (!TestMappedMemory()) {
+    if (!TestMappedMemory() || !TestSwapchainPreTransform()) {
         return 1;
     }
 #endif
-    return TestResourceTableLifetimes() && TestTextureBackings() && TestRecording() ? 0 : 1;
+    return TestResourceTableLifetimes() && TestTextureBackings() && TestSwapchainTransformAPI() && TestRecording() ? 0 : 1;
 }

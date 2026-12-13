@@ -41,6 +41,7 @@
 #include "../SDL_sysgpu.h"
 #include "../af_sdl_multiview.h"
 #include "../af_sdl_foveation.h"
+#include "sdl_vulkan_swapchain_transform.h"
 #include "../../events/SDL_windowevents_c.h"
 
 // Global Vulkan Loader Entry Points
@@ -781,6 +782,9 @@ typedef struct WindowData
     int refcount;
     SDL_GPUSwapchainComposition swapchainComposition;
     SDL_GPUPresentMode presentMode;
+    SDL_GPUSwapchainTransform swapchainTransform;
+    bool allowPreTransform;
+    bool preTransformMatchedSurface;
     bool needsSwapchainRecreate;
     bool needsSurfaceRecreate;
     Uint32 swapchainCreateWidth;
@@ -5963,18 +5967,32 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
 
     Uint32 requestedImageCount = renderer->allowedFramesInFlight;
 
+    bool allowPreTransform = SDL_GetBooleanProperty(
+        SDL_GetWindowProperties(windowData->window),
+        SDL_PROP_GPU_SWAPCHAIN_ALLOW_PRETRANSFORM_BOOLEAN,
+        false);
 #ifdef SDL_PLATFORM_APPLE
-    windowData->width = swapchainSupportDetails.capabilities.currentExtent.width;
-    windowData->height = swapchainSupportDetails.capabilities.currentExtent.height;
+    const bool isApple = true;
 #else
-    windowData->width = SDL_clamp(
-        windowData->swapchainCreateWidth,
-        swapchainSupportDetails.capabilities.minImageExtent.width,
-        swapchainSupportDetails.capabilities.maxImageExtent.width);
-    windowData->height = SDL_clamp(windowData->swapchainCreateHeight,
-        swapchainSupportDetails.capabilities.minImageExtent.height,
-        swapchainSupportDetails.capabilities.maxImageExtent.height);
+    const bool isApple = false;
 #endif
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_OPENHARMONY)
+    const bool isAndroidOrOpenHarmony = true;
+#else
+    const bool isAndroidOrOpenHarmony = false;
+#endif
+    VulkanSwapchainTransformSelection transformSelection = VULKAN_INTERNAL_SelectSwapchainTransformAndExtent(
+        &swapchainSupportDetails.capabilities,
+        windowData->swapchainCreateWidth,
+        windowData->swapchainCreateHeight,
+        allowPreTransform,
+        isApple,
+        isAndroidOrOpenHarmony);
+    windowData->allowPreTransform = allowPreTransform;
+    windowData->swapchainTransform = transformSelection.sdlTransform;
+    windowData->preTransformMatchedSurface = transformSelection.matchedCurrentTransform;
+    windowData->width = transformSelection.imageExtent.width;
+    windowData->height = transformSelection.imageExtent.height;
 
     if (swapchainSupportDetails.capabilities.maxImageCount > 0 &&
         requestedImageCount > swapchainSupportDetails.capabilities.maxImageCount) {
@@ -6030,11 +6048,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
     swapchainCreateInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swapchainCreateInfo.queueFamilyIndexCount = 0;
     swapchainCreateInfo.pQueueFamilyIndices = NULL;
-#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_OPENHARMONY)
-    swapchainCreateInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-#else
-    swapchainCreateInfo.preTransform = swapchainSupportDetails.capabilities.currentTransform;
-#endif
+    swapchainCreateInfo.preTransform = transformSelection.preTransform;
     swapchainCreateInfo.compositeAlpha = compositeAlphaFlag;
     swapchainCreateInfo.presentMode = SDLToVK_PresentMode[windowData->presentMode];
     swapchainCreateInfo.clipped = VK_TRUE;
@@ -14666,6 +14680,13 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
         return true;
     }
 
+    if (SDL_GetBooleanProperty(
+            SDL_GetWindowProperties(window),
+            SDL_PROP_GPU_SWAPCHAIN_ALLOW_PRETRANSFORM_BOOLEAN,
+            false) != windowData->allowPreTransform) {
+        windowData->needsSwapchainRecreate = true;
+    }
+
     if (windowData->needsSurfaceRecreate) {
         SDL_VideoDevice *videoDevice = SDL_GetVideoDevice();
         SDL_assert(videoDevice);
@@ -14743,6 +14764,17 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
             &swapchainImageIndex);
 
         if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR) {
+            if (acquireResult == VK_SUBOPTIMAL_KHR &&
+                VULKAN_INTERNAL_ShouldRecreateOnSuboptimal(
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_OPENHARMONY)
+                    true,
+#else
+                    false,
+#endif
+                    windowData->allowPreTransform,
+                    windowData->preTransformMatchedSurface)) {
+                windowData->needsSwapchainRecreate = true;
+            }
             break;  // we got the next image!
         }
 
@@ -14892,6 +14924,20 @@ static SDL_GPUTextureFormat VULKAN_GetSwapchainTextureFormat(
     return SwapchainCompositionToSDLFormat(
         windowData->swapchainComposition,
         windowData->usingFallbackFormat);
+}
+
+static SDL_GPUSwapchainTransform VULKAN_GetSwapchainTransform(
+    SDL_GPURenderer *driverData,
+    SDL_Window *window)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    WindowData *windowData = VULKAN_INTERNAL_FetchWindowData(window);
+
+    if (windowData == NULL) {
+        SET_STRING_ERROR_AND_RETURN("Cannot get swapchain transform, window has not been claimed!", SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+    }
+
+    return windowData->swapchainTransform;
 }
 
 static bool VULKAN_SetSwapchainParameters(
@@ -15646,12 +15692,19 @@ static bool VULKAN_INTERNAL_Submit(
             presentData->windowData->inFlightFences[presentData->windowData->frameCounter] = (SDL_GPUFence *)vulkanCommandBuffer->inFlightFence;
             (void)SDL_AtomicIncRef(&vulkanCommandBuffer->inFlightFence->referenceCount);
 
-// On the Android platform, VK_SUBOPTIMAL_KHR is returned whenever the device is rotated. We'll just ignore this for now.
-#ifndef SDL_PLATFORM_ANDROID
-            if (presentResult == VK_SUBOPTIMAL_KHR) {
+            // On Android/OpenHarmony without pre-transform opt-in, VK_SUBOPTIMAL_KHR is returned
+            // whenever the device is rotated; only recreate when pre-transform is active and matched.
+            if (presentResult == VK_SUBOPTIMAL_KHR &&
+                VULKAN_INTERNAL_ShouldRecreateOnSuboptimal(
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_OPENHARMONY)
+                    true,
+#else
+                    false,
+#endif
+                    presentData->windowData->allowPreTransform,
+                    presentData->windowData->preTransformMatchedSurface)) {
                 presentData->windowData->needsSwapchainRecreate = true;
             }
-#endif
             if (presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
                 presentData->windowData->needsSwapchainRecreate = true;
             }

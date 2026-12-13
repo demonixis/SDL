@@ -4862,6 +4862,26 @@ SDL_GPUTextureFormat SDL_GetGPUSwapchainTextureFormat(
         window);
 }
 
+SDL_GPUSwapchainTransform SDL_GetGPUSwapchainTransform(
+    SDL_GPUDevice *device,
+    SDL_Window *window)
+{
+    CHECK_DEVICE_MAGIC(device, SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+
+    CHECK_PARAM(window == NULL) {
+        SDL_InvalidParamError("window");
+        return SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY;
+    }
+
+    if (device->GetSwapchainTransform == NULL) {
+        return SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY;
+    }
+
+    return device->GetSwapchainTransform(
+        device->driverData,
+        window);
+}
+
 bool SDL_AcquireGPUSwapchainTexture(
     SDL_GPUCommandBuffer *command_buffer,
     SDL_Window *window,

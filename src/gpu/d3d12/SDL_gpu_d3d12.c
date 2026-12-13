@@ -9163,6 +9163,20 @@ static SDL_GPUTextureFormat D3D12_GetSwapchainTextureFormat(
     return windowData->textureContainers[windowData->frameCounter].header.info.format;
 }
 
+static SDL_GPUSwapchainTransform D3D12_GetSwapchainTransform(
+    SDL_GPURenderer *driverData,
+    SDL_Window *window)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12WindowData *windowData = D3D12_INTERNAL_FetchWindowData(window);
+
+    if (windowData == NULL) {
+        SET_STRING_ERROR_AND_RETURN("Cannot get swapchain transform, window has not been claimed!", SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY);
+    }
+
+    return SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY;
+}
+
 static D3D12Fence *D3D12_INTERNAL_AcquireFence(
     D3D12Renderer *renderer)
 {

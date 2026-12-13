@@ -1767,6 +1767,40 @@ typedef enum SDL_GPUSwapchainComposition
     SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084
 } SDL_GPUSwapchainComposition;
 
+/**
+ * Specifies the surface pre-transform currently active on a claimed window's
+ * swapchain.
+ *
+ * When a window opts into pre-transform via the boolean window property
+ * `SDL_PROP_GPU_SWAPCHAIN_ALLOW_PRETRANSFORM_BOOLEAN` (set on
+ * `SDL_GetWindowProperties(window)` before claiming the window or before
+ * calling SDL_SetGPUSwapchainParameters()), Vulkan backends may create the
+ * swapchain in the display's native hardware orientation instead of forcing
+ * compositor rotation.
+ *
+ * In that case, SDL_AcquireGPUSwapchainTexture() and
+ * SDL_WaitAndAcquireGPUSwapchainTexture() report the physical swapchain
+ * texture dimensions (swapped relative to logical window dimensions for
+ * 90-degree and 270-degree transforms), and the application should rotate
+ * its presentation pass according to the returned transform.
+ *
+ * Backends that do not expose swapchain pre-transform (Metal, Direct3D 12,
+ * WebGPU) and windows without `SDL_PROP_GPU_SWAPCHAIN_ALLOW_PRETRANSFORM_BOOLEAN`
+ * always report `SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY`.
+ *
+ * \since This enum is available since SDL 3.2.0.
+ *
+ * \sa SDL_GetGPUSwapchainTransform
+ * \sa SDL_SetGPUSwapchainParameters
+ */
+typedef enum SDL_GPUSwapchainTransform
+{
+    SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY,   /**< No rotation (0 degrees). */
+    SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_90,  /**< 90-degree clockwise surface transform. */
+    SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_180, /**< 180-degree surface transform. */
+    SDL_GPU_SWAPCHAINTRANSFORM_ROTATE_270  /**< 270-degree clockwise surface transform. */
+} SDL_GPUSwapchainTransform;
+
 /* Structures */
 
 /**
@@ -6093,6 +6127,42 @@ extern SDL_DECLSPEC bool SDLCALL SDL_SetGPUAllowedFramesInFlight(
  * \since This function is available since SDL 3.2.0.
  */
 extern SDL_DECLSPEC SDL_GPUTextureFormat SDLCALL SDL_GetGPUSwapchainTextureFormat(
+    SDL_GPUDevice *device,
+    SDL_Window *window);
+
+#define SDL_GPU_HAS_SWAPCHAIN_PRETRANSFORM 1
+#define SDL_PROP_GPU_SWAPCHAIN_ALLOW_PRETRANSFORM_BOOLEAN "SDL.gpu.swapchain.allow_pretransform"
+
+/**
+ * Obtains the active surface pre-transform of the swapchain for the given
+ * window.
+ *
+ * To opt into hardware pre-transform on Vulkan surfaces (such as rotated
+ * Android displays), set the boolean property
+ * `SDL_PROP_GPU_SWAPCHAIN_ALLOW_PRETRANSFORM_BOOLEAN` to true on
+ * `SDL_GetWindowProperties(window)` before calling
+ * SDL_ClaimWindowForGPUDevice() or SDL_SetGPUSwapchainParameters().
+ *
+ * When pre-transform is not enabled or not used by the backend (Metal,
+ * Direct3D 12, WebGPU), this returns `SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY`.
+ *
+ * Because device orientation changes can recreate the swapchain during
+ * SDL_AcquireGPUSwapchainTexture() or SDL_WaitAndAcquireGPUSwapchainTexture(),
+ * query this function after acquiring the swapchain texture for the frame.
+ *
+ * \param device a GPU context.
+ * \param window an SDL_Window that has been claimed.
+ * \returns the active swapchain pre-transform, or
+ *          SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY on error or when pre-transform
+ *          is disabled or unsupported.
+ *
+ * \since This function is available since SDL 3.2.0.
+ *
+ * \sa SDL_AcquireGPUSwapchainTexture
+ * \sa SDL_WaitAndAcquireGPUSwapchainTexture
+ * \sa SDL_SetGPUSwapchainParameters
+ */
+extern SDL_DECLSPEC SDL_GPUSwapchainTransform SDLCALL SDL_GetGPUSwapchainTransform(
     SDL_GPUDevice *device,
     SDL_Window *window);
 
