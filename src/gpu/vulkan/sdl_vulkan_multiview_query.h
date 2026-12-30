@@ -1,4 +1,4 @@
-// Included after SDL_stdinc.h and the Vulkan declarations with VK_ENABLE_BETA_EXTENSIONS.
+// Included after SDL_stdinc.h and the Vulkan declarations.
 typedef struct AF_VulkanStereoSupport
 {
     Uint32 maxViews;
@@ -7,7 +7,7 @@ typedef struct AF_VulkanStereoSupport
 
 static AF_VulkanStereoSupport AF_QueryStereoSupport(
     PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance, VkPhysicalDevice physicalDevice,
-    bool core, bool khrMultiview, bool khrProperties2, bool portabilitySubset)
+    bool core, bool khrMultiview, bool khrProperties2)
 {
     AF_VulkanStereoSupport support = { 0, false };
     if (!core && !(khrMultiview && khrProperties2)) {
@@ -24,12 +24,6 @@ static AF_VulkanStereoSupport AF_QueryStereoSupport(
     VkPhysicalDeviceMultiviewFeatures multiview;
     SDL_zero(multiview);
     multiview.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
-    VkPhysicalDevicePortabilitySubsetFeaturesKHR portability;
-    SDL_zero(portability);
-    if (portabilitySubset) {
-        portability.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR;
-        multiview.pNext = &portability;
-    }
     VkPhysicalDeviceFeatures2 features;
     SDL_zero(features);
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -48,7 +42,7 @@ static AF_VulkanStereoSupport AF_QueryStereoSupport(
     getProperties(physicalDevice, &properties);
     if (limits.maxMultiviewViewCount >= 2) {
         support.maxViews = SDL_min(limits.maxMultiviewViewCount, 32u);
-        support.multisample = (!portabilitySubset || portability.multisampleArrayImage);
+        support.multisample = true;
     }
     return support;
 }

@@ -177,6 +177,7 @@ struct SDL_VideoDisplay
     SDL_DisplayMode *fullscreen_modes;
     SDL_DisplayMode desktop_mode;
     const SDL_DisplayMode *current_mode;
+    SDL_DisplayMode reported_mode;
     SDL_DisplayOrientation natural_orientation;
     SDL_DisplayOrientation current_orientation;
     float content_scale;
@@ -202,7 +203,8 @@ typedef enum
     VIDEO_DEVICE_CAPS_FULLSCREEN_ONLY = 0x08,
     VIDEO_DEVICE_CAPS_SENDS_DISPLAY_CHANGES = 0x10,
     VIDEO_DEVICE_CAPS_SENDS_HDR_CHANGES = 0x20,
-    VIDEO_DEVICE_CAPS_SLOW_FRAMEBUFFER = 0x40
+    VIDEO_DEVICE_CAPS_SLOW_FRAMEBUFFER = 0x40,
+    VIDEO_DEVICE_CAPS_WINDOWS_CANT_LOSE_FOCUS = 0x80
 } DeviceCaps;
 
 // Fullscreen operations
@@ -350,6 +352,7 @@ struct SDL_VideoDevice
     bool (*GL_SetSwapInterval)(SDL_VideoDevice *_this, int interval);
     bool (*GL_GetSwapInterval)(SDL_VideoDevice *_this, int *interval);
     bool (*GL_SwapWindow)(SDL_VideoDevice *_this, SDL_Window *window);
+    bool (*GL_GetDrawableSize)(SDL_VideoDevice *_this, SDL_Window *window, int *w, int *h);
     bool (*GL_DestroyContext)(SDL_VideoDevice *_this, SDL_GLContext context);
     void (*GL_SetDefaultProfileConfig)(SDL_VideoDevice *_this);
 
@@ -569,7 +572,6 @@ extern VideoBootStrap VIVANTE_bootstrap;
 extern VideoBootStrap Emscripten_bootstrap;
 extern VideoBootStrap OFFSCREEN_bootstrap;
 extern VideoBootStrap QNX_bootstrap;
-extern VideoBootStrap OPENVR_bootstrap;
 extern VideoBootStrap DOSVESA_bootstrap;
 
 extern bool SDL_UninitializedVideo(void);
@@ -598,6 +600,7 @@ extern int SDL_GetMessageBoxCount(void);
 extern void SDL_SetWindowHDRProperties(SDL_Window *window, const SDL_HDROutputProperties *HDR, bool send_event);
 extern void SDL_SetWindowSafeAreaInsets(SDL_Window *window, int left, int right, int top, int bottom);
 
+extern bool SDL_GL_GetDrawableSizeInPixels(SDL_Window *window, int *w, int *h);
 extern void SDL_GL_DeduceMaxSupportedESProfile(int *major, int *minor);
 
 extern bool SDL_RecreateWindow(SDL_Window *window, SDL_WindowFlags flags);
@@ -620,6 +623,7 @@ extern void SDL_StartWindowLiveResize(SDL_Window *window);
 extern void SDL_StopWindowLiveResize(SDL_Window *window);
 extern bool SDL_IsWindowLiveResizing(SDL_Window *window);
 extern void SDL_OnWindowLiveResizeUpdate(SDL_Window *window);
+extern void SDL_OnWindowLiveResizeTimer(SDL_Window *window);
 extern void SDL_OnWindowMinimized(SDL_Window *window);
 extern void SDL_OnWindowMaximized(SDL_Window *window);
 extern void SDL_OnWindowRestored(SDL_Window *window);
@@ -634,6 +638,7 @@ extern bool SDL_UpdateFullscreenMode(SDL_Window *window, SDL_FullscreenOp fullsc
 extern SDL_Window *SDL_GetToplevelForKeyboardFocus(void);
 
 extern bool SDL_ShouldAllowTopmost(void);
+extern bool SDL_WindowsCantLoseFocus(void);
 
 extern void SDL_ToggleDragAndDropSupport(void);
 
