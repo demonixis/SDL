@@ -384,6 +384,11 @@ BOOL WIN_IsWindows10OrGreater(void)
     CHECKWINVER(TRUE, IsWindowsVersionOrGreater(HIBYTE(_WIN32_WINNT_WIN10), LOBYTE(_WIN32_WINNT_WIN10), 0));
 }
 
+BOOL WIN_IsWindows10Version1607OrGreater(void)
+{
+    return IsWindowsBuildVersionAtLeast(14393);
+}
+
 BOOL WIN_IsWindows11OrGreater(void)
 {
     return IsWindowsBuildVersionAtLeast(22000);
@@ -803,5 +808,40 @@ bool WIN_HasBrokenEZFRD64DLL(void)
     }
     return has_broken_EZFRD64_DLL;
 }
+
+#if defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES)
+
+bool WIN_SystemGuideButtonAvailable(void)
+{
+    // The system reserves the Xbox Nexus button
+    return false;
+}
+
+#else
+
+bool WIN_SystemGuideButtonAvailable(void)
+{
+    bool available;
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD type;
+        DWORD value = 0;
+        DWORD size = sizeof(value);
+        if (RegQueryValueExW(hKey, L"UseNexusForGameBarEnabled", NULL, &type, (LPBYTE)&value, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && value == 0) {
+            available = true;
+        } else {
+            // UseNexusForGameBarEnabled defaults to true
+            available = false;
+        }
+        RegCloseKey(hKey);
+    } else {
+        // The Xbox Game Bar isn't installed
+        available = true;
+    }
+    return available;
+}
+
+#endif // SDL_PLATFORM_XBOXONE || SDL_PLATFORM_XBOXSERIES
 
 #endif // defined(SDL_PLATFORM_WINDOWS)
