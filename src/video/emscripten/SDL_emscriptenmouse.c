@@ -71,7 +71,7 @@ EM_JS_DEPS(sdlmouse, "$stringToUTF8,$UTF8ToString");
 
 static SDL_Cursor *Emscripten_CreateCursor(SDL_Surface *surface, int hot_x, int hot_y)
 {
-    const char *cursor_url = NULL;
+    char *cursor_url;
     SDL_Surface *conv_surf;
 
     conv_surf = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
@@ -81,12 +81,12 @@ static SDL_Cursor *Emscripten_CreateCursor(SDL_Surface *surface, int hot_x, int 
     }
 
     /* *INDENT-OFF* */ // clang-format off
-    cursor_url = (const char *)MAIN_THREAD_EM_ASM_PTR({
+    cursor_url = (char *)MAIN_THREAD_EM_ASM_PTR({
         var w = $0;
         var h = $1;
         var hot_x = $2;
         var hot_y = $3;
-        var pixels = $4;
+        var SDL3 = Module['SDL3'];
 
         var canvas = document.createElement("canvas");
         canvas.width = w;
@@ -96,7 +96,7 @@ static SDL_Cursor *Emscripten_CreateCursor(SDL_Surface *surface, int hot_x, int 
 
         var image = ctx.createImageData(w, h);
         var data = image.data;
-        var src = pixels / 4;
+        var src = SDL3.CPtrToHeap32Index($4);
 
         var data32 = new Int32Array(data.buffer);
         data32.set(HEAP32.subarray(src, src + data32.length));
@@ -106,8 +106,11 @@ static SDL_Cursor *Emscripten_CreateCursor(SDL_Surface *surface, int hot_x, int 
             ? "url(" + canvas.toDataURL() + "), auto"
             : "url(" + canvas.toDataURL() + ") " + hot_x + " " + hot_y + ", auto";
 
-        var urlBuf = _SDL_malloc(url.length + 1);
-        stringToUTF8(url, urlBuf, url.length + 1);
+        // Wasm64 exports take size_t as BigInt, but JS heap offsets are Numbers.
+        var urlBuf = Number(_SDL_malloc(SDL3.JSVarToCPtr(url.length + 1)));
+        if (urlBuf) {
+            stringToUTF8(url, urlBuf, url.length + 1);
+        }
 
         return urlBuf;
     }, surface->w, surface->h, hot_x, hot_y, conv_surf->pixels);
@@ -115,7 +118,16 @@ static SDL_Cursor *Emscripten_CreateCursor(SDL_Surface *surface, int hot_x, int 
 
     SDL_DestroySurface(conv_surf);
 
-    return Emscripten_CreateCursorFromString(cursor_url, true);
+    if (!cursor_url) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+
+    SDL_Cursor *cursor = Emscripten_CreateCursorFromString(cursor_url, true);
+    if (!cursor) {
+        SDL_free(cursor_url);
+    }
+    return cursor;
 }
 
 static SDL_Cursor *Emscripten_CreateSystemCursor(SDL_SystemCursor id)
