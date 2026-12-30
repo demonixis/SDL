@@ -5,8 +5,7 @@ static void AF_QueryMultiview(VulkanRenderer *renderer, bool core)
 {
     AF_VulkanStereoSupport support = AF_QueryStereoSupport(
         vkGetInstanceProcAddr, renderer->instance, renderer->physicalDevice, core,
-        renderer->supports.KHR_multiview, renderer->supportsPhysicalDeviceProperties2,
-        renderer->supports.KHR_portability_subset);
+        renderer->supports.KHR_multiview, renderer->supportsPhysicalDeviceProperties2);
     renderer->maxMultiviewViews = support.maxViews;
     renderer->supportsMultiview = support.maxViews >= 2;
     renderer->supportsMultiviewMSAA = support.multisample;
