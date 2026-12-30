@@ -230,6 +230,7 @@ struct SDL_WindowData
         int hint;
         int purpose;
         bool active;
+        bool enable_panel;
     } text_input_props;
 
     SDL_Rect explicit_geometry;
@@ -237,11 +238,10 @@ struct SDL_WindowData
     int pending_state_deadline_count;
     Uint64 last_focus_event_time_ns;
     Uint64 last_resize_event_time_ns;
-    int icc_fd;
+    void *icc_data;
     Uint32 icc_size;
     bool floating;
     bool suspended;
-    bool resizing;
     bool active;
     bool pending_state_commit;
     bool limits_changed;
@@ -251,7 +251,6 @@ struct SDL_WindowData
     bool showing_window;
     bool fullscreen_was_positioned;
     bool show_hide_sync_required;
-    bool updating_size;
     bool scale_to_display;
     bool reparenting_required;
     bool double_buffer;

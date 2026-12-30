@@ -268,16 +268,360 @@ static bool TestSwapchainTransformAPI(void)
     return true;
 }
 
+static void SetPass(SDL_GPUCommandBuffer *commandBuffer)
+{
+    (void)commandBuffer;
+}
+
+/* Attachment and ray tracing usage flags must not overlap graphics writes or queries. */
+SDL_COMPILE_TIME_ASSERT(texture_usage_flags,
+    ((SDL_GPU_TEXTUREUSAGE_TRANSIENT | SDL_GPU_TEXTUREUSAGE_FOVEATION_MAP | SDL_GPU_TEXTUREUSAGE_SUBSAMPLED) &
+     (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE)) == 0);
+SDL_COMPILE_TIME_ASSERT(buffer_usage_flags,
+    ((SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_BUILD_INPUT | SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH) &
+     (SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_QUERY)) == 0);
+
+typedef struct TestCommandBuffer
+{
+    CommandBufferCommonHeader header;
+    SDL_GPUDepthStencilTargetInfo2 depth;
+    Uint32 viewMask;
+    SDL_GPUBuffer *fragmentBuffer;
+    SDL_GPUBuffer *occlusionBuffer;
+    Uint32 queryBegins;
+    Uint32 queryEnds;
+    Uint32 queryOffset;
+    Uint32 renderEnds;
+    Uint32 storageLayer;
+    const SDL_GPUTimestampInfo *timestamps;
+    bool failRenderPass;
+} TestCommandBuffer;
+
+static bool RecordRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPURenderPassInfo *info,
+                             const SDL_GPURenderPassCreateInfo *createinfo)
+{
+    TestCommandBuffer *command = (TestCommandBuffer *)commandBuffer;
+    CHECK(info && info->depth_stencil_target_info);
+    command->depth = *info->depth_stencil_target_info;
+    command->viewMask = createinfo ? createinfo->view_mask : 0;
+    command->fragmentBuffer = info->num_readwrite_fragment_storage_buffer_bindings
+                                  ? info->readwrite_fragment_storage_buffer_bindings[0].buffer : NULL;
+    command->occlusionBuffer = info->occlusion_buffer;
+    command->timestamps = info->timestamp_info;
+    if (command->failRenderPass) {
+        return SDL_SetError("Simulated render pass failure");
+    }
+    return true;
+}
+
+static void RecordComputePass(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUComputePassInfo *info)
+{
+    TestCommandBuffer *command = (TestCommandBuffer *)commandBuffer;
+    command->storageLayer = info->num_readwrite_storage_texture_bindings
+                                ? info->readwrite_storage_texture_bindings[0].layer : 0;
+    command->timestamps = info->timestamp_info;
+}
+
+static void RecordCopyPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUCopyPassInfo *info)
+{
+    TestCommandBuffer *command = (TestCommandBuffer *)commandBuffer;
+    command->timestamps = info->timestamp_info;
+}
+
+static void RecordQueryBegin(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUOcclusionQueryType type, Uint32 offset)
+{
+    TestCommandBuffer *command = (TestCommandBuffer *)commandBuffer;
+    (void)type;
+    command->queryBegins += 1;
+    command->queryOffset = offset;
+}
+
+static void RecordQueryEnd(SDL_GPUCommandBuffer *commandBuffer, Uint32 offset)
+{
+    TestCommandBuffer *command = (TestCommandBuffer *)commandBuffer;
+    command->queryEnds += 1;
+    command->queryOffset = offset;
+}
+
+static void RecordRenderEnd(SDL_GPUCommandBuffer *commandBuffer)
+{
+    TestCommandBuffer *command = (TestCommandBuffer *)commandBuffer;
+    command->renderEnds += 1;
+}
+
+static bool TestOcclusionQueries(bool debug)
+{
+    SDL_GPUDevice device = { 0 };
+    TestCommandBuffer command = { 0 };
+    SDL_GPUCommandBuffer *cb = (SDL_GPUCommandBuffer *)&command;
+    BufferCommonHeader query = { 0 };
+    TextureCommonHeader target = { 0 };
+    SDL_GPUDepthStencilTargetInfo2 depth = { 0 };
+    SDL_GPURenderPassInfo info = { 0 };
+    SDL_GPURenderPass *pass;
+
+    command.header.device = &device;
+    command.header.render_pass.command_buffer = cb;
+    device.debug_mode = debug;
+    device.BeginRenderPass = RecordRenderPass;
+    device.BeginOcclusionQuery = RecordQueryBegin;
+    device.EndOcclusionQuery = RecordQueryEnd;
+    device.EndRenderPass = RecordRenderEnd;
+    target.info.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    target.info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    target.info.layer_count_or_depth = target.info.num_levels = 1;
+    target.info.width = target.info.height = 16;
+    depth.texture = (SDL_GPUTexture *)&target;
+    info.depth_stencil_target_info = &depth;
+    pass = SDL_BeginGPURenderPass2(cb, &info);
+    CHECK(pass);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 0);
+    CHECK(!command.queryBegins);
+    SDL_EndGPURenderPass(pass);
+
+    query.usage = SDL_GPU_BUFFERUSAGE_QUERY;
+    query.size = 2048;
+    info.occlusion_buffer = (SDL_GPUBuffer *)&query;
+    pass = SDL_BeginGPURenderPass2(cb, &info);
+    CHECK(pass);
+    SDL_BeginGPUOcclusionQuery(pass, (SDL_GPUOcclusionQueryType)2, 0);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 4);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 2048);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 0xfffffff8u);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 1024);
+    SDL_EndGPUOcclusionQuery(pass, SDL_MAX_UINT32);
+    CHECK(!command.queryBegins && !command.queryEnds);
+
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_PRECISE, 1016);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 0);
+    SDL_EndGPUOcclusionQuery(pass, 0);
+    SDL_EndGPURenderPass(pass);
+    CHECK(command.renderEnds == 1 && !command.queryEnds);
+    CHECK(command.queryBegins == 1 && command.queryOffset == 1016);
+    SDL_EndGPUOcclusionQuery(pass, 1016);
+    CHECK(command.queryEnds == 1 && command.queryOffset == 1016);
+    for (Uint32 i = 1; i < MAX_OCCLUSION_QUERIES_PER_PASS; ++i) {
+        const Uint32 offset = (MAX_OCCLUSION_QUERIES_PER_PASS - 1 - i) * 8;
+        SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, offset);
+        SDL_EndGPUOcclusionQuery(pass, offset);
+    }
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 0);
+    CHECK(command.queryBegins == MAX_OCCLUSION_QUERIES_PER_PASS && command.queryEnds == command.queryBegins);
+    SDL_EndGPURenderPass(pass);
+    CHECK(command.renderEnds == 2);
+
+    pass = SDL_BeginGPURenderPass2(cb, &info);
+    CHECK(pass);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 8);
+    SDL_EndGPUOcclusionQuery(pass, 8);
+    SDL_EndGPURenderPass(pass);
+    CHECK(command.queryEnds == MAX_OCCLUSION_QUERIES_PER_PASS + 1 && command.renderEnds == 3);
+    return true;
+}
+
+static bool TestPassRecording(void)
+{
+    SDL_GPUDevice device = { 0 };
+    TestCommandBuffer command = { 0 };
+    SDL_GPUCommandBuffer *cb = (SDL_GPUCommandBuffer *)&command;
+    TextureCommonHeader target = { 0 }, storage[MAX_STORAGE_WRITE_TEXTURES] = { 0 };
+    BufferCommonHeader query = { 0 }, buffers[MAX_STORAGE_WRITE_BUFFERS] = { 0 };
+    SDL_GPUDepthStencilTargetInfo depth = { 0 };
+    SDL_GPUDepthStencilTargetInfo2 depth2;
+    SDL_GPURenderPassCreateInfo extended = { 0 };
+    SDL_GPURenderPassInfo renderInfo = { 0 };
+    SDL_GPUComputePassInfo computeInfo = { 0 };
+    SDL_GPUCopyPassInfo copyInfo = { 0 };
+    SDL_GPUTimestampInfo timestamps = { 0 };
+    SDL_GPUStorageBufferReadWriteBinding writeBuffers[MAX_STORAGE_WRITE_BUFFERS] = { 0 };
+    SDL_GPUStorageTextureReadWriteBinding writeTextures[MAX_STORAGE_WRITE_TEXTURES] = { 0 };
+    SDL_GPURenderPass *render;
+    SDL_GPUComputePass *compute;
+    SDL_GPUCopyPass *copy;
+
+    command.header.device = &device;
+    command.header.render_pass.command_buffer = cb;
+    command.header.compute_pass.command_buffer = cb;
+    command.header.copy_pass.command_buffer = cb;
+    device.debug_mode = true;
+    device.max_multiview_views = 2;
+    device.BeginRenderPass = RecordRenderPass;
+    device.BeginComputePass = RecordComputePass;
+    device.BeginCopyPass = RecordCopyPass;
+    device.EndRenderPass = device.EndComputePass = device.EndCopyPass = SetPass;
+
+    /* Both legacy entry points must widen the depth target before calling the driver. */
+    target.info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+    target.info.format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+    target.info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_TRANSIENT;
+    target.info.width = target.info.height = 16;
+    target.info.layer_count_or_depth = 255;
+    target.info.num_levels = 1;
+    depth.texture = (SDL_GPUTexture *)&target;
+    depth.layer = 254;
+    depth.load_op = depth.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+    depth.store_op = depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    depth.clear_depth = 0.5f;
+    depth.clear_stencil = 7;
+    render = SDL_BeginGPURenderPass(cb, NULL, 0, &depth);
+    CHECK(render && !command.viewMask && !command.timestamps && !command.occlusionBuffer && !command.fragmentBuffer);
+    CHECK(command.depth.texture == depth.texture && command.depth.layer == depth.layer);
+    CHECK(command.depth.clear_depth == depth.clear_depth && command.depth.clear_stencil == depth.clear_stencil);
+    SDL_EndGPURenderPass(render);
+
+    /* Only one layer remains at 254. A two-view pass must start one layer earlier. */
+    extended.depth_stencil_target_info = &depth;
+    extended.view_mask = 3;
+    CHECK(!SDL_BeginGPURenderPassEx(cb, &extended));
+    CHECK(!command.viewMask);
+    depth.layer = 253;
+    command.failRenderPass = true;
+    CHECK(!SDL_BeginGPURenderPassEx(cb, &extended));
+    CHECK(command.viewMask == 3 && !command.header.render_pass.in_progress);
+    CHECK(SDL_strcmp(SDL_GetError(), "Simulated render pass failure") == 0);
+    command.failRenderPass = false;
+    render = SDL_BeginGPURenderPassEx(cb, &extended);
+    CHECK(render && command.header.render_pass.view_mask == 3 && command.depth.layer == depth.layer);
+    CHECK(!command.timestamps && !command.occlusionBuffer);
+    SDL_EndGPURenderPass(render);
+
+    /* Native v2 passes preserve layers above 255, storage writes and timestamps. */
+    query.usage = SDL_GPU_BUFFERUSAGE_QUERY;
+    query.size = 16;
+    timestamps.timestamp_buffer = (SDL_GPUBuffer *)&query;
+    timestamps.pass_end_timestamp_offset = 8;
+    for (Uint32 i = 0; i < SDL_arraysize(writeBuffers); ++i) {
+        buffers[i].usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
+        buffers[i].size = 16;
+        writeBuffers[i].buffer = (SDL_GPUBuffer *)&buffers[i];
+    }
+    target.info.layer_count_or_depth = 512;
+    depth2 = command.depth;
+    depth2.layer = 300;
+    renderInfo.depth_stencil_target_info = &depth2;
+    renderInfo.readwrite_fragment_storage_buffer_bindings = writeBuffers;
+    renderInfo.num_readwrite_fragment_storage_buffer_bindings = SDL_arraysize(writeBuffers);
+    renderInfo.timestamp_info = &timestamps;
+    render = SDL_BeginGPURenderPass2(cb, &renderInfo);
+    CHECK(render && !command.viewMask && command.depth.layer == 300);
+    CHECK(command.fragmentBuffer == writeBuffers[0].buffer && command.timestamps == &timestamps);
+    SDL_EndGPURenderPass(render);
+
+    /* Both compute entry points accept whole-array bindings. */
+    for (Uint32 i = 0; i < SDL_arraysize(writeTextures); ++i) {
+        storage[i].info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+        storage[i].info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        storage[i].info.usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        storage[i].info.width = storage[i].info.height = 16;
+        storage[i].info.layer_count_or_depth = 2;
+        storage[i].info.num_levels = 1;
+        writeTextures[i].texture = (SDL_GPUTexture *)&storage[i];
+        writeTextures[i].layer = SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS;
+    }
+    compute = SDL_BeginGPUComputePass(cb, writeTextures, 1, NULL, 0);
+    CHECK(compute && command.storageLayer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS && !command.timestamps);
+    SDL_EndGPUComputePass(compute);
+
+    computeInfo.readwrite_storage_texture_bindings = writeTextures;
+    computeInfo.num_readwrite_storage_texture_bindings = SDL_arraysize(writeTextures);
+    computeInfo.readwrite_storage_buffer_bindings = writeBuffers;
+    computeInfo.num_readwrite_storage_buffer_bindings = SDL_arraysize(writeBuffers);
+    computeInfo.timestamp_info = &timestamps;
+
+    /* Both passes must reject a mapped buffer in the last slot even outside debug mode. */
+    device.debug_mode = false;
+    buffers[MAX_STORAGE_WRITE_BUFFERS - 1].persistent_mapped = true;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+    CHECK(!SDL_BeginGPUComputePass2(cb, &computeInfo));
+    CHECK(!command.timestamps);
+    buffers[MAX_STORAGE_WRITE_BUFFERS - 1].persistent_mapped = false;
+
+    /* A 3D mip is one subresource even when it contains several depth slices. */
+    storage[0].info.type = SDL_GPU_TEXTURETYPE_3D;
+    storage[0].info.usage |= SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE;
+    renderInfo.num_readwrite_fragment_storage_texture_bindings = 1;
+    renderInfo.readwrite_fragment_storage_texture_bindings = writeTextures;
+    CHECK(!SDL_BeginGPUComputePass2(cb, &computeInfo));
+    writeTextures[0].layer = 1;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+    CHECK(!SDL_BeginGPUComputePass2(cb, &computeInfo));
+    writeTextures[0].layer = 0;
+    render = SDL_BeginGPURenderPass2(cb, &renderInfo);
+    CHECK(render);
+    SDL_EndGPURenderPass(render);
+    compute = SDL_BeginGPUComputePass2(cb, &computeInfo);
+    CHECK(compute && command.storageLayer == 0);
+    SDL_EndGPUComputePass(compute);
+    storage[0].info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+    writeTextures[0].layer = SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+    renderInfo.num_readwrite_fragment_storage_texture_bindings = 0;
+    renderInfo.readwrite_fragment_storage_texture_bindings = NULL;
+    command.timestamps = NULL;
+
+    /* Query results are GPU writes, even if the buffer was created for CPU writes only. */
+    copyInfo.timestamp_info = &timestamps;
+    query.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    query.persistent_mapped = true;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+    CHECK(!SDL_BeginGPUComputePass2(cb, &computeInfo));
+    CHECK(!SDL_BeginGPUCopyPass2(cb, &copyInfo));
+    renderInfo.timestamp_info = NULL;
+    renderInfo.occlusion_buffer = (SDL_GPUBuffer *)&query;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+
+    /* Check usage and persistent mapping independently. */
+    query.persistent_mapped = false;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+    CHECK(!SDL_BeginGPUCopyPass2(cb, &copyInfo));
+    query.usage = SDL_GPU_BUFFERUSAGE_QUERY;
+    query.persistent_mapped = true;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+    CHECK(!SDL_BeginGPUComputePass2(cb, &computeInfo));
+    query.persistent_mapped = false;
+
+    query.size = 4;
+    CHECK(!SDL_BeginGPURenderPass2(cb, &renderInfo));
+    CHECK(!SDL_BeginGPUCopyPass2(cb, &copyInfo));
+    query.size = 16;
+    timestamps.timestamp_buffer = NULL;
+    CHECK(!SDL_BeginGPUCopyPass2(cb, &copyInfo));
+    timestamps.timestamp_buffer = (SDL_GPUBuffer *)&query;
+    timestamps.pass_start_timestamp_offset = 4;
+    CHECK(!SDL_BeginGPUComputePass2(cb, &computeInfo));
+    timestamps.pass_start_timestamp_offset = 0;
+    timestamps.pass_end_timestamp_offset = 0xFFFFFFF8u;
+    CHECK(!SDL_BeginGPUCopyPass2(cb, &copyInfo));
+    timestamps.pass_end_timestamp_offset = 8;
+    CHECK(!command.timestamps && !command.occlusionBuffer);
+
+    device.debug_mode = true;
+    render = SDL_BeginGPURenderPass2(cb, &renderInfo);
+    CHECK(render && command.occlusionBuffer == renderInfo.occlusion_buffer && !command.timestamps);
+    SDL_EndGPURenderPass(render);
+
+    compute = SDL_BeginGPUComputePass2(cb, &computeInfo);
+    CHECK(compute && command.storageLayer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS && command.timestamps == &timestamps);
+    CHECK(command.header.compute_pass.read_write_storage_texture_bound[MAX_STORAGE_WRITE_TEXTURES - 1]);
+    CHECK(command.header.compute_pass.read_write_storage_buffer_bound[MAX_STORAGE_WRITE_BUFFERS - 1]);
+    SDL_EndGPUComputePass(compute);
+    CHECK(!command.header.compute_pass.read_write_storage_texture_bound[MAX_STORAGE_WRITE_TEXTURES - 1]);
+    CHECK(!command.header.compute_pass.read_write_storage_buffer_bound[MAX_STORAGE_WRITE_BUFFERS - 1]);
+
+    copy = SDL_BeginGPUCopyPass(cb);
+    CHECK(copy && !command.timestamps);
+    SDL_EndGPUCopyPass(copy);
+    copy = SDL_BeginGPUCopyPass2(cb, &copyInfo);
+    CHECK(copy && command.timestamps == &timestamps);
+    SDL_EndGPUCopyPass(copy);
+    return true;
+}
+
 static int recorded;
 static bool failBuild;
 static int compactionQueriesRecorded;
 static bool failCompactionQuery;
 static Uint32 lastCompactionOffset;
-
-static void SetPass(SDL_GPUCommandBuffer *commandBuffer)
-{
-    (void)commandBuffer;
-}
 
 static bool RecordCompactionQuery(
     SDL_GPUCommandBuffer *commandBuffer,
@@ -434,5 +778,7 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
-    return TestResourceTableLifetimes() && TestTextureBackings() && TestSwapchainTransformAPI() && TestRecording() && TestCompactedSizeQuery() ? 0 : 1;
+    return TestResourceTableLifetimes() && TestTextureBackings() && TestSwapchainTransformAPI() &&
+           TestPassRecording() && TestOcclusionQueries(false) && TestOcclusionQueries(true) &&
+           TestRecording() && TestCompactedSizeQuery() ? 0 : 1;
 }
