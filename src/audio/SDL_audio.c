@@ -756,6 +756,11 @@ SDL_AudioDevice *SDL_AddAudioDevice(bool recording, const char *name, const char
         spec.freq = (inspec->freq != 0) ? inspec->freq : default_freq;
     }
 
+    // We don't support more than 8 channels yet, so clamp that here
+    if (spec.channels > 8) {
+        spec.channels = 8;
+    }
+
     SDL_AudioDevice *device = recording ? CreateAudioRecordingDevice(name, container_id, unique_id, &spec, handle) : CreateAudioPlaybackDevice(name, container_id, unique_id, &spec, handle);
 
     // Add a device add event to the pending list, to be pushed when the event queue is pumped (away from any of our internal threads).
@@ -847,7 +852,7 @@ static void SDLCALL SDL_AudioDeviceDisconnected_OnMainThread(void *userdata)
     ReleaseAudioDevice(device);
 
     if (first_disconnect) {
-        if (pending.next) {  // NULL if event is disabled or disaster struck.
+        if (pending.next) {  // NULL if event is disabled or disaster struck.  !!! FIXME: this isn't checking if the event is disabled atm.
             SDL_LockRWLockForWriting(current_audio.subsystem_rwlock);
             SDL_assert(current_audio.pending_events_tail != NULL);
             SDL_assert(current_audio.pending_events_tail->next == NULL);
@@ -1768,7 +1773,10 @@ static void ClosePhysicalAudioDevice(SDL_AudioDevice *device)
     }
 
     SDL_SetAtomicInt(&device->shutdown, 1);
-    current_audio.impl.UnblockWaitDevice(device);
+    if (device->thread) {
+        // Only a running device thread can be blocked in WaitDevice
+        device->UnblockWaitDevice(device);
+    }
 
     // YOU MUST PROTECT KEY POINTS WITH SerializePhysicalDeviceClose() WHILE THE THREAD JOINS
     SDL_UnlockMutex(device->lock);
@@ -2584,13 +2592,14 @@ void SDL_DefaultAudioDeviceChanged(SDL_AudioDevice *new_default_device)
             } else if (need_postopen) {
                 // drop the lock to do PostOpenDevice. This feels risky, but we don't want to migrate things if this fails.
                 ReleaseAudioDevice(new_default_device);
-                if (!current_audio.impl.PostOpenDevice(new_default_device)) {
+                const bool postopen_ok = current_audio.impl.PostOpenDevice(new_default_device);
+                ObtainPhysicalAudioDeviceObj(new_default_device);  // Reacquire the device lock released before PostOpenDevice().
+                if (!postopen_ok) {
                     const char *devtypestr = new_default_device->recording ? "recording" : "playback";
                     SDL_LogDebug(SDL_LOG_CATEGORY_AUDIO, "AUDIO: post-open of new default %s device '%s' failed: %s", devtypestr, new_default_device->name, SDL_GetError());
                     ClosePhysicalAudioDevice(new_default_device);  // clean up anything the backend left half-initialized.
                     needs_migration = false;  // uhoh, just leave everything on the old default, nothing to be done.
                 }
-                ObtainPhysicalAudioDeviceObj(new_default_device);
             }
         }
 

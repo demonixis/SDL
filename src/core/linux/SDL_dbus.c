@@ -39,10 +39,6 @@ typedef struct SDL_DBusMenuItem
     SDL_DBusContext *dbus;
     dbus_int32_t id;
     dbus_uint32_t revision;
-
-    /* Right click event handler */
-    void *cbdata;
-    bool (*cb)(SDL_ListNode *, void *);
 } SDL_DBusMenuItem;
 
 // we never link directly to libdbus.
@@ -1747,8 +1743,6 @@ SDL_MenuItem *SDL_DBus_CreateMenuItem(void)
     item = SDL_malloc(sizeof(SDL_DBusMenuItem));
     item->id = 0;
     item->revision = 0;
-    item->cb = NULL;
-    item->cbdata = NULL;
     return (SDL_MenuItem *)item;
 }
 
@@ -1778,13 +1772,8 @@ static DBusHandlerResult MenuMessageHandler(DBusConnection *conn, DBusMessage *m
         return MenuHandleEventGroup(ctx, menu, conn, msg);
     } else if (ctx->message_is_method_call(msg, DBUS_MENU_INTERFACE, "AboutToShow")) {
         DBusMessage *reply;
-        dbus_bool_t need_update;
+        dbus_bool_t need_update = FALSE;
 
-        if (item->cb) {
-            item->cb(menu, item->cbdata);
-        }
-
-        need_update = FALSE;
         reply = ctx->message_new_method_return(msg);
         ctx->message_append_args(reply, DBUS_TYPE_BOOLEAN, &need_update, DBUS_TYPE_INVALID);
         ctx->connection_send(conn, reply, NULL);
@@ -2062,15 +2051,6 @@ SEND_SIGNAL:
     }
 }
 
-void SDL_DBus_RegisterMenuOpenCallback(SDL_ListNode *menu, bool (*cb)(SDL_ListNode *, void *), void *cbdata)
-{
-    SDL_DBusMenuItem *item;
-
-    item = (SDL_DBusMenuItem *)menu->entry;
-    item->cb = cb;
-    item->cbdata = cbdata;
-}
-
 void SDL_DBus_TransferMenuItemProperties(SDL_MenuItem *src, SDL_MenuItem *dst)
 {
     SDL_DBusMenuItem *src_dbus;
@@ -2080,8 +2060,6 @@ void SDL_DBus_TransferMenuItemProperties(SDL_MenuItem *src, SDL_MenuItem *dst)
     dst_dbus = (SDL_DBusMenuItem *)dst;
     dst_dbus->dbus = src_dbus->dbus;
     dst_dbus->revision = src_dbus->revision;
-    dst_dbus->cb = src_dbus->cb;
-    dst_dbus->cbdata = src_dbus->cbdata;
 }
 
 void SDL_DBus_RetractMenu(SDL_DBusContext *ctx, DBusConnection *conn, const char **path)

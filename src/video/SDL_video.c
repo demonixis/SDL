@@ -155,9 +155,6 @@ static VideoBootStrap *bootstrap[] = {
 #ifdef SDL_VIDEO_DRIVER_DOSVESA
     &DOSVESA_bootstrap,
 #endif
-#ifdef SDL_VIDEO_DRIVER_OPENVR
-    &OPENVR_bootstrap,
-#endif
     NULL
 };
 
@@ -205,6 +202,18 @@ static bool SDL_ModeSwitchingEmulated(SDL_VideoDevice *_this)
         return true;
     }
     return false;
+}
+
+static bool SDL_ModeSwitchingEmulatedInternally(SDL_VideoDevice *_this)
+{
+    if (!SDL_ModeSwitchingEmulated(_this)) {
+        return false;
+    }
+    if (SDL_strcmp(_this->name, "x11") == 0) {
+        // The mode switch is emulated by the X server, we still need to change modes
+        return false;
+    }
+    return true;
 }
 
 static bool SDL_SendsFullscreenDimensions(SDL_VideoDevice *_this)
@@ -260,6 +269,8 @@ static void SDL_UpdateWindowHierarchy(SDL_Window *window, SDL_Window *parent)
             window->parent->first_child = window->next_sibling;
         }
 
+        window->prev_sibling = NULL;
+        window->next_sibling = NULL;
         window->parent = NULL;
     }
 
@@ -299,8 +310,8 @@ static Uint32 SDL_DefaultGraphicsBackends(SDL_VideoDevice *_this)
         return SDL_WINDOW_METAL;
     }
 #endif
-#if defined(SDL_VIDEO_OPENGL) && defined(SDL_VIDEO_DRIVER_OPENVR)
-    if (SDL_strcmp(_this->name, "openvr") == 0) {
+#ifdef SDL_VIDEO_DRIVER_RPI
+    if (SDL_strcmp(_this->name, "rpi") == 0) {
         return SDL_WINDOW_OPENGL;
     }
 #endif
@@ -888,6 +899,8 @@ SDL_DisplayID SDL_AddVideoDisplay(const SDL_VideoDisplay *display, bool send_eve
     new_display->desktop_mode.displayID = id;
     new_display->current_mode = &new_display->desktop_mode;
     SDL_FinalizeDisplayMode(&new_display->desktop_mode);
+    SDL_copyp(&new_display->reported_mode, &new_display->desktop_mode);
+    new_display->reported_mode.internal = NULL;
 
     for (i = 0; i < new_display->num_fullscreen_modes; ++i) {
         new_display->fullscreen_modes[i].displayID = id;
@@ -1487,6 +1500,46 @@ static bool DisplayModeChanged(const SDL_DisplayMode *old_mode, const SDL_Displa
             (old_mode->refresh_rate != 0.0f && old_mode->refresh_rate != new_mode->refresh_rate));
 }
 
+// The window framebuffer format can depend on the display mode, so a format
+// change needs a new surface even if the window size didn't change.
+static void SDL_CheckDisplayFormatChanged(SDL_VideoDisplay *display, const SDL_DisplayMode *old_mode, const SDL_DisplayMode *new_mode)
+{
+    SDL_Window *window;
+
+    if (!old_mode->format || old_mode->format == new_mode->format) {
+        return;
+    }
+
+    for (window = _this->windows; window; window = window->next) {
+        if (window->displayID == display->id || display->fullscreen_window == window) {
+            window->surface_valid = false;
+        }
+    }
+}
+
+static void SDL_SaveReportedDisplayMode(SDL_VideoDisplay *display, const SDL_DisplayMode *mode)
+{
+    SDL_copyp(&display->reported_mode, mode);
+    display->reported_mode.internal = NULL;
+}
+
+static void SDL_CheckEmulatedDisplayModesChanged(void)
+{
+    if (!SDL_ModeSwitchingEmulatedInternally(_this)) {
+        return;
+    }
+
+    for (int i = 0; i < _this->num_displays; ++i) {
+        SDL_VideoDisplay *display = _this->displays[i];
+        const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(display->id);
+        if (DisplayModeChanged(&display->reported_mode, mode)) {
+            SDL_CheckDisplayFormatChanged(display, &display->reported_mode, mode);
+            SDL_SaveReportedDisplayMode(display, mode);
+            SDL_SendDisplayEvent(display, SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED, mode->w, mode->h);
+        }
+    }
+}
+
 void SDL_SetDesktopDisplayMode(SDL_VideoDisplay *display, const SDL_DisplayMode *mode)
 {
     SDL_DisplayMode last_mode;
@@ -1506,6 +1559,8 @@ void SDL_SetDesktopDisplayMode(SDL_VideoDisplay *display, const SDL_DisplayMode 
     if (DisplayModeChanged(&last_mode, &display->desktop_mode)) {
         SDL_SendDisplayEvent(display, SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED, mode->w, mode->h);
         if (display->current_mode == &display->desktop_mode) {
+            SDL_CheckDisplayFormatChanged(display, &last_mode, &display->desktop_mode);
+            SDL_SaveReportedDisplayMode(display, &display->desktop_mode);
             SDL_SendDisplayEvent(display, SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED, mode->w, mode->h);
         }
     }
@@ -1520,9 +1575,47 @@ const SDL_DisplayMode *SDL_GetDesktopDisplayMode(SDL_DisplayID displayID)
     return &display->desktop_mode;
 }
 
+static SDL_DisplayMode *SDL_GetDisplayModeForMode(SDL_VideoDisplay *display, const SDL_DisplayMode *mode)
+{
+    int i;
+
+    if (mode == &display->desktop_mode ||
+        (mode->internal && mode->internal == display->desktop_mode.internal)) {
+        return &display->desktop_mode;
+    }
+
+    SDL_UpdateFullscreenDisplayModes(display);
+
+    for (i = 0; i < display->num_fullscreen_modes; ++i) {
+        SDL_DisplayMode *entry = &display->fullscreen_modes[i];
+        if (mode == entry || (mode->internal && mode->internal == entry->internal)) {
+            return entry;
+        }
+    }
+
+    for (i = 0; i < display->num_fullscreen_modes; ++i) {
+        SDL_DisplayMode *entry = &display->fullscreen_modes[i];
+        if (cmpmodes(mode, entry) == 0) {
+            return entry;
+        }
+    }
+
+    if (cmpmodes(mode, &display->desktop_mode) == 0) {
+        return &display->desktop_mode;
+    }
+    return NULL;
+}
+
 void SDL_SetCurrentDisplayMode(SDL_VideoDisplay *display, const SDL_DisplayMode *mode)
 {
     SDL_DisplayMode last_mode;
+
+    mode = SDL_GetDisplayModeForMode(display, mode);
+    if (!mode) {
+        // This should never happen
+        SDL_assert(!"Setting a display mode that isn't in the display's mode list");
+        return;
+    }
 
     if (display->current_mode) {
         SDL_copyp(&last_mode, display->current_mode);
@@ -1533,6 +1626,8 @@ void SDL_SetCurrentDisplayMode(SDL_VideoDisplay *display, const SDL_DisplayMode 
     display->current_mode = mode;
 
     if (DisplayModeChanged(&last_mode, mode)) {
+        SDL_CheckDisplayFormatChanged(display, &last_mode, mode);
+        SDL_SaveReportedDisplayMode(display, mode);
         SDL_SendDisplayEvent(display, SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED, mode->w, mode->h);
     }
 }
@@ -1543,21 +1638,33 @@ const SDL_DisplayMode *SDL_GetCurrentDisplayMode(SDL_DisplayID displayID)
 
     CHECK_DISPLAY_MAGIC(display, NULL);
 
+    if (SDL_ModeSwitchingEmulatedInternally(_this)) {
+        // If there's a fullscreen window visible, report the mode it's using
+        SDL_Window *window = display->fullscreen_window;
+        if (window && window->fullscreen_exclusive && SDL_WINDOW_FULLSCREEN_VISIBLE(window)) {
+            const SDL_DisplayMode *mode = SDL_GetFullscreenModeMatch(&window->current_fullscreen_mode);
+            if (mode && mode->displayID == displayID) {
+                return mode;
+            }
+        }
+    }
     return display->current_mode;
 }
 
 bool SDL_SetDisplayModeForDisplay(SDL_VideoDisplay *display, SDL_DisplayMode *mode)
 {
-    /* Mode switching is being emulated per-window; nothing to do and cannot fail,
-     * except for XWayland, which still needs the actual mode setting call since
-     * it's emulated via the XRandR interface.
-     */
-    if (SDL_ModeSwitchingEmulated(_this) && SDL_strcmp(_this->name, "x11") != 0) {
+    // Mode switching is being emulated per-window; nothing to do and cannot fail.
+    if (SDL_ModeSwitchingEmulatedInternally(_this)) {
         return true;
     }
 
     if (!mode) {
         mode = &display->desktop_mode;
+    } else {
+        mode = SDL_GetDisplayModeForMode(display, mode);
+        if (!mode) {
+            return SDL_SetError("Invalid display mode");
+        }
     }
 
     // On RISC OS, it's necessary to switch from the desktop to single-tasking
@@ -2043,9 +2150,16 @@ bool SDL_UpdateFullscreenMode(SDL_Window *window, SDL_FullscreenOp fullscreen, b
 
         display->fullscreen_active = window->fullscreen_exclusive;
 
+        const SDL_PixelFormat last_format = display->current_mode->format;
+
         if (!SDL_SetDisplayModeForDisplay(display, mode)) {
             goto error;
         }
+
+        if (window->surface_valid && display->current_mode->format != last_format) {
+            window->surface_valid = false;
+        }
+
         if (commit) {
             SDL_FullscreenResult ret = SDL_FULLSCREEN_SUCCEEDED;
             if (_this->SetWindowFullscreen) {
@@ -2151,6 +2265,7 @@ bool SDL_UpdateFullscreenMode(SDL_Window *window, SDL_FullscreenOp fullscreen, b
 done:
 #endif
     window->last_fullscreen_exclusive_display = display && (window->flags & SDL_WINDOW_FULLSCREEN) && window->fullscreen_exclusive ? display->id : 0;
+    SDL_CheckEmulatedDisplayModesChanged();
     return true;
 
 error:
@@ -2159,6 +2274,8 @@ error:
         SDL_PushError();
         SDL_UpdateFullscreenMode(window, SDL_FULLSCREEN_OP_LEAVE, commit);
         SDL_PopError();
+    } else {
+        SDL_CheckEmulatedDisplayModesChanged();
     }
     return false;
 }
@@ -3034,16 +3151,16 @@ bool SDL_SetWindowIcon(SDL_Window *window, SDL_Surface *icon)
 {
     CHECK_WINDOW_MAGIC(window, false);
 
-    CHECK_PARAM(!icon) {
-        return SDL_InvalidParamError("icon");
-    }
-
     SDL_DestroySurface(window->icon);
 
-    // Convert the icon into ARGB8888
-    window->icon = SDL_ConvertSurface(icon, SDL_PIXELFORMAT_ARGB8888);
-    if (!window->icon) {
-        return false;
+    if (icon) {
+        // Convert the icon and its alternate images into ARGB8888
+        window->icon = SDL_ConvertSurfaceImages(icon, SDL_PIXELFORMAT_ARGB8888);
+        if (!window->icon) {
+            return false;
+        }
+    } else {
+        window->icon = NULL;
     }
 
     if (!_this->SetWindowIcon) {
@@ -3511,7 +3628,7 @@ bool SDL_ShowWindow(SDL_Window *window)
     // Restore child windows
     for (child = window->first_child; child; child = child->next_sibling) {
         if (!child->restore_on_show && (child->flags & SDL_WINDOW_HIDDEN)) {
-            break;
+            continue;
         }
         SDL_ShowWindow(child);
         child->restore_on_show = false;
@@ -3532,7 +3649,7 @@ bool SDL_HideWindow(SDL_Window *window)
     // Hide all child windows
     for (child = window->first_child; child; child = child->next_sibling) {
         if (child->flags & SDL_WINDOW_HIDDEN) {
-            break;
+            continue;
         }
         SDL_HideWindow(child);
         child->restore_on_show = true;
@@ -3654,6 +3771,7 @@ bool SDL_SetWindowFullscreen(SDL_Window *window, bool fullscreen)
     if (!fullscreen || !result) {
         // Clear the current fullscreen mode.
         SDL_zero(window->current_fullscreen_mode);
+        SDL_CheckEmulatedDisplayModesChanged();
     }
 
     if (result) {
@@ -3712,6 +3830,12 @@ static SDL_Surface *SDL_CreateWindowFramebuffer(SDL_Window *window)
     SDL_GetWindowSizeInPixels(window, &w, &h);
 
     if (window->framebuffer_type == SDL_WINDOW_FRAMEBUFFER_NONE) {
+        // The window can't have both a renderer and a separate framebuffer
+        if (SDL_GetRenderer(window)) {
+            SDL_SetError("Window already has an associated renderer");
+            return NULL;
+        }
+
         if (ShouldAttemptTextureFramebuffer()) {
             if (SDL_CreateWindowTexture(_this, window, &format, &pixels, &pitch)) {
                 window->framebuffer_type = SDL_WINDOW_FRAMEBUFFER_TEXTURE;
@@ -4024,7 +4148,7 @@ bool SDL_ShouldRelinquishPopupFocus(SDL_Window *window, SDL_Window **new_focus)
 bool SDL_ShouldFocusPopup(SDL_Window *window)
 {
     SDL_Window *toplevel_parent;
-    for (toplevel_parent = window->parent; SDL_WINDOW_IS_POPUP(toplevel_parent); toplevel_parent = toplevel_parent->parent) {
+    for (toplevel_parent = window->parent; toplevel_parent && SDL_WINDOW_IS_POPUP(toplevel_parent); toplevel_parent = toplevel_parent->parent) {
     }
 
     SDL_Window *current_focus = toplevel_parent->keyboard_focus;
@@ -4034,7 +4158,7 @@ bool SDL_ShouldFocusPopup(SDL_Window *window)
      * the new focus request. If the new window is found, a higher-level window already has focus.
      */
     SDL_Window *w;
-    for (w = current_focus; w != toplevel_parent; w = w->parent) {
+    for (w = current_focus; w && w != toplevel_parent; w = w->parent) {
         if (w == window) {
             found_higher_focus = true;
             break;
@@ -4450,6 +4574,10 @@ void SDL_OnWindowResized(SDL_Window *window)
             _this->UpdateWindowShape(_this, window, surface);
         }
     }
+
+    if (SDL_WindowsCantLoseFocus() && window == SDL_GetMouseFocus()) {
+        SDL_ConstrainMouseToWindow(window);
+    }
 }
 
 void SDL_CheckWindowPixelSizeChanged(SDL_Window *window)
@@ -4492,6 +4620,16 @@ void SDL_OnWindowLiveResizeUpdate(SDL_Window *window)
     }
 
     SDL_PumpEventMaintenance();
+}
+
+void SDL_OnWindowLiveResizeTimer(SDL_Window *window)
+{
+    if (SDL_HasMainCallbacks() && !SDL_IsMainCallbackIterationDue()) {
+        SDL_PumpEventMaintenance();
+        return;
+    }
+
+    SDL_OnWindowLiveResizeUpdate(window);
 }
 
 static void SDL_CheckWindowSafeAreaChanged(SDL_Window *window)
@@ -4854,7 +4992,9 @@ void SDL_QuitVideo(void)
 #endif
     SDL_QuitTouch();
     SDL_QuitMouse();
+#if 0 // This was moved to the end so video quit can remove keyboards and keymaps
     SDL_QuitKeyboard();
+#endif
     SDL_QuitSubSystem(SDL_INIT_EVENTS);
 
     SDL_EnableScreenSaver();
@@ -4892,6 +5032,9 @@ void SDL_QuitVideo(void)
     }
     _this->free(_this);
     _this = NULL;
+
+    // This needs to happen after the video driver has removed its keyboards and stopped sending key events
+    SDL_QuitKeyboard();
 
     // This needs to happen after the video subsystem has removed pen data
     SDL_QuitPen();
@@ -5786,6 +5929,21 @@ bool SDL_GL_GetSwapInterval(int *interval)
     }
 }
 
+bool SDL_GL_GetDrawableSizeInPixels(SDL_Window *window, int *w, int *h)
+{
+    CHECK_WINDOW_MAGIC(window, false);
+
+    if (!(window->flags & SDL_WINDOW_OPENGL)) {
+        return SDL_SetError(NOT_AN_OPENGL_WINDOW);
+    }
+
+    if (_this->GL_GetDrawableSize &&
+        _this->GL_GetDrawableSize(_this, window, w, h)) {
+        return true;
+    }
+    return SDL_GetWindowSizeInPixels(window, w, h);
+}
+
 bool SDL_GL_SwapWindow(SDL_Window *window)
 {
     CHECK_WINDOW_MAGIC(window, false);
@@ -6319,6 +6477,12 @@ bool SDL_ShowSimpleMessageBox(SDL_MessageBoxFlags flags, const char *title, cons
 #endif
 }
 
+// The mouse can't leave the window, e.g. a single fullscreen window on a console
+bool SDL_WindowsCantLoseFocus(void)
+{
+    return _this && (_this->device_caps & VIDEO_DEVICE_CAPS_WINDOWS_CANT_LOSE_FOCUS);
+}
+
 bool SDL_ShouldAllowTopmost(void)
 {
     return SDL_GetHintBoolean(SDL_HINT_WINDOW_ALLOW_TOPMOST, true);
@@ -6437,6 +6601,7 @@ void SDL_OnApplicationDidEnterForeground(void)
         SDL_Window *window;
         for (window = _this->windows; window; window = window->next) {
             SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESTORED, 0, 0);
+            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
         }
 
         // Restore focus to the window that had it before we went into the background
@@ -6648,11 +6813,22 @@ void *SDL_Metal_GetLayer(SDL_MetalView view)
 
 bool SDL_WGPU_CreateSurface(SDL_Window *window, WGPUInstance instance, WGPUSurface *surface)
 {
-    if (_this && _this->WGPU_CreateSurface) {
-        return _this->WGPU_CreateSurface(_this, window, instance, surface);
-    } else {
-        return SDL_SetError("WebGPU is not supported.");
+    CHECK_WINDOW_MAGIC(window, false);
+
+    if (!_this->WGPU_CreateSurface) {
+        SDL_Unsupported();
+        return false;
     }
+
+    CHECK_PARAM(!instance) {
+        return SDL_InvalidParamError("instance");
+    }
+
+    CHECK_PARAM(!surface) {
+        return SDL_InvalidParamError("surface");
+    }
+
+    return _this->WGPU_CreateSurface(_this, window, instance, surface);
 }
 
 void SDL_WGPU_DestroySurface(WGPUSurface surface)

@@ -22,6 +22,8 @@
 
 #ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN
 
+#include <emscripten/threading.h>
+
 #include "../SDL_sysvideo.h"
 #include "../SDL_pixels_c.h"
 #include "../../events/SDL_events_c.h"
@@ -178,6 +180,7 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     device->UpdateWindowFramebuffer = Emscripten_UpdateWindowFramebuffer;
     device->DestroyWindowFramebuffer = Emscripten_DestroyWindowFramebuffer;
 
+#ifdef SDL_VIDEO_OPENGL_ES2
     device->GL_LoadLibrary = Emscripten_GLES_LoadLibrary;
     device->GL_GetProcAddress = Emscripten_GLES_GetProcAddress;
     device->GL_UnloadLibrary = Emscripten_GLES_UnloadLibrary;
@@ -187,6 +190,7 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     device->GL_GetSwapInterval = Emscripten_GLES_GetSwapInterval;
     device->GL_SwapWindow = Emscripten_GLES_SwapWindow;
     device->GL_DestroyContext = Emscripten_GLES_DestroyContext;
+#endif
 
 #ifdef SDL_VIDEO_WEBGPU
     device->WGPU_CreateSurface = Emscripten_WGPU_CreateSurface;
@@ -201,8 +205,14 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     return device;
 }
 
-static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, int *buttonID) {
-    if (emscripten_has_asyncify() && SDL_GetHintBoolean(SDL_HINT_EMSCRIPTEN_ASYNCIFY, true)) {
+static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, int *buttonID)
+{
+    const bool browser_thread = emscripten_is_main_browser_thread();
+    *buttonID = -1;
+
+    // A worker can wait for a real modal dialog without blocking the browser.
+    if (messageboxdata->numbuttons > 0 &&
+        (!browser_thread || (emscripten_has_asyncify() && SDL_GetHintBoolean(SDL_HINT_EMSCRIPTEN_ASYNCIFY, true)))) {
         char dialog_background[32];
         char dialog_color[32];
         char button_border[32];
@@ -235,7 +245,7 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
         // TODO: Handle parent window when multiple windows can be added in Emscripten builds
         char dialog_id[64];
         SDL_snprintf(dialog_id, sizeof(dialog_id), "SDL3_messagebox_%u", SDL_rand_bits());
-        EM_ASM({
+        MAIN_THREAD_EM_ASM({
             var title = UTF8ToString($0);
             var message = UTF8ToString($1);
             var background = UTF8ToString($2);
@@ -259,14 +269,29 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
             p.innerText = message;
             dialog.append(p);
 
-            dialog.showModal();
+            // Keep the window's SDL keyboard handler from consuming the
+            // dialog's native Tab and Space behavior or forwarding keystrokes.
+            dialog.addEventListener("keydown", function(e) {
+                e.stopPropagation();
+                // Enter and Space activate a focused button after native Tab navigation.
+                var button = e.key === "Escape" ? dialog.escapeButton : null;
+                if (e.key === "Enter" && e.target.tagName !== "BUTTON") {
+                    button = dialog.returnButton;
+                }
+                if (button) {
+                    e.preventDefault();
+                    button.click();
+                }
+            });
+            dialog.addEventListener("keypress", e => e.stopPropagation());
+            dialog.addEventListener("keyup", e => e.stopPropagation());
         }, messageboxdata->title, messageboxdata->message, dialog_background, dialog_color, dialog_id);
 
         int i;
         for (i = 0; i < messageboxdata->numbuttons; ++i) {
             SDL_MessageBoxButtonData button = messageboxdata->buttons[i];
 
-            const int created = EM_ASM_INT({
+            const int created = MAIN_THREAD_EM_ASM_INT({
                     var dialog_id = UTF8ToString($0);
                     var text = UTF8ToString($1);
                     var responseId = $2;
@@ -286,18 +311,12 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
                     button.style.borderColor = border;
                     button.style.backgroundColor = background;
 
-                    dialog.addEventListener('keydown', function(e) {
-                        if (clickOnReturn && e.key === "Enter") {
-                            e.preventDefault();
-                            button.click();
-                        } else if (clickOnEscape && e.key === "Escape") {
-                            e.preventDefault();
-                            button.click();
-                        }
-                    });
-                    dialog.addEventListener('cancel', function(e){
-                        e.preventDefault();
-                    });
+                    if (clickOnReturn) {
+                        dialog.returnButton = button;
+                    }
+                    if (clickOnEscape) {
+                        dialog.escapeButton = button;
+                    }
 
                     button.onmouseenter = function(e){
                         button.style.backgroundColor = hovered;
@@ -323,51 +342,68 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
             );
 
             if (!created) {
+                return SDL_SetError("Message box was removed before it could be displayed");
+            }
+        }
+
+        if (!MAIN_THREAD_EM_ASM_INT({
+            var dialog = document.getElementById(UTF8ToString($0));
+            if (!dialog) {
                 return false;
             }
-        }
-
-        while (true) {
-            // give back control to browser for screen refresh
-            emscripten_sleep(0);
-
-            const int dialog_open = EM_ASM_INT({
-                var dialog_id = UTF8ToString($0);
-
-                var dialog = document.getElementById(dialog_id);
-                if (!dialog) {
-                    return false;
+            try {
+                dialog.showModal();
+                if (dialog.returnButton) {
+                    dialog.returnButton.focus();
                 }
-                return dialog.open;
-            }, dialog_id);
-
-            if (dialog_open) {
-                continue;
+                return true;
+            } catch (e) {
+                dialog.remove();
+                return false;
             }
-
-            *buttonID = EM_ASM_INT({
-                var dialog_id = UTF8ToString($0);
-                var dialog = document.getElementById(dialog_id);
-                if (!dialog) {
-                    return 0;
-                }
-                try
-                {
-                    return parseInt(dialog.returnValue);
-                }
-                catch(e)
-                {
-                    return 0;
-                }
-            }, dialog_id);
-            break;
+        }, dialog_id)) {
+            return SDL_SetError("Could not display the message box");
         }
 
+        do {
+            if (browser_thread) {
+                emscripten_sleep(0);
+            } else {
+                emscripten_thread_sleep(10);
+            }
+        } while (MAIN_THREAD_EM_ASM_INT({
+            var dialog = document.getElementById(UTF8ToString($0));
+            return !!(dialog && dialog.open);
+        }, dialog_id));
+
+        *buttonID = MAIN_THREAD_EM_ASM_INT({
+            var dialog = document.getElementById(UTF8ToString($0));
+            if (!dialog) {
+                return -1;
+            }
+            dialog.remove();
+            return dialog.returnValue === "" ? -1 : Number(dialog.returnValue);
+        }, dialog_id);
     } else {
-        // Cannot add elements to DOM and block without Asyncify. So, fall back to the alert function.
-        EM_ASM({
-            alert(UTF8ToString($0) + "\n\n" + UTF8ToString($1));
-        }, messageboxdata->title, messageboxdata->message);
+        // A synchronous browser call can acknowledge a message or confirm
+        // one action. It can't present multiple application-defined choices.
+        if (messageboxdata->numbuttons > 1) {
+            return SDL_SetError("Multiple message box buttons require Asyncify, JSPI or a worker thread");
+        }
+
+        const SDL_MessageBoxButtonData *button = messageboxdata->numbuttons ? messageboxdata->buttons : NULL;
+        if (!button || (button->flags & SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT)) {
+            MAIN_THREAD_EM_ASM({
+                alert(UTF8ToString($0) + "\n\n" + UTF8ToString($1));
+            }, messageboxdata->title, messageboxdata->message);
+            if (button) {
+                *buttonID = button->buttonID;
+            }
+        } else if (MAIN_THREAD_EM_ASM_INT({
+            return confirm(UTF8ToString($0) + "\n\n" + UTF8ToString($1) + "\n\n" + UTF8ToString($2));
+        }, messageboxdata->title, messageboxdata->message, button->text)) {
+            *buttonID = button->buttonID;
+        }
     }
     return true;
 }
@@ -455,10 +491,12 @@ static void Emscripten_PumpEvents(SDL_VideoDevice *_this)
         // we assume you've set a mainloop by the time you've called pumpevents, so we delay initial SetInterval changes until then.
         // otherwise you'll get a warning on the javascript console.
         pumpevents_has_run = true;
+#ifdef SDL_VIDEO_OPENGL_ES2
         if (pending_swap_interval >= 0) {
             Emscripten_GLES_SetSwapInterval(_this, pending_swap_interval);
             pending_swap_interval = -1;
         }
+#endif
     }
 }
 
@@ -586,6 +624,8 @@ static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, 
         return false;
     }
 
+    wdata->queued_fullscreen_request = -1;
+
     selector = SDL_GetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR);
     if (!selector || !*selector) {
         selector = SDL_GetStringProperty(props, SDL_PROP_WINDOW_CREATE_EMSCRIPTEN_CANVAS_ID_STRING, "#canvas");
@@ -608,11 +648,11 @@ static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, 
     emscripten_set_canvas_element_size(wdata->canvas_id, 1, 1);
     emscripten_get_element_css_size(wdata->canvas_id, &css_w, &css_h);
 
-    wdata->external_size = SDL_floor(css_w) != 1 || SDL_floor(css_h) != 1;
+    wdata->external_size = SDL_lround(css_w) != 1 || SDL_lround(css_h) != 1;
     if (wdata->external_size) {
         fill_document = false;  // can't be resizable if something else is controlling it.
-        window->w = (int) css_w;
-        window->h = (int) css_h;
+        window->w = (int) SDL_lround(css_w);
+        window->h = (int) SDL_lround(css_h);
     }
 
     wdata->window = window;
@@ -722,7 +762,10 @@ static SDL_FullscreenResult Emscripten_SetWindowFullscreen(SDL_VideoDevice *_thi
         data = window->internal;
 
         if (data->fullscreen_change_in_progress) {
-            return SDL_FULLSCREEN_FAILED;;
+            if ((fullscreen == SDL_FULLSCREEN_OP_ENTER) || (fullscreen == SDL_FULLSCREEN_OP_LEAVE)) {
+                data->queued_fullscreen_request = (int) fullscreen;  // LEAVE happens to be zero, ENTER happens to be 1.
+            }
+            return SDL_FULLSCREEN_PENDING;
         }
 
         EmscriptenFullscreenChangeEvent fsevent;
@@ -777,57 +820,86 @@ static void Emscripten_SetWindowTitle(SDL_VideoDevice *_this, SDL_Window *window
     emscripten_set_window_title(window->title);
 }
 
+static void remove_icons()
+{
+    // Remove the favicons we set, if any
+    MAIN_THREAD_EM_ASM({
+        var links = document.querySelectorAll("link[rel~='icon']");
+        links.forEach((link) => {
+            if (!link) {
+                return;
+            }
+
+            if (link.href && link.href.startsWith('blob:')) {
+                URL.revokeObjectURL(link.href);
+            }
+
+            link.parentNode.removeChild(link);
+        });
+    });
+}
+
 static bool Emscripten_SetWindowIcon(SDL_VideoDevice *_this, SDL_Window *window, SDL_Surface *icon)
 {
-    // Create dynamic memory stream for PNG encoding
-    SDL_IOStream *stream = SDL_IOFromDynamicMem();
-    if (!stream) {
+    if (!icon) {
+        remove_icons();
+        return true;
+    }
+
+    SDL_Surface **images = SDL_GetSurfaceImages(icon, NULL);
+    if (!images) {
         return false;
     }
 
-    // Encode icon to PNG using SDL's native PNG encoder
-    if (!SDL_SavePNG_IO(icon, stream, false)) {
-        SDL_CloseIO(stream);
-        return false;
-    }
+    remove_icons();
 
-    // Get the PNG data from the stream
-    void *png_data = SDL_GetPointerProperty(
-        SDL_GetIOProperties(stream),
-        SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER,
-        NULL
-    );
-    size_t png_size = (size_t)SDL_GetIOSize(stream);
+    for (int i = 0; images[i]; ++i) {
+        if (!images[i]) {
+            continue;
+        }
 
-    // Pass PNG data to JavaScript
-    MAIN_THREAD_EM_ASM({
-        // Use `.slice` to make a copy of the data if we are dealing with a SharedArrayBuffer, or `.subarray` to create a
-        // view into the existing buffer if its non-shared.
-        var ptr = Number($0);
-        var len = Number($1);
-        var pngData = HEAPU8.buffer instanceof ArrayBuffer ? HEAPU8.subarray(ptr, ptr + len) : HEAPU8.slice(ptr, ptr + len);
+        SDL_IOStream *stream = SDL_IOFromDynamicMem();
+        if (!stream) {
+            continue;
+        }
 
-        var blob = new Blob([pngData], {type: 'image/png'});
-        var url = URL.createObjectURL(blob);
+        // Encode icon to PNG using SDL's native PNG encoder
+        if (!SDL_SavePNG_IO(images[i], stream, false)) {
+            SDL_CloseIO(stream);
+            continue;
+        }
 
-        // Set as favicon (create link element if it doesn't exist)
-        var link = document.querySelector("link[rel~='icon']");
-        if (!link) {
+        // Get the PNG data from the stream
+        void *png_data = SDL_GetPointerProperty(
+            SDL_GetIOProperties(stream),
+            SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER,
+            NULL
+        );
+        size_t png_size = (size_t)SDL_GetIOSize(stream);
+
+        // Pass PNG data to JavaScript
+        MAIN_THREAD_EM_ASM({
+            // Use `.slice` to make a copy of the data if we are dealing with a SharedArrayBuffer, or `.subarray` to create a
+            // view into the existing buffer if its non-shared.
+            var ptr = Number($0);
+            var len = Number($1);
+            var pngData = HEAPU8.buffer instanceof ArrayBuffer ? HEAPU8.subarray(ptr, ptr + len) : HEAPU8.slice(ptr, ptr + len);
+
+            var blob = new Blob([pngData], {type: 'image/png'});
+            var url = URL.createObjectURL(blob);
+
+            // Add favicon
             link = document.createElement('link');
             link.rel = 'icon';
+            link.href = url;
             link.type = 'image/png';
+            link.sizes = Number($2) + 'x' + Number($3);
             document.head.appendChild(link);
-        }
+        }, png_data, png_size, images[i]->w, images[i]->h);
 
-        // Revoke old URL if it exists to prevent memory leaks
-        if (link.href && link.href.startsWith('blob:')) {
-            URL.revokeObjectURL(link.href);
-        }
+        SDL_CloseIO(stream);
+    }
 
-        link.href = url;
-    }, png_data, png_size);
-
-    SDL_CloseIO(stream);
     return true;
 }
 
