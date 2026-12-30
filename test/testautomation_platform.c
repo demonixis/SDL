@@ -415,77 +415,37 @@ static int SDLCALL platform_testSetErrorInvalidInput(void *arg)
 #pragma GCC diagnostic pop
 #endif
 
+static void checkPowerInfo(bool wantSeconds, bool wantPercent)
+{
+    int seconds = -2;
+    int percent = -2;
+    const SDL_PowerState state = SDL_GetPowerInfo(wantSeconds ? &seconds : NULL, wantPercent ? &percent : NULL);
+    const bool unavailable = state == SDL_POWERSTATE_NO_BATTERY || state == SDL_POWERSTATE_UNKNOWN;
+
+    SDLTest_AssertCheck(state >= SDL_POWERSTATE_UNKNOWN && state <= SDL_POWERSTATE_CHARGED,
+                        "SDL_GetPowerInfo(%s, %s) returned a valid state (%i)",
+                        wantSeconds ? "&seconds" : "NULL", wantPercent ? "&percent" : "NULL", (int)state);
+    if (wantSeconds) {
+        SDLTest_AssertCheck(unavailable ? seconds == -1 : seconds >= -1,
+                            "SDL_GetPowerInfo() returned valid seconds (%i) for state %i", seconds, (int)state);
+    }
+    if (wantPercent) {
+        SDLTest_AssertCheck(unavailable ? percent == -1 : (percent >= -1 && percent <= 100),
+                            "SDL_GetPowerInfo() returned a valid percentage (%i) for state %i", percent, (int)state);
+    }
+}
+
 /**
  * Tests SDL_GetPowerInfo
  * \sa SDL_GetPowerInfo
  */
 static int SDLCALL platform_testGetPowerInfo(void *arg)
 {
-    SDL_PowerState state;
-    SDL_PowerState stateAgain;
-    int secs;
-    int secsAgain;
-    int pct;
-    int pctAgain;
-
-    state = SDL_GetPowerInfo(&secs, &pct);
-    SDLTest_AssertPass("SDL_GetPowerInfo()");
-    SDLTest_AssertCheck(
-        state == SDL_POWERSTATE_UNKNOWN ||
-            state == SDL_POWERSTATE_ON_BATTERY ||
-            state == SDL_POWERSTATE_NO_BATTERY ||
-            state == SDL_POWERSTATE_CHARGING ||
-            state == SDL_POWERSTATE_CHARGED,
-        "SDL_GetPowerInfo(): state %i is one of the expected values",
-        (int)state);
-
-    if (state == SDL_POWERSTATE_ON_BATTERY) {
-        SDLTest_AssertCheck(
-            secs >= 0,
-            "SDL_GetPowerInfo(): on battery, secs >= 0, was: %i",
-            secs);
-        SDLTest_AssertCheck(
-            (pct >= 0) && (pct <= 100),
-            "SDL_GetPowerInfo(): on battery, pct=[0,100], was: %i",
-            pct);
-    }
-
-    if (state == SDL_POWERSTATE_UNKNOWN ||
-        state == SDL_POWERSTATE_NO_BATTERY) {
-        SDLTest_AssertCheck(
-            secs == -1,
-            "SDL_GetPowerInfo(): no battery, secs == -1, was: %i",
-            secs);
-        SDLTest_AssertCheck(
-            pct == -1,
-            "SDL_GetPowerInfo(): no battery, pct == -1, was: %i",
-            pct);
-    }
-
-    /* Partial return value variations */
-    stateAgain = SDL_GetPowerInfo(&secsAgain, NULL);
-    SDLTest_AssertCheck(
-        state == stateAgain,
-        "State %i returned when only 'secs' requested",
-        stateAgain);
-    SDLTest_AssertCheck(
-        secs == secsAgain,
-        "Value %i matches when only 'secs' requested",
-        secsAgain);
-    stateAgain = SDL_GetPowerInfo(NULL, &pctAgain);
-    SDLTest_AssertCheck(
-        state == stateAgain,
-        "State %i returned when only 'pct' requested",
-        stateAgain);
-    SDLTest_AssertCheck(
-        pct == pctAgain,
-        "Value %i matches when only 'pct' requested",
-        pctAgain);
-    stateAgain = SDL_GetPowerInfo(NULL, NULL);
-    SDLTest_AssertCheck(
-        state == stateAgain,
-        "State %i returned when no value requested",
-        stateAgain);
+    /* Power status can change between calls, so check each result independently. */
+    checkPowerInfo(true, true);
+    checkPowerInfo(true, false);
+    checkPowerInfo(false, true);
+    checkPowerInfo(false, false);
 
     return TEST_COMPLETED;
 }

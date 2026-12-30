@@ -30,16 +30,17 @@ bool SDL_GetPowerInfo_Emscripten(SDL_PowerState *state, int *seconds, int *perce
     EmscriptenBatteryEvent batteryState;
     int haveBattery = 0;
 
-    if (emscripten_get_battery_status(&batteryState) == EMSCRIPTEN_RESULT_NOT_SUPPORTED) {
+    if (emscripten_get_battery_status(&batteryState) != EMSCRIPTEN_RESULT_SUCCESS) {
         return false;
     }
+
+    *seconds = -1;
+    *percent = -1;
 
     haveBattery = batteryState.level != 1.0 || !batteryState.charging || batteryState.chargingTime != 0.0;
 
     if (!haveBattery) {
         *state = SDL_POWERSTATE_NO_BATTERY;
-        *seconds = -1;
-        *percent = -1;
         return true;
     }
 
@@ -49,8 +50,13 @@ bool SDL_GetPowerInfo_Emscripten(SDL_PowerState *state, int *seconds, int *perce
         *state = SDL_POWERSTATE_ON_BATTERY;
     }
 
-    *seconds = (int)batteryState.dischargingTime;
-    *percent = (int)batteryState.level * 100;
+    // The Battery Status API reports infinity when discharge time is unknown.
+    if (batteryState.dischargingTime >= 0.0 && batteryState.dischargingTime <= SDL_MAX_SINT32) {
+        *seconds = (int)batteryState.dischargingTime;
+    }
+    if (batteryState.level >= 0.0 && batteryState.level <= 1.0) {
+        *percent = (int)(batteryState.level * 100.0 + 0.5);
+    }
 
     return true;
 }

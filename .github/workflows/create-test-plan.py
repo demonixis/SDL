@@ -105,7 +105,7 @@ class VitaGLES(Enum):
     Pvr = "pvr"
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class JobSpec:
     name: str
     priority: bool
@@ -129,6 +129,7 @@ class JobSpec:
     apple_archs: Optional[set[AppleArch]] = None
     msvc_project: Optional[str] = None
     msvc_arch: Optional[MsvcArch] = None
+    run_installed_tests: bool = False
     clang_cl: bool = False
     gdk: bool = False
     vita_gles: Optional[VitaGLES] = None
@@ -150,7 +151,7 @@ JOB_SPECS = {
     "msvc-clang-x86": JobSpec(name="Windows (MSVC, clang-cl x86)",          priority=False, os=JobOs.WindowsLatest,     platform=SdlPlatform.Msvc,        artifact="SDL-clang-cl-x86",       msvc_arch=MsvcArch.X86,   clang_cl=True, ),
     "msvc-gdk-x64": JobSpec(name="GDK (MSVC, x64)",                         priority=False, os=JobOs.Windows2022,       platform=SdlPlatform.Msvc,        artifact="SDL-VC-GDK",             msvc_arch=MsvcArch.X64,   msvc_project="VisualC-GDK/SDL.sln", gdk=True, no_cmake=True, ),
     "ubuntu-22.04": JobSpec(name="Ubuntu 22.04",                            priority=False, os=JobOs.Ubuntu22_04,       platform=SdlPlatform.Linux,       artifact="SDL-ubuntu22.04", ),
-    "ubuntu-latest": JobSpec(name="Ubuntu (latest)",                        priority=False, os=JobOs.UbuntuLatest,      platform=SdlPlatform.Linux,       artifact="SDL-ubuntu-latest",                                             dawn_webgpu=True, ),
+    "ubuntu-latest": JobSpec(name="Ubuntu (latest)",                        priority=False, os=JobOs.UbuntuLatest,      platform=SdlPlatform.Linux,       artifact="SDL-ubuntu-latest",                                             dawn_webgpu=True, run_installed_tests=True),
     "ubuntu-24.04-arm64": JobSpec(name="Ubuntu 24.04 (ARM64)",              priority=False, os=JobOs.Ubuntu24_04_arm,   platform=SdlPlatform.Linux,       artifact="SDL-ubuntu24.04-arm64", ),
     "steamrt3": JobSpec(name="Steam Linux Runtime 3.0 (x86_64)",            priority=False, os=JobOs.UbuntuLatest,      platform=SdlPlatform.Linux,       artifact="SDL-steamrt3",           container="registry.gitlab.steamos.cloud/steamrt/sniper/sdk:latest" ),
     "steamrt4": JobSpec(name="Steam Linux Runtime 4.0 (x86_64)",            priority=True,  os=JobOs.UbuntuLatest,      platform=SdlPlatform.Linux,       artifact="SDL-steamrt4",           container="registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk:latest", more_hard_deps = True, ),
@@ -275,8 +276,9 @@ class JobDetails:
     setup_gage_sdk_path: str = ""
     binutils_strings: str = "strings"
     ctest_args: str = ""
-    dawn_platform: bool = False
+    setup_dawn: bool = False
     allow_failure: bool = False
+    run_installed_tests: bool = False
 
     def to_workflow(self, enable_artifacts: bool) -> dict[str, str|bool]:
         data = {
@@ -350,8 +352,9 @@ class JobDetails:
             "setup-ngage-sdk-path": self.setup_gage_sdk_path,
             "binutils-strings": self.binutils_strings,
             "ctest-args": self.ctest_args,
-            "dawn-platform": self.dawn_platform,
+            "setup-dawn": self.setup_dawn,
             "allow-failure": self.allow_failure,
+            "run-installed-tests": self.run_installed_tests,
         }
         return {k: v for k, v in data.items() if v != ""}
 
@@ -367,7 +370,7 @@ def my_shlex_join(s):
     return " ".join(escape(s))
 
 
-def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args: list[str], commit: str) -> JobDetails:
+def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args: list[str], commit: str, run_full_workflows: bool) -> JobDetails:
     job = JobDetails(
         name=spec.name,
         key=key,
@@ -527,7 +530,6 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
                     "libdbus-1-dev",
                     "libibus-1.0-dev",
                     "libudev-dev",
-                    "fcitx-libs-dev",
                     "libfribidi-dev",
                     # testffmpeg
                     "libavcodec-dev",
@@ -536,6 +538,9 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
                     "libswresample-dev",
                     "libswscale-dev",
                 ))
+                if spec.run_installed_tests:
+                    job.apt_packages.append("gnome-desktop-testing")
+                    job.run_installed_tests = True
                 match = re.match(r"ubuntu-(?P<year>[0-9]+)\.(?P<month>[0-9]+|latest).*", spec.os.value)
                 ubuntu_ge_24 = True
                 if match and match["month"] != "latest":
@@ -549,7 +554,8 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
                 ))
                 if spec.dawn_webgpu:
                     job.cmake_arguments.append("-DDawn_DIR=${Dawn_DIR}")
-                    job.dawn_platform = "ubuntu-latest"
+                    job.setup_dawn = True
+                    job.cmake_arguments.append("-DSDL_WEBGPU=ON")
             job.ccache = True
             if trackmem_symbol_names:
                 # older libunwind is slow
@@ -669,7 +675,6 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
                 job.cflags.append("-fPIC")
                 job.cxxflags.append("-fPIC")
         case SdlPlatform.Emscripten:
-            emscripten_tests = not spec.priority
             job.clang_tidy = False  # clang-tidy does not understand -gsource-map
             job.shared = False
             job.ccache = True
@@ -696,7 +701,7 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
                 "chromedriver --version",
             ))
             job.static_lib = StaticLibType.A
-            if emscripten_tests:
+            if run_full_workflows:
                 job.setup_python = True
                 job.pypi_packages.append("selenium")
             else:
@@ -838,7 +843,7 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
                 job.msys2_packages.append(f"{msys2_env}-ccache")
             if spec.dawn_webgpu:
                 job.cmake_arguments.append("-DDawn_DIR=${Dawn_DIR}")
-                job.dawn_platform = "windows-latest"
+                job.setup_dawn = True
         case SdlPlatform.Cygwin:
             job.ccache = False # Missing evict-older-than option
             job.clang_tidy = False # error finding files [clang-diagnostic-error] cause might be space in command path
@@ -886,7 +891,7 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
                     job.cpactions_version = "15.1"
                     job.cpactions_arch = "x86-64"
                     job.cpactions_setup_cmd = "sudo pkg update"
-                    job.cpactions_install_cmd = "sudo pkg install -y cmake-core ninja pkgconf libXcursor libXext libXinerama libXi libXfixes libXrandr libXScrnSaver libXxf86vm wayland wayland-protocols libxkbcommon mesa-libs libglvnd evdev-proto libinotify alsa-lib jackit pipewire pulseaudio sndio dbus zh-fcitx ibus libudev-devd"
+                    job.cpactions_install_cmd = "sudo pkg install -y cmake-core ninja pkgconf libXcursor libXext libXinerama libXi libXfixes libXrandr libXScrnSaver libXxf86vm wayland wayland-protocols libxkbcommon mesa-libs libglvnd evdev-proto libinotify alsa-lib jackit pipewire pulseaudio sndio dbus ibus libudev-devd"
                     job.cmake_arguments.extend((
                         "-DSDL_CHECK_REQUIRED_INCLUDES=/usr/local/include",
                         "-DSDL_CHECK_REQUIRED_LINK_OPTIONS=-L/usr/local/lib",
@@ -971,7 +976,7 @@ def spec_to_job(spec: JobSpec, key: str, trackmem_symbol_names: bool, ctest_args
     return job
 
 
-def spec_to_platform(spec: JobSpec, key: str, commit: str, enable_artifacts: bool, trackmem_symbol_names: bool, ctest_args:list[str]) -> dict[str, str|bool]:
+def spec_to_platform(spec: JobSpec, key: str, commit: str, enable_artifacts: bool, trackmem_symbol_names: bool, ctest_args:list[str], run_full_workflows: bool) -> dict[str, str|bool]:
     logger.info("spec=%r", spec)
     job = spec_to_job(
         spec,
@@ -979,6 +984,7 @@ def spec_to_platform(spec: JobSpec, key: str, commit: str, enable_artifacts: boo
         trackmem_symbol_names=trackmem_symbol_names,
         ctest_args=ctest_args,
         commit=commit,
+        run_full_workflows=run_full_workflows,
     )
     logger.info("job=%r", job)
     platform = job.to_workflow(enable_artifacts=enable_artifacts)
@@ -1026,9 +1032,11 @@ def main():
             for m in re.finditer(r"\[sdl-ci-ctest-args? (.*)]", commit_message, flags=re.M):
                 ctest_args.extend(shlex.split(m.group(1)))
 
+    run_full_workflows = True
     if not filters:
         if args.priority_only:
             filters.extend(spec_id for spec_id, spec in JOB_SPECS.items() if spec.priority)
+            run_full_workflows = False
         else:
             filters.append("*")
 
@@ -1036,7 +1044,7 @@ def main():
 
     all_level_platforms = {}
 
-    all_platforms = {key: spec_to_platform(spec, key=key, commit=args.commit, enable_artifacts=args.enable_artifacts, trackmem_symbol_names=args.trackmem_symbol_names, ctest_args=ctest_args) for key, spec in JOB_SPECS.items()}
+    all_platforms = {key: spec_to_platform(spec=spec, key=key, commit=args.commit, enable_artifacts=args.enable_artifacts, trackmem_symbol_names=args.trackmem_symbol_names, ctest_args=ctest_args, run_full_workflows=run_full_workflows) for key, spec in JOB_SPECS.items()}
 
     for level_i, level_keys in enumerate(all_level_keys, 1):
         level_key = f"level{level_i}"
