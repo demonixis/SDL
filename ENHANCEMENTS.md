@@ -4,6 +4,14 @@ This fork of [libsdl-org/SDL](https://github.com/libsdl-org/SDL) tracks upstream
 
 Only major additions and behavioral changes are listed here; minor fixes and maintenance commits are tracked in the git history.
 
+## SDL 3.5 GPU compatibility
+
+Use the headers and language bindings for this branch with its SDL library. The existing enhanced usage bits and dynamic API slots retain their values. To avoid collisions, the new texture flags `GRAPHICS_STORAGE_WRITE` and `GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE` use bits 10 and 11. The buffer flags `GRAPHICS_STORAGE_WRITE` and `QUERY` use bits 8 and 9.
+
+Use `SDL_BeginGPURenderPassEx()` for multiview and foveation, or `SDL_BeginGPURenderPass2()` for graphics storage writes, occlusion queries, per-pass timestamps and 32-bit depth target layers. The two APIs share a driver path. Each accepts its own set of options.
+
+The Vulkan backend now follows the upstream requirements for conformant devices, including precise occlusion queries and fragment storage writes. Set `SDL_PROP_GPU_DEVICE_CREATE_FEATURE_VERTEX_STAGE_STORAGE_WRITE_BOOLEAN` to false when vertex storage writes are unnecessary. Use the native Metal backend on Apple platforms that previously relied on the Vulkan portability subset.
+
 ## GPU Fixes and Synchronization
 
 - **Vulkan compute sampler barriers** (`src/gpu/vulkan/SDL_gpu_vulkan.c`): Includes `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` in `VULKAN_TEXTURE_USAGE_MODE_SAMPLER` source and destination barrier stage masks so compute passes sampling render/copy outputs synchronize properly without CPU waits.
