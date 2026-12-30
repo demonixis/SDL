@@ -22,6 +22,8 @@
 
 #ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN
 
+#include <emscripten/threading.h>
+
 #include "../SDL_sysvideo.h"
 #include "../SDL_pixels_c.h"
 #include "../../events/SDL_events_c.h"
@@ -34,6 +36,10 @@
 #include "SDL_emscriptenmouse.h"
 #include "SDL_emscriptenwgpu.h"
 
+#if defined(SDL_VIDEO_OPENGL_ES2) && !defined(__EMSCRIPTEN_PTHREADS__)
+#include <GLES2/gl2.h>
+#endif
+
 #define EMSCRIPTENVID_DRIVER_NAME "emscripten"
 
 // Initialization/Query functions
@@ -44,6 +50,8 @@ static bool Emscripten_GetDisplayUsableBounds(SDL_VideoDevice *_this, SDL_VideoD
 
 static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID create_props);
 static void Emscripten_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window);
+static void Emscripten_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window);
+static void Emscripten_HideWindow(SDL_VideoDevice *_this, SDL_Window *window);
 static void Emscripten_SetWindowResizable(SDL_VideoDevice *_this, SDL_Window * window, bool resizable);
 static void Emscripten_GetWindowSizeInPixels(SDL_VideoDevice *_this, SDL_Window *window, int *w, int *h);
 static void Emscripten_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window);
@@ -154,6 +162,9 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     device->GetDisplayUsableBounds = Emscripten_GetDisplayUsableBounds;
     device->SetDisplayMode = Emscripten_SetDisplayMode;
 
+    // Only the browser knows when fullscreen takes effect and what size
+    // the canvas will have. Don't report the desktop over the old backing.
+    device->device_caps = VIDEO_DEVICE_CAPS_SENDS_FULLSCREEN_DIMENSIONS;
     device->PumpEvents = Emscripten_PumpEvents;
 
     device->CreateSDLWindow = Emscripten_CreateWindow;
@@ -162,9 +173,9 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     /*device->SetWindowPosition = Emscripten_SetWindowPosition;*/
     device->SetWindowSize = Emscripten_SetWindowSize;
     device->SetWindowResizable = Emscripten_SetWindowResizable;
-    /*device->ShowWindow = Emscripten_ShowWindow;
+    device->ShowWindow = Emscripten_ShowWindow;
     device->HideWindow = Emscripten_HideWindow;
-    device->RaiseWindow = Emscripten_RaiseWindow;
+    /*device->RaiseWindow = Emscripten_RaiseWindow;
     device->MaximizeWindow = Emscripten_MaximizeWindow;
     device->MinimizeWindow = Emscripten_MinimizeWindow;
     device->RestoreWindow = Emscripten_RestoreWindow;
@@ -178,6 +189,7 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     device->UpdateWindowFramebuffer = Emscripten_UpdateWindowFramebuffer;
     device->DestroyWindowFramebuffer = Emscripten_DestroyWindowFramebuffer;
 
+#ifdef SDL_VIDEO_OPENGL_ES2
     device->GL_LoadLibrary = Emscripten_GLES_LoadLibrary;
     device->GL_GetProcAddress = Emscripten_GLES_GetProcAddress;
     device->GL_UnloadLibrary = Emscripten_GLES_UnloadLibrary;
@@ -187,6 +199,7 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     device->GL_GetSwapInterval = Emscripten_GLES_GetSwapInterval;
     device->GL_SwapWindow = Emscripten_GLES_SwapWindow;
     device->GL_DestroyContext = Emscripten_GLES_DestroyContext;
+#endif
 
 #ifdef SDL_VIDEO_WEBGPU
     device->WGPU_CreateSurface = Emscripten_WGPU_CreateSurface;
@@ -379,6 +392,83 @@ VideoBootStrap Emscripten_bootstrap = {
     false
 };
 
+static void Emscripten_PrepareCanvasStyles(void)
+{
+    MAIN_THREAD_EM_ASM({
+        const SDL3 = Module['SDL3'];
+        if (SDL3.overrideStyles) {
+            return;
+        }
+
+        // Set properties one at a time. Restoring cssText could lose a
+        // shorthand that uses CSS variables.
+        SDL3.overrideStyles = (style, values, priority) => {
+            const saved = values.map(([name, value]) => {
+                const original = [name, style.getPropertyValue(name), style.getPropertyPriority(name)];
+                style.setProperty(name, value, priority);
+                return ({ name, original, value: style.getPropertyValue(name) });
+            });
+            return () => {
+                for (const { name, original, value } of saved) {
+                    // Leave subsequent edits by the page alone.
+                    if (style.getPropertyValue(name) === value && style.getPropertyPriority(name) === priority) {
+                        style.setProperty(...original);
+                    }
+                }
+            };
+        };
+
+        // Run a callback on the final layout. Size transitions would give
+        // it a frame in the middle, but other effects can keep running.
+        SDL3.withFinalLayout = (canvas, callback) => {
+            // Let pending style changes start their transitions first.
+            canvas.getBoundingClientRect();
+            const names = canvas.style.getPropertyValue("transition") ? (["transition"]) : (["transition-duration", "transition-delay"]);
+            const restore = SDL3.overrideStyles(canvas.style, names.map((name) => [name, "0s"]), "important");
+            try {
+                for (const animation of canvas.getAnimations()) {
+                    if (/width|height|size|ratio|padding|flex/.test(animation.transitionProperty)) {
+                        animation.finish();
+                    }
+                }
+                return callback();
+            } finally {
+                canvas.getBoundingClientRect();
+                restore();
+            }
+        };
+
+        SDL3.restoreCanvasStyles = (canvas) => {
+            if (canvas.SDL3_restore_styles) {
+                canvas.SDL3_restore_styles();
+                delete canvas.SDL3_restore_styles;
+            }
+        };
+
+        // Lay the canvas out as if its backing store had this size. The
+        // pixel density, rounding and the previous owner of a shared
+        // canvas can then never affect the page. Returns false if the page
+        // or an older browser doesn't allow it.
+        SDL3.setLayoutSize = (canvas, w, h) => {
+            SDL3.restoreCanvasStyles(canvas);
+            const css = getComputedStyle(canvas);
+            if (!("containIntrinsicWidth" in canvas.style) || (/size|strict/.test(css.contain) && css.containIntrinsicWidth !== "none")) {
+                return false;
+            }
+            const values = ([
+                ["contain", css.contain === "none" ? "size" : "strict"],
+                ["contain-intrinsic-width", w + "px"],
+                ["contain-intrinsic-height", h + "px"]
+            ]);
+            if (css.aspectRatio.startsWith("auto")) {
+                values.push(["aspect-ratio", "auto " + w + " / " + h]);
+            }
+            canvas.SDL3_restore_styles = SDL3.overrideStyles(canvas.style, values, "important");
+            return true;
+        };
+    });
+}
+
 bool Emscripten_VideoInit(SDL_VideoDevice *_this)
 {
     SDL_DisplayMode mode;
@@ -394,6 +484,7 @@ bool Emscripten_VideoInit(SDL_VideoDevice *_this)
     }
 
     Emscripten_InitMouse();
+    Emscripten_PrepareCanvasStyles();
 
     // Assume we have a mouse and keyboard
     SDL_AddKeyboard(SDL_DEFAULT_KEYBOARD_ID, NULL);
@@ -455,9 +546,25 @@ static void Emscripten_PumpEvents(SDL_VideoDevice *_this)
         // we assume you've set a mainloop by the time you've called pumpevents, so we delay initial SetInterval changes until then.
         // otherwise you'll get a warning on the javascript console.
         pumpevents_has_run = true;
+#ifdef SDL_VIDEO_OPENGL_ES2
         if (pending_swap_interval >= 0) {
             Emscripten_GLES_SetSwapInterval(_this, pending_swap_interval);
             pending_swap_interval = -1;
+        }
+#endif
+    }
+
+    // Revealing a canvas doesn't necessarily resize the browser window.
+    for (SDL_Window *window = _this->windows; window; window = window->next) {
+        SDL_WindowData *data = window->internal;
+        if (!data || !data->owns_canvas || (window->flags & SDL_WINDOW_HIDDEN)) {
+            continue;
+        }
+        const bool check_layout = data->size_state == CANVAS_WAITING_FOR_LAYOUT &&
+                                  ((window->flags & SDL_WINDOW_FULLSCREEN) ? data->fullscreen_on_parent : !(window->flags & SDL_WINDOW_FILL_DOCUMENT));
+        if (data->fullscreen_size_pending || check_layout) {
+            data->fullscreen_size_pending = false;
+            Emscripten_UpdateCanvasSize(data, NULL);
         }
     }
 }
@@ -465,6 +572,209 @@ static void Emscripten_PumpEvents(SDL_VideoDevice *_this)
 EMSCRIPTEN_KEEPALIVE void requestFullscreenThroughSDL(SDL_Window *window)
 {
     SDL_SetWindowFullscreen(window, true);
+}
+
+// 0 for windowed, 1 for a fullscreen parent, 2 for a fullscreen canvas.
+static int Emscripten_GetCanvasFullscreenState(SDL_WindowData *data)
+{
+    return MAIN_THREAD_EM_ASM_INT({
+        const active = document.fullscreenElement || document.webkitFullscreenElement;
+        const canvas = document.querySelector(UTF8ToString($0));
+        return active && active.contains(canvas) ? (active === canvas ? 2 : 1) : 0;
+    }, data->canvas_id);
+}
+
+// Measure the canvas in CSS pixels. Fails while it has no layout.
+bool Emscripten_GetCanvasCSSSize(SDL_WindowData *data, double *w, double *h)
+{
+    double size[2];
+    if (!MAIN_THREAD_EM_ASM_INT({
+        const canvas = document.querySelector(UTF8ToString($0));
+        if (!canvas) {
+            return 0;
+        }
+        const rect = Module['SDL3'].withFinalLayout(canvas, () => canvas.getBoundingClientRect());
+        const index = Module['SDL3'].CPtrToHeap32Index($1) / 2;
+        HEAPF64[index] = rect.width;
+        HEAPF64[index + 1] = rect.height;
+        return rect.width >= 0.5 && rect.height >= 0.5 ? 1 : 0;
+    }, data->canvas_id, size)) {
+        return false;
+    }
+    *w = size[0];
+    *h = size[1];
+    return true;
+}
+
+bool Emscripten_DetectCanvasSize(SDL_WindowData *data, double *w, double *h)
+{
+    // Measure the page's layout and check fullscreen in one browser task.
+    // On a worker, a fullscreen transition between calls could overwrite
+    // the windowed size.
+    double size[2];
+    const int external = MAIN_THREAD_EM_ASM_INT({
+        const canvas = document.querySelector(UTF8ToString($0));
+        if (!canvas) {
+            return -1;
+        }
+        const SDL3 = Module['SDL3'];
+        const active = document.fullscreenElement || document.webkitFullscreenElement;
+        // The browser stretches a fullscreen canvas. A child of a
+        // fullscreen element can still have an intrinsic size.
+        const pageSize = active && active.contains(canvas) ? 2 : 1;
+        const styled = !!canvas.SDL3_restore_styles;
+        return SDL3.withFinalLayout(canvas, () => {
+            const intrinsic = active !== canvas && SDL3.setLayoutSize(canvas, $2, $3);
+            const rect = canvas.getBoundingClientRect();
+            if (rect.width < 0.5 || rect.height < 0.5) {
+                return -1;
+            }
+            const index = SDL3.CPtrToHeap32Index($1) / 2;
+            HEAPF64[index] = rect.width;
+            HEAPF64[index + 1] = rect.height;
+            if (active !== canvas && !("containIntrinsicWidth" in canvas.style)) {
+                return Math.round(rect.width) !== canvas.width || Math.round(rect.height) !== canvas.height ? pageSize : 0;
+            }
+            if (!intrinsic) {
+                return pageSize;
+            }
+
+            // A percentage or keyword can still depend on the size of the
+            // canvas. Shrink its intrinsic size by a pixel along each axis
+            // and see if the layout follows all the way. The page sizes the
+            // axes that stay the same or share their space with a neighbor.
+            // Resizing the backing store would clear pixels.
+            const css = getComputedStyle(canvas);
+            const inset = (...edges) => css.boxSizing === "border-box" ? edges.reduce((sum, edge) => sum + parseFloat(css[edge]), 0) : 0;
+            const current = [
+                parseFloat(css.width) - inset("paddingLeft", "paddingRight", "borderLeftWidth", "borderRightWidth"),
+                parseFloat(css.height) - inset("paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth")
+            ];
+            const measure = (width, height) => {
+                const restore = SDL3.overrideStyles(canvas.style, [
+                    ["contain", "size"],
+                    ["contain-intrinsic-width", width + "px"],
+                    ["contain-intrinsic-height", height + "px"],
+                    ["aspect-ratio", "auto"],
+                    ["box-sizing", "content-box"],
+                    ["min-width", "0"],
+                    ["min-height", "0"]
+                ], "important");
+                const result = [parseFloat(css.width), parseFloat(css.height)];
+                restore();
+                return result;
+            };
+            // A limit would hide the difference. Without the minimums, the
+            // canvas may first have to shrink to fit its container.
+            const [width, height] = measure(...measure(...current));
+            const smaller = [Math.max(width - 1, width / 2), Math.max(height - 1, height / 2)];
+            const fixedWidth = measure(smaller[0], height)[0] > smaller[0] + 0.1;
+            const fixedHeight = measure(width, smaller[1])[1] > smaller[1] + 0.1;
+            if (fixedWidth || fixedHeight) {
+                return pageSize;
+            }
+            // Emscripten_SetCanvasSize() runs in a later browser task on a
+            // worker. Don't show a frame with styles that it will remove.
+            if (!styled && (!$4 || window.devicePixelRatio === 1)) {
+                SDL3.restoreCanvasStyles(canvas);
+            }
+            return 0;
+        });
+    }, data->canvas_id, size, data->requested_width, data->requested_height, (int)((data->window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) != 0));
+
+    if (external < 0) {
+        data->size_state = CANVAS_WAITING_FOR_LAYOUT;
+        return false;
+    }
+    *w = size[0];
+    *h = size[1];
+    data->external_size = (external == 1);
+    if (external == 2) {
+        // Fullscreen styles do not define the windowed size.
+        data->size_state = CANVAS_FULLSCREEN_CSS;
+        return true;
+    }
+    data->size_state = CANVAS_SIZE_KNOWN;
+    if (!data->external_size) {
+        // A CSS maximum scales the canvas without changing its resolution.
+        *w = data->requested_width;
+        *h = data->requested_height;
+    }
+    data->non_fill_document_width = *w;
+    data->non_fill_document_height = *h;
+    return true;
+}
+
+void Emscripten_SetCanvasSize(SDL_WindowData *data, double w, double h)
+{
+    // Scale the original CSS dimensions before rounding to whole pixels.
+    const int pixel_w = SDL_max(1, (int)SDL_lround(w * data->pixel_ratio));
+    const int pixel_h = SDL_max(1, (int)SDL_lround(h * data->pixel_ratio));
+    int current_w, current_h;
+    // Keep each window's own pixel size while a peer controls the canvas.
+    data->pixel_w = pixel_w;
+    data->pixel_h = pixel_h;
+    if (!data->owns_canvas) {
+        return;
+    }
+    const bool have_size = (emscripten_get_canvas_element_size(data->canvas_id, &current_w, &current_h) == EMSCRIPTEN_RESULT_SUCCESS);
+
+    // Assigning even the same dimensions clears the canvas.
+    if (!have_size || current_w != pixel_w || current_h != pixel_h) {
+        emscripten_set_canvas_element_size(data->canvas_id, pixel_w, pixel_h);
+#if defined(SDL_VIDEO_OPENGL_ES2) && !defined(__EMSCRIPTEN_PTHREADS__)
+        // Only the pthread SDK updates a full-canvas viewport on resize.
+        // Leave custom viewports and offscreen framebuffers alone.
+        if (have_size && data->gl_context && SDL_GL_GetCurrentContext() == data->gl_context) {
+            GLint viewport[4], framebuffer;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            if (!framebuffer && !viewport[0] && !viewport[1] && viewport[2] == current_w && viewport[3] == current_h) {
+                glViewport(0, 0, pixel_w, pixel_h);
+            }
+        }
+#endif
+    }
+
+    if ((data->window->flags & SDL_WINDOW_FULLSCREEN) && !data->fullscreen_on_parent) {
+        return;  // The browser sizes a fullscreen canvas.
+    }
+    // Without any scaling, the backing store already has the right size.
+    const bool fill = data->window == Emscripten_fill_document_window;
+    const bool natural = !fill && !data->external_size && data->size_state == CANVAS_SIZE_KNOWN;
+    const bool scaled = natural && data->pixel_ratio != 1.0;
+    MAIN_THREAD_EM_ASM({
+        const canvas = document.querySelector(UTF8ToString($0));
+        if (!canvas) {
+            return;
+        }
+        const SDL3 = Module['SDL3'];
+        SDL3.withFinalLayout(canvas, () => {
+            if ($3 && SDL3.setLayoutSize(canvas, $5, $6)) {
+                return;
+            }
+            SDL3.restoreCanvasStyles(canvas);
+            if ($4) {
+                canvas.SDL3_restore_styles = SDL3.overrideStyles(canvas.style, [["width", $1 + "px"], ["height", $2 + "px"]], "");
+            }
+        });
+    }, data->canvas_id, w, h, (int)(!fill && (!natural || scaled)), (int)(fill || scaled), data->requested_width, data->requested_height);
+}
+
+static void Emscripten_RestoreCanvasSize(SDL_WindowData *data)
+{
+    if (data->window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
+        data->pixel_ratio = emscripten_get_device_pixel_ratio();
+    }
+    // Viewport-relative CSS may have changed while the canvas filled the screen.
+    if (data->window->flags & SDL_WINDOW_RESIZABLE) {
+        double w, h;
+        if (Emscripten_DetectCanvasSize(data, &w, &h)) {
+            Emscripten_SetCanvasSize(data, w, h);
+            return;
+        }
+    }
+    Emscripten_SetCanvasSize(data, data->non_fill_document_width, data->non_fill_document_height);
 }
 
 static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window *window, bool fill)
@@ -475,17 +785,17 @@ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window 
         return SDL_SetError("Only one fill-document window allowed at a time.");
     }
 
+    // A hidden peer must not change the active window's backing or page layout.
+    if (!wdata->owns_canvas) {
+        return true;
+    }
+
     // fill_document takes up the entire page and resizes as the browser window resizes.
     if (fill) {
         Emscripten_fill_document_window = window;
 
         const int w = MAIN_THREAD_EM_ASM_INT({ return window.innerWidth; });
         const int h = MAIN_THREAD_EM_ASM_INT({ return window.innerHeight; });
-        const double scaled_w = w * wdata->pixel_ratio;
-        const double scaled_h = h * wdata->pixel_ratio;
-
-        wdata->non_fill_document_width = window->w;
-        wdata->non_fill_document_height = window->h;
 
         MAIN_THREAD_EM_ASM({
             var canvas = document.querySelector(UTF8ToString($0));
@@ -498,12 +808,10 @@ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window 
             div.id = 'SDL3_fill_document_background_elements';
 
             div.SDL3_canvas = canvas;
-            div.SDL3_canvas_parent = canvas.parentNode;
-            div.SDL3_canvas_nextsib = canvas.nextSibling;
-
-            var children = Array.from(document.body.children);
-            for (var child of children) {
-                div.appendChild(child);
+            div.SDL3_placeholder = document.createComment("SDL canvas");
+            canvas.replaceWith(div.SDL3_placeholder);
+            while (document.body.firstChild) {
+                div.appendChild(document.body.firstChild);
             }
             document.body.appendChild(div);
             div.style.display = 'none';
@@ -513,16 +821,10 @@ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window 
             canvas.style.left = '0';
         }, wdata->canvas_id);
 
-        emscripten_set_canvas_element_size(wdata->canvas_id, SDL_lroundf(scaled_w), SDL_lroundf(scaled_h));
-
-        // set_canvas_size unsets this
-        if (wdata->pixel_ratio != 1.0f) {
-            emscripten_set_element_css_size(wdata->canvas_id, w, h);
+        if (w > 0 && h > 0) {
+            Emscripten_SetCanvasSize(wdata, w, h);
+            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, w, h);
         }
-
-        // force the event to trigger, so pixel ratio changes can be handled
-        window->w = window->h = 0;
-        SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, SDL_lroundf(w), SDL_lroundf(h));
     } else {
         const bool transitioning = (Emscripten_fill_document_window == window);
         if (transitioning) {
@@ -530,11 +832,7 @@ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window 
                 // if we had previously hidden everything behind a fill_document window, put it back.
                 var div = document.getElementById('SDL3_fill_document_background_elements');
                 if (div) {
-                    if (div.SDL3_canvas_nextsib) {
-                        div.SDL3_canvas_parent.insertBefore(div.SDL3_canvas, div.SDL3_canvas_nextsib);
-                    } else {
-                        div.SDL3_canvas_parent.appendChild(div.SDL3_canvas);
-                    }
+                    div.SDL3_placeholder.replaceWith(div.SDL3_canvas);
                     while (div.firstChild) {
                         document.body.insertBefore(div.firstChild, div);
                     }
@@ -545,33 +843,54 @@ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window 
                 }
             });
             Emscripten_fill_document_window = NULL;
-        }
-
-        window->w = wdata->non_fill_document_width;
-        window->h = wdata->non_fill_document_height;
-        const double scaled_w = SDL_floor(window->w * wdata->pixel_ratio);
-        const double scaled_h = SDL_floor(window->h * wdata->pixel_ratio);
-        emscripten_set_canvas_element_size(wdata->canvas_id, SDL_lroundf(scaled_w), SDL_lroundf(scaled_h));
-
-        // if the size is not being controlled by css, we need to scale down for hidpi
-        if (!wdata->external_size && (wdata->pixel_ratio != 1.0f)) {
-            // scale canvas down
-            emscripten_set_element_css_size(wdata->canvas_id, window->w, window->h);
-        }
-
-        if (transitioning) {
-            window->w = window->h = 0;
-            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, wdata->non_fill_document_width, wdata->non_fill_document_height);
+            Emscripten_RestoreCanvasSize(wdata);
+            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, (int)SDL_lround(wdata->non_fill_document_width), (int)SDL_lround(wdata->non_fill_document_height));
+        } else {
+            Emscripten_SetCanvasSize(wdata, wdata->non_fill_document_width, wdata->non_fill_document_height);
         }
     }
 
     return true;
 }
 
+static bool Emscripten_SameCanvas(const char *a, const char *b)
+{
+    if (SDL_strcmp(a, b) == 0) {
+        return true;
+    }
+    // Different selectors can resolve to the same canvas.
+    return MAIN_THREAD_EM_ASM_INT({
+        const canvas = document.querySelector(UTF8ToString($0));
+        return !!canvas && canvas === document.querySelector(UTF8ToString($1));
+    }, a, b) != 0;
+}
+
+static SDL_WindowData *Emscripten_FindCanvasPeer(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    SDL_WindowData *peer = NULL;
+    for (SDL_Window *other = _this->windows; other; other = other->next) {
+        if (other != window && other->internal && Emscripten_SameCanvas(other->internal->canvas_id, window->internal->canvas_id)) {
+            if (other->internal->owns_canvas) {
+                return other->internal;
+            }
+            // The newest visible window is first in the list.
+            if (!peer || (peer->window->flags & SDL_WINDOW_HIDDEN)) {
+                peer = other->internal;
+            }
+        }
+    }
+    return peer;
+}
+
+#ifdef __EMSCRIPTEN_PTHREADS__
+// A proxy to the browser thread for every pixel query can stall a worker.
+// Only touch a static generation counter from the observer, never the window.
+static SDL_AtomicInt canvas_size_generation;
+#endif
+
 static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID props)
 {
     SDL_WindowData *wdata;
-    double css_w, css_h;
     const char *selector;
 
     bool fill_document = ((window->flags & SDL_WINDOW_FILL_DOCUMENT) != 0);
@@ -585,6 +904,8 @@ static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, 
     if (!wdata) {
         return false;
     }
+
+    wdata->queued_fullscreen_request = -1;
 
     selector = SDL_GetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR);
     if (!selector || !*selector) {
@@ -604,29 +925,57 @@ static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, 
         wdata->pixel_ratio = 1.0f;
     }
 
-    // set a fake size to check if there is any CSS sizing the canvas
-    emscripten_set_canvas_element_size(wdata->canvas_id, 1, 1);
-    emscripten_get_element_css_size(wdata->canvas_id, &css_w, &css_h);
-
-    wdata->external_size = SDL_floor(css_w) != 1 || SDL_floor(css_h) != 1;
-    if (wdata->external_size) {
-        fill_document = false;  // can't be resizable if something else is controlling it.
-        window->w = (int) css_w;
-        window->h = (int) css_h;
-    }
-
     wdata->window = window;
-
-    // Setup driver data for this window
     window->internal = wdata;
+    // A window created fullscreen already has the desktop dimensions.
+    wdata->requested_width = window->windowed.w;
+    wdata->requested_height = window->windowed.h;
+    wdata->non_fill_document_width = wdata->requested_width;
+    wdata->non_fill_document_height = wdata->requested_height;
 
-    wdata->non_fill_document_width = window->w;
-    wdata->non_fill_document_height = window->h;
-    Emscripten_SetWindowFillDocument(_this, window, fill_document);
+    // Leave a shared canvas alone, and measure it once this window owns it.
+    SDL_WindowData *peer = Emscripten_FindCanvasPeer(_this, window);
+    if (peer) {
+        wdata->external_size = peer->external_size;
+        wdata->size_state = CANVAS_WAITING_FOR_LAYOUT;
+        if (peer->external_size) {
+            wdata->non_fill_document_width = peer->non_fill_document_width;
+            wdata->non_fill_document_height = peer->non_fill_document_height;
+        }
+    } else {
+        double w, h;
+        Emscripten_DetectCanvasSize(wdata, &w, &h);
+    }
+    window->w = (int)SDL_lround(wdata->non_fill_document_width);
+    window->h = (int)SDL_lround(wdata->non_fill_document_height);
 
-    // One window, it always has focus
-    SDL_SetMouseFocus(window);
-    SDL_SetKeyboardFocus(window);
+#ifdef __EMSCRIPTEN_PTHREADS__
+    if (!emscripten_is_main_browser_thread()) {
+        wdata->watching_size = MAIN_THREAD_EM_ASM_INT({
+            const canvas = document.querySelector(UTF8ToString($0));
+            if (!canvas || canvas.controlTransferredOffscreen || typeof MutationObserver === "undefined") {
+                return 0;
+            }
+            const SDL3 = Module['SDL3'];
+            const observers = SDL3.sizeObservers || (SDL3.sizeObservers = new Map());
+            const index = SDL3.CPtrToHeap32Index($2);
+            const observer = new MutationObserver(() => Atomics.add(HEAP32, index, 1));
+            observer.observe(canvas, { attributes: true, attributeFilter: ["width", "height"] });
+            observers.set($1, observer);
+            return 1;
+        }, wdata->canvas_id, window->id, &canvas_size_generation.value) != 0;
+    }
+#endif
+
+    // A second window takes over the shared canvas only when shown.
+    if (peer) {
+        Emscripten_SetCanvasSize(wdata, wdata->non_fill_document_width, wdata->non_fill_document_height);
+    } else {
+        wdata->owns_canvas = true;
+        Emscripten_SetWindowFillDocument(_this, window, fill_document);
+        SDL_SetMouseFocus(window);
+        SDL_SetKeyboardFocus(window);
+    }
 
     Emscripten_RegisterEventHandlers(wdata);
 
@@ -650,6 +999,67 @@ static void Emscripten_SetWindowResizable(SDL_VideoDevice *_this, SDL_Window * w
     // this function just has to exist or the higher level won't let the window change its SDL_WINDOW_RESIZABLE flag.
 }
 
+void Emscripten_ActivateCanvas(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    SDL_WindowData *data = window->internal;
+    if (!data->owns_canvas) {
+        SDL_WindowData *peer = Emscripten_FindCanvasPeer(_this, window);
+        if (peer) {
+            if (Emscripten_fill_document_window == peer->window) {
+                Emscripten_SetWindowFillDocument(_this, peer->window, false);
+            }
+            peer->owns_canvas = false;
+        }
+        data->owns_canvas = true;
+    }
+    if ((window->flags & SDL_WINDOW_FILL_DOCUMENT) && window != Emscripten_fill_document_window) {
+        if (!Emscripten_SetWindowFillDocument(_this, window, true)) {
+            window->flags &= ~SDL_WINDOW_FILL_DOCUMENT;
+        }
+    }
+
+    // The page can enter or leave fullscreen while this window is
+    // hidden or a different window owns the canvas.
+    if (!(window->flags & SDL_WINDOW_FULLSCREEN)) {
+        data->fullscreen_on_parent = (window->flags & SDL_WINDOW_RESIZABLE) && Emscripten_GetCanvasFullscreenState(data) == 1;
+    }
+    Emscripten_UpdateCanvasSize(data, NULL);
+}
+
+static void Emscripten_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    window->internal->hidden_by_document = false;
+    if (!window->internal->owns_canvas) {
+        SDL_WindowData *peer = Emscripten_FindCanvasPeer(_this, window);
+        if (peer && (peer->window->flags & SDL_WINDOW_FULLSCREEN) && !(peer->window->flags & SDL_WINDOW_HIDDEN)) {
+            return;  // Don't resize a fullscreen canvas when showing a windowed peer.
+        }
+    }
+    Emscripten_ActivateCanvas(_this, window);
+    SDL_SetMouseFocus(window);
+    SDL_SetKeyboardFocus(window);
+}
+
+static void Emscripten_HideWindow(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    SDL_WindowID next = 0;
+    if (window->internal && window->internal->owns_canvas) {
+        // A visible peer won't get another show event when the owner goes away.
+        SDL_WindowData *peer = Emscripten_FindCanvasPeer(_this, window);
+        if (peer && !peer->window->is_destroying && !(peer->window->flags & SDL_WINDOW_HIDDEN)) {
+            next = peer->window->id;
+            Emscripten_ActivateCanvas(_this, peer->window);
+        }
+    }
+    // A resize or focus event can close the peer.
+    if (SDL_GetMouseFocus() == window) {
+        SDL_SetMouseFocus(next ? SDL_GetWindowFromID(next) : NULL);
+    }
+    if (SDL_GetKeyboardFocus() == window) {
+        SDL_SetKeyboardFocus(next ? SDL_GetWindowFromID(next) : NULL);
+    }
+}
+
 static void Emscripten_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)
 {
     if (window->internal) {
@@ -662,42 +1072,80 @@ static void Emscripten_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)
         if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
             data->pixel_ratio = emscripten_get_device_pixel_ratio();
         }
-        emscripten_set_canvas_element_size(data->canvas_id, SDL_lroundf(window->pending.w * data->pixel_ratio), SDL_lroundf(window->pending.h * data->pixel_ratio));
-
-        // scale canvas down
-        if (!data->external_size && data->pixel_ratio != 1.0f) {
-            emscripten_set_element_css_size(data->canvas_id, window->pending.w, window->pending.h);
-        }
-
+        data->requested_width = window->pending.w;
+        data->requested_height = window->pending.h;
+        data->non_fill_document_width = data->requested_width;
+        data->non_fill_document_height = data->requested_height;
+        Emscripten_SetCanvasSize(data, window->pending.w, window->pending.h);
         SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->pending.w, window->pending.h);
     }
 }
 
 static void Emscripten_GetWindowSizeInPixels(SDL_VideoDevice *_this, SDL_Window *window, int *w, int *h)
 {
-    SDL_WindowData *data;
-    if (window->internal) {
-        data = window->internal;
-        *w = SDL_lroundf(window->w * data->pixel_ratio);
-        *h = SDL_lroundf(window->h * data->pixel_ratio);
+    SDL_WindowData *data = window->internal;
+    if (!data) {
+        *w = window->w;
+        *h = window->h;
+        return;
     }
+
+    bool read_canvas = data->owns_canvas && !(window->flags & SDL_WINDOW_HIDDEN);
+#ifdef __EMSCRIPTEN_PTHREADS__
+    // Sample before reading so a concurrent change invalidates the cache.
+    const int generation = SDL_GetAtomicInt(&canvas_size_generation);
+    if (data->watching_size && data->size_generation == generation) {
+        read_canvas = false;
+    }
+#endif
+    int width, height;
+    if (read_canvas && emscripten_get_canvas_element_size(data->canvas_id, &width, &height) == EMSCRIPTEN_RESULT_SUCCESS) {
+        data->pixel_w = width;
+        data->pixel_h = height;
+#ifdef __EMSCRIPTEN_PTHREADS__
+        data->size_generation = generation;
+#endif
+    }
+    *w = data->pixel_w;
+    *h = data->pixel_h;
 }
 
 static void Emscripten_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
 {
     SDL_WindowData *data;
 
-    Emscripten_SetWindowFillDocument(_this, window, false);
+    if (window == Emscripten_fill_document_window) {
+        Emscripten_SetWindowFillDocument(_this, window, false);
+    }
 
     if (window->internal) {
         data = window->internal;
 
+#ifdef __EMSCRIPTEN_PTHREADS__
+        if (data->watching_size) {
+            MAIN_THREAD_EM_ASM({
+                const observers = Module['SDL3'].sizeObservers;
+                observers.get($0).disconnect();
+                observers.delete($0);
+            }, window->id);
+        }
+#endif
         Emscripten_UnregisterEventHandlers(data);
 
-        // We can't destroy the canvas, so resize it to zero instead
-        emscripten_set_canvas_element_size(data->canvas_id, 0, 0);
-        if (data->pixel_ratio != 1.0f) {
-            emscripten_set_element_css_size(data->canvas_id, 1, 1);
+        SDL_WindowData *peer = Emscripten_FindCanvasPeer(_this, window);
+        if (peer) {
+            if (data->owns_canvas) {
+                peer->owns_canvas = true;
+            }
+        } else {
+            // Leave the canvas in the page and release its backing store.
+            emscripten_set_canvas_element_size(data->canvas_id, 0, 0);
+            MAIN_THREAD_EM_ASM({
+                const canvas = document.querySelector(UTF8ToString($0));
+                if (canvas) {
+                    Module['SDL3'].withFinalLayout(canvas, () => Module['SDL3'].restoreCanvasStyles(canvas));
+                }
+            }, data->canvas_id);
         }
         SDL_free(data->canvas_id);
 
@@ -722,54 +1170,49 @@ static SDL_FullscreenResult Emscripten_SetWindowFullscreen(SDL_VideoDevice *_thi
         data = window->internal;
 
         if (data->fullscreen_change_in_progress) {
-            return SDL_FULLSCREEN_FAILED;;
+            if ((fullscreen == SDL_FULLSCREEN_OP_ENTER) || (fullscreen == SDL_FULLSCREEN_OP_LEAVE)) {
+                data->queued_fullscreen_request = (int) fullscreen;  // LEAVE happens to be zero, ENTER happens to be 1.
+            }
+            return SDL_FULLSCREEN_PENDING;
         }
 
+        // SDL applies the windowed state when it shows or destroys a helper.
+        // Only the fullscreen window should exit the browser's fullscreen mode.
+        if (fullscreen == SDL_FULLSCREEN_OP_LEAVE && display->fullscreen_window && display->fullscreen_window != window) {
+            return SDL_FULLSCREEN_SUCCEEDED;
+        }
+        if (fullscreen == SDL_FULLSCREEN_OP_ENTER && !data->owns_canvas) {
+            Emscripten_ActivateCanvas(_this, window);
+        }
         EmscriptenFullscreenChangeEvent fsevent;
         if (emscripten_get_fullscreen_status(&fsevent) == EMSCRIPTEN_RESULT_SUCCESS) {
-            if ((fullscreen == SDL_FULLSCREEN_OP_ENTER) == fsevent.isFullscreen) {
-                return SDL_FULLSCREEN_SUCCEEDED;  // already there.
+            if ((fullscreen != SDL_FULLSCREEN_OP_LEAVE) == fsevent.isFullscreen) {
+                // There won't be a fullscreenchange event. Read the actual
+                // layout once SDL has applied its fullscreen state.
+                data->fullscreen_on_parent = fsevent.isFullscreen && Emscripten_GetCanvasFullscreenState(data) == 1;
+                data->fullscreen_size_pending = fsevent.isFullscreen;
+                return SDL_FULLSCREEN_SUCCEEDED;
             }
         }
 
         if (fullscreen) {
-            EmscriptenFullscreenStrategy strategy;
-            bool is_fullscreen_desktop = !window->fullscreen_exclusive;
-
-            SDL_zero(strategy);
-            strategy.scaleMode = is_fullscreen_desktop ? EMSCRIPTEN_FULLSCREEN_SCALE_STRETCH : EMSCRIPTEN_FULLSCREEN_SCALE_ASPECT;
-
-            if (!is_fullscreen_desktop) {
-                strategy.canvasResolutionScaleMode = EMSCRIPTEN_FULLSCREEN_CANVAS_SCALE_NONE;
-            } else if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
-                strategy.canvasResolutionScaleMode = EMSCRIPTEN_FULLSCREEN_CANVAS_SCALE_HIDEF;
-            } else {
-                strategy.canvasResolutionScaleMode = EMSCRIPTEN_FULLSCREEN_CANVAS_SCALE_STDDEF;
-            }
-
-            strategy.filteringMode = EMSCRIPTEN_FULLSCREEN_FILTERING_DEFAULT;
-
-            strategy.canvasResizedCallback = Emscripten_HandleCanvasResize;
-            strategy.canvasResizedCallbackUserData = data;
-
-            data->fullscreen_mode_flags = (window->flags & SDL_WINDOW_FULLSCREEN);
-            data->fullscreen_resize = is_fullscreen_desktop;
-
-            res = emscripten_request_fullscreen_strategy(data->canvas_id, 1, &strategy);
+            // This driver exposes only the desktop mode. Size the backing
+            // store on fullscreenchange instead of asking the SDK to restore
+            // old CSS and pixels over a window that may have been replaced.
+            res = emscripten_request_fullscreen(data->canvas_id, 1);
         } else {
             res = emscripten_exit_fullscreen();
         }
     }
 
-    if (res == EMSCRIPTEN_RESULT_SUCCESS) {
-        data->fullscreen_change_in_progress = true;   // even on success, this might animate to the new state.
-        return SDL_FULLSCREEN_SUCCEEDED;
-    } else if (res == EMSCRIPTEN_RESULT_DEFERRED) {
-        data->fullscreen_change_in_progress = true;
-        return SDL_FULLSCREEN_PENDING;
-    } else {
-        return SDL_FULLSCREEN_FAILED;
+    if (res == EMSCRIPTEN_RESULT_SUCCESS || res == EMSCRIPTEN_RESULT_DEFERRED) {
+        // Claim the display on a successful enter so a new window can't
+        // cancel it. Keep the owner until fullscreenchange on exit, even
+        // when the canvas has no ID to identify it in the event.
+        data->fullscreen_change_in_progress = (fullscreen == SDL_FULLSCREEN_OP_LEAVE) ? FULLSCREEN_LEAVING : FULLSCREEN_ENTERING;
+        return (res == EMSCRIPTEN_RESULT_SUCCESS && fullscreen != SDL_FULLSCREEN_OP_LEAVE) ? SDL_FULLSCREEN_SUCCEEDED : SDL_FULLSCREEN_PENDING;
     }
+    return SDL_FULLSCREEN_FAILED;
 }
 
 static void Emscripten_SetWindowTitle(SDL_VideoDevice *_this, SDL_Window *window)
@@ -777,57 +1220,86 @@ static void Emscripten_SetWindowTitle(SDL_VideoDevice *_this, SDL_Window *window
     emscripten_set_window_title(window->title);
 }
 
+static void remove_icons()
+{
+    // Remove the favicons we set, if any
+    MAIN_THREAD_EM_ASM({
+        var links = document.querySelectorAll("link[rel~='icon']");
+        links.forEach((link) => {
+            if (!link) {
+                return;
+            }
+
+            if (link.href && link.href.startsWith('blob:')) {
+                URL.revokeObjectURL(link.href);
+            }
+
+            link.parentNode.removeChild(link);
+        });
+    });
+}
+
 static bool Emscripten_SetWindowIcon(SDL_VideoDevice *_this, SDL_Window *window, SDL_Surface *icon)
 {
-    // Create dynamic memory stream for PNG encoding
-    SDL_IOStream *stream = SDL_IOFromDynamicMem();
-    if (!stream) {
+    if (!icon) {
+        remove_icons();
+        return true;
+    }
+
+    SDL_Surface **images = SDL_GetSurfaceImages(icon, NULL);
+    if (!images) {
         return false;
     }
 
-    // Encode icon to PNG using SDL's native PNG encoder
-    if (!SDL_SavePNG_IO(icon, stream, false)) {
-        SDL_CloseIO(stream);
-        return false;
-    }
+    remove_icons();
 
-    // Get the PNG data from the stream
-    void *png_data = SDL_GetPointerProperty(
-        SDL_GetIOProperties(stream),
-        SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER,
-        NULL
-    );
-    size_t png_size = (size_t)SDL_GetIOSize(stream);
+    for (int i = 0; images[i]; ++i) {
+        if (!images[i]) {
+            continue;
+        }
 
-    // Pass PNG data to JavaScript
-    MAIN_THREAD_EM_ASM({
-        // Use `.slice` to make a copy of the data if we are dealing with a SharedArrayBuffer, or `.subarray` to create a
-        // view into the existing buffer if its non-shared.
-        var ptr = Number($0);
-        var len = Number($1);
-        var pngData = HEAPU8.buffer instanceof ArrayBuffer ? HEAPU8.subarray(ptr, ptr + len) : HEAPU8.slice(ptr, ptr + len);
+        SDL_IOStream *stream = SDL_IOFromDynamicMem();
+        if (!stream) {
+            continue;
+        }
 
-        var blob = new Blob([pngData], {type: 'image/png'});
-        var url = URL.createObjectURL(blob);
+        // Encode icon to PNG using SDL's native PNG encoder
+        if (!SDL_SavePNG_IO(images[i], stream, false)) {
+            SDL_CloseIO(stream);
+            continue;
+        }
 
-        // Set as favicon (create link element if it doesn't exist)
-        var link = document.querySelector("link[rel~='icon']");
-        if (!link) {
+        // Get the PNG data from the stream
+        void *png_data = SDL_GetPointerProperty(
+            SDL_GetIOProperties(stream),
+            SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER,
+            NULL
+        );
+        size_t png_size = (size_t)SDL_GetIOSize(stream);
+
+        // Pass PNG data to JavaScript
+        MAIN_THREAD_EM_ASM({
+            // Use `.slice` to make a copy of the data if we are dealing with a SharedArrayBuffer, or `.subarray` to create a
+            // view into the existing buffer if its non-shared.
+            var ptr = Number($0);
+            var len = Number($1);
+            var pngData = HEAPU8.buffer instanceof ArrayBuffer ? HEAPU8.subarray(ptr, ptr + len) : HEAPU8.slice(ptr, ptr + len);
+
+            var blob = new Blob([pngData], {type: 'image/png'});
+            var url = URL.createObjectURL(blob);
+
+            // Add favicon
             link = document.createElement('link');
             link.rel = 'icon';
+            link.href = url;
             link.type = 'image/png';
+            link.sizes = Number($2) + 'x' + Number($3);
             document.head.appendChild(link);
-        }
+        }, png_data, png_size, images[i]->w, images[i]->h);
 
-        // Revoke old URL if it exists to prevent memory leaks
-        if (link.href && link.href.startsWith('blob:')) {
-            URL.revokeObjectURL(link.href);
-        }
+        SDL_CloseIO(stream);
+    }
 
-        link.href = url;
-    }, png_data, png_size);
-
-    SDL_CloseIO(stream);
     return true;
 }
 

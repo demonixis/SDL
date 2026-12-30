@@ -5,6 +5,11 @@
 #include <SDL3/SDL_test.h>
 #include "testautomation_suites.h"
 
+#ifdef SDL_PLATFORM_EMSCRIPTEN
+#include <emscripten/emscripten.h>
+#include <emscripten/html5.h>
+#endif
+
 /* Private helpers */
 
 static bool VideoSupportsWindowPositioning(void)
@@ -2062,7 +2067,7 @@ static int SDLCALL video_getSetWindowState(void *arg)
      */
     if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0 || SDL_strcmp(SDL_GetCurrentVideoDriver(), "x11") == 0) {
         const char *desktop = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "XDG_CURRENT_DESKTOP");
-        if (SDL_strcmp(desktop, "GNOME") != 0 && SDL_strcmp(desktop, "KDE") != 0) {
+        if (!desktop || (SDL_strcmp(desktop, "GNOME") != 0 && SDL_strcmp(desktop, "KDE") != 0)) {
             SDLTest_Log("Skipping test video_getSetWindowState: desktop environment %s not supported", desktop);
             return TEST_SKIPPED;
         }
@@ -2601,6 +2606,10 @@ static int SDLCALL video_getWindowSurfaceRetry(void *arg)
         SDLTest_Log("Skipping test: dummy driver has no accelerated renderers");
         return TEST_SKIPPED;
     }
+    if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "emscripten") == 0) {
+        SDLTest_Log("Skipping test: emscripten canvas can't switch between WebGL and 2D contexts");
+        return TEST_SKIPPED;
+    }
 
     window = SDL_CreateWindow(title, 320, 320, 0);
     SDLTest_AssertPass("Call to SDL_CreateWindow('Title',320,320,0)");
@@ -2669,9 +2678,477 @@ static int SDLCALL video_raiseWindow(void *arg)
     return TEST_COMPLETED;
 }
 
+#ifdef SDL_PLATFORM_EMSCRIPTEN
+static int SDLCALL video_emscriptenCanvasSize(void *arg)
+{
+    const char *selector = "#sdl-test-canvas-size";
+    SDL_PropertiesID props;
+    SDL_Window *window;
+    int w, h, pixels_w, pixels_h, canvas_w, canvas_h;
+    double css_w, css_h;
+
+    if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "emscripten") != 0 || SDL_GetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR)) {
+        return TEST_SKIPPED;
+    }
+
+    MAIN_THREAD_EM_ASM({
+        var canvas = document.createElement("canvas");
+        canvas.id = "sdl-test-canvas-size";
+        canvas.style.cssText = "position:absolute;visibility:hidden;width:321.625px;height:203.25px";
+        document.body.appendChild(canvas);
+    });
+
+    props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_EMSCRIPTEN_CANVAS_ID_STRING, selector);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 320);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, 200);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+    window = SDL_CreateWindowWithProperties(props);
+    SDLTest_AssertCheck(window != NULL, "Create a window on a CSS-sized canvas");
+    if (window) {
+        const double ratio = emscripten_get_device_pixel_ratio();
+        SDL_GetWindowSize(window, &w, &h);
+        SDL_GetWindowSizeInPixels(window, &pixels_w, &pixels_h);
+        if (emscripten_get_element_css_size(selector, &css_w, &css_h) == EMSCRIPTEN_RESULT_SUCCESS &&
+            emscripten_get_canvas_element_size(selector, &canvas_w, &canvas_h) == EMSCRIPTEN_RESULT_SUCCESS) {
+            SDLTest_AssertCheck(w == SDL_lround(css_w) && h == SDL_lround(css_h), "Logical size follows CSS (%d x %d)", w, h);
+            SDLTest_AssertCheck(canvas_w == SDL_lround(css_w * ratio) && canvas_h == SDL_lround(css_h * ratio),
+                                "Scale before rounding (%d x %d at %f)", canvas_w, canvas_h, ratio);
+            SDLTest_AssertCheck(pixels_w == canvas_w && pixels_h == canvas_h, "SDL reports the backing size (%d x %d)", pixels_w, pixels_h);
+        } else {
+            SDLTest_AssertCheck(false, "Read the canvas dimensions");
+        }
+
+        SDL_HideWindow(window);
+        MAIN_THREAD_EM_ASM({
+            const style = document.querySelector("#sdl-test-canvas-size").style;
+            style.transition = "all 100s";
+            style.width = "214.625px";
+            style.opacity = "0.5";
+        });
+        SDL_ShowWindow(window);
+        SDL_GetWindowSize(window, &w, &h);
+        SDL_GetWindowSizeInPixels(window, &pixels_w, &pixels_h);
+        SDLTest_AssertCheck(emscripten_get_element_css_size(selector, &css_w, &css_h) == EMSCRIPTEN_RESULT_SUCCESS &&
+                            w == SDL_lround(css_w) && pixels_w == SDL_lround(css_w * ratio),
+                            "Showing the window refreshes its CSS and backing width (%d, %d)", w, pixels_w);
+        SDLTest_AssertCheck(MAIN_THREAD_EM_ASM_INT({
+            const canvas = document.querySelector("#sdl-test-canvas-size");
+            const fading = canvas.getAnimations().some((animation) => animation.transitionProperty === "opacity");
+            canvas.style.transition = "";
+            return fading;
+        }), "Measuring the canvas finishes size transitions but not a fade");
+        SDL_HideWindow(window);
+        MAIN_THREAD_EM_ASM({
+            const style = document.querySelector("#sdl-test-canvas-size").style;
+            style.width = "";
+            style.height = "";
+        });
+        SDL_ShowWindow(window);
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(w == 320 && h == 200, "Removing CSS restores the requested size (%d x %d)", w, h);
+        SDL_DestroyWindow(window);
+    }
+
+    MAIN_THREAD_EM_ASM({
+        const style = document.querySelector("#sdl-test-canvas-size").style;
+        style.display = "none";
+        style.width = "214.625px";
+        style.height = "203.25px";
+    });
+    window = SDL_CreateWindowWithProperties(props);
+    SDLTest_AssertCheck(window != NULL, "Create a window before the canvas has a layout size");
+    if (window) {
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(w == 320 && h == 200, "Use requested dimensions while hidden (%d x %d)", w, h);
+        SDLTest_AssertCheck(SDL_GetWindowPixelDensity(window) > 0.0f, "Hidden canvas has a usable pixel density");
+        MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-canvas-size").style.display = "block"; });
+        SDL_PumpEvents();
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(emscripten_get_element_css_size(selector, &css_w, &css_h) == EMSCRIPTEN_RESULT_SUCCESS &&
+                            w == SDL_lround(css_w) && h == SDL_lround(css_h), "Detect visible size without a browser resize (%d x %d)", w, h);
+        SDL_DestroyWindow(window);
+    }
+    // Neither a transform nor a content-based width gives the canvas its own layout size.
+    MAIN_THREAD_EM_ASM({
+        var canvas = document.querySelector("#sdl-test-canvas-size");
+        canvas.style.cssText = "position:absolute;visibility:hidden;width:fit-content;transform:scale(1.1)";
+    });
+    window = SDL_CreateWindowWithProperties(props);
+    SDLTest_AssertCheck(window != NULL, "Create a window on an intrinsically sized canvas");
+    if (window) {
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(w == 320 && h == 200, "Preserve the requested logical size (%d x %d)", w, h);
+        SDL_DestroyWindow(window);
+    }
+
+    // The page's own drawing buffer doesn't choose the automatic height.
+    MAIN_THREAD_EM_ASM({
+        const canvas = document.querySelector("#sdl-test-canvas-size");
+        canvas.style.cssText = "position:absolute;visibility:hidden;width:240px";
+        canvas.width = 300;
+        canvas.height = 150;
+    });
+    window = SDL_CreateWindowWithProperties(props);
+    if (SDLTest_AssertCheck(window != NULL, "Create a window on a canvas with only a CSS width")) {
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(w == 240 && h == 150, "The automatic height follows the requested aspect ratio (%d x %d)", w, h);
+        SDL_DestroyWindow(window);
+    }
+
+    // A CSS maximum can constrain the previous backing size but still
+    // leave room for the logical size requested by the new window.
+    MAIN_THREAD_EM_ASM({
+        const canvas = document.querySelector("#sdl-test-canvas-size");
+        canvas.style.width = "";
+        canvas.style.maxHeight = "300px";
+        canvas.width = 640;
+        canvas.height = 400;
+    });
+    window = SDL_CreateWindowWithProperties(props);
+    if (SDLTest_AssertCheck(window != NULL, "Create a window within a CSS maximum")) {
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(w == 320 && h == 200, "A maximum does not enlarge the window (%d x %d)", w, h);
+        MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-canvas-size").style.maxHeight = "150px"; });
+        SDL_HideWindow(window);
+        SDL_ShowWindow(window);
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(w == 320 && h == 200, "A CSS maximum preserves the drawing resolution (%d x %d)", w, h);
+        SDLTest_AssertCheck(MAIN_THREAD_EM_ASM_INT({
+            const rect = document.querySelector("#sdl-test-canvas-size").getBoundingClientRect();
+            return Math.abs(rect.width - 240) < 1 && Math.abs(rect.height - 150) < 1;
+        }), "The displayed canvas scales to fit the maximum height");
+        SDL_DestroyWindow(window);
+    }
+    MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-canvas-size").style.maxHeight = ""; });
+
+    // Cancel a pending fullscreen request before showing the window.
+    // This tests the windowed size without requiring a browser gesture.
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_WINDOW_HIDDEN | SDL_WINDOW_FULLSCREEN);
+    window = SDL_CreateWindowWithProperties(props);
+    if (SDLTest_AssertCheck(window != NULL, "Create a hidden fullscreen window")) {
+        SDL_SetWindowFullscreen(window, false);
+        SDL_ShowWindow(window);
+        SDL_GetWindowSize(window, &w, &h);
+        SDLTest_AssertCheck(w == 320 && h == 200, "Keep the requested windowed size (%d x %d)", w, h);
+        SDL_DestroyWindow(window);
+    }
+
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, 0);
+    window = SDL_CreateWindowWithProperties(props);
+    if (SDLTest_AssertCheck(window != NULL, "Create the original canvas owner")) {
+        SDL_Window *peer;
+        SDL_GetWindowSizeInPixels(window, &pixels_w, &pixels_h);
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_EMSCRIPTEN_CANVAS_ID_STRING, "canvas#sdl-test-canvas-size");
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_WINDOW_HIDDEN | SDL_WINDOW_FILL_DOCUMENT);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, false);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 240);
+        peer = SDL_CreateWindowWithProperties(props);
+        if (SDLTest_AssertCheck(peer != NULL, "Create a hidden window on the same canvas")) {
+            SDL_GetWindowSize(window, &w, &h);
+            SDLTest_AssertCheck(w == 320 && h == 200, "The helper leaves the visible window alone");
+            SDLTest_AssertCheck(emscripten_get_canvas_element_size(selector, &canvas_w, &canvas_h) == EMSCRIPTEN_RESULT_SUCCESS &&
+                                canvas_w == pixels_w && canvas_h == pixels_h, "A different selector for the same canvas preserves its backing size");
+            SDL_GetWindowSizeInPixels(peer, &pixels_w, &pixels_h);
+            SDLTest_AssertCheck(pixels_w == 240 && pixels_h == 200, "The hidden peer has its own pixel size");
+            SDL_HideWindow(window);
+            SDL_ShowWindow(peer);
+            SDL_GetWindowSize(peer, &w, &h);
+            SDLTest_AssertCheck(w == MAIN_THREAD_EM_ASM_INT({ return window.innerWidth; }) &&
+                                h == MAIN_THREAD_EM_ASM_INT({ return window.innerHeight; }), "Showing the peer fills the document");
+            SDL_SetWindowFillDocument(peer, false);
+            SDLTest_AssertCheck(emscripten_get_element_css_size(selector, &css_w, &css_h) == EMSCRIPTEN_RESULT_SUCCESS &&
+                                SDL_lround(css_w) == 240 && SDL_lround(css_h) == 200, "The peer restores its own natural size");
+            SDL_ShowWindow(window);
+            SDL_HideWindow(window);
+            SDLTest_AssertCheck(emscripten_get_canvas_element_size(selector, &canvas_w, &canvas_h) == EMSCRIPTEN_RESULT_SUCCESS &&
+                                canvas_w == 240 && canvas_h == 200, "Hiding the owner restores the visible peer's backing size");
+            SDL_SetWindowSize(peer, 250, 210);
+            SDL_GetWindowSizeInPixels(peer, &pixels_w, &pixels_h);
+            SDLTest_AssertCheck(pixels_w == 250 && pixels_h == 210, "The visible peer can resize the canvas after ownership returns");
+            SDL_DestroyWindow(peer);
+        }
+        SDL_DestroyWindow(window);
+    }
+    // Both windows defer the layout probe. The first window's high-DPI
+    // style is not page CSS when the second window becomes visible.
+    MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-canvas-size").style.display = "none"; });
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, 0);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 320);
+    window = SDL_CreateWindowWithProperties(props);
+    if (SDLTest_AssertCheck(window != NULL, "Create the first window before layout")) {
+        SDL_Window *peer;
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_WINDOW_HIDDEN);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 240);
+        peer = SDL_CreateWindowWithProperties(props);
+        if (SDLTest_AssertCheck(peer != NULL, "Create a hidden peer before layout")) {
+            MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-canvas-size").style.display = "block"; });
+            SDL_PumpEvents();
+            SDL_HideWindow(window);
+            SDL_ShowWindow(peer);
+            SDL_GetWindowSize(peer, &w, &h);
+            SDL_GetWindowSizeInPixels(peer, &pixels_w, &pixels_h);
+            SDLTest_AssertCheck(w == 240 && h == 200 && pixels_w == SDL_lround(240 * emscripten_get_device_pixel_ratio()),
+                                "The second window keeps its requested size (%d x %d, %d pixels wide)", w, h, pixels_w);
+            SDL_DestroyWindow(peer);
+        }
+        SDL_DestroyWindow(window);
+    }
+    // Replacing an owner must preserve an unchanged backing store. Only
+    // width is specified here, so the canvas's aspect ratio sets its height.
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, 0);
+    window = SDL_CreateWindowWithProperties(props);
+    if (SDLTest_AssertCheck(window != NULL, "Create an owner before handing off the canvas")) {
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_WINDOW_HIDDEN);
+        SDL_Window *peer = SDL_CreateWindowWithProperties(props);
+        if (SDLTest_AssertCheck(peer != NULL, "Create a hidden peer with the same dimensions")) {
+            SDL_GetWindowSizeInPixels(window, &canvas_w, &canvas_h);
+            MAIN_THREAD_EM_ASM({
+                const canvas = document.querySelector("#sdl-test-canvas-size");
+                const rule = document.createElement("style");
+                rule.id = "sdl-test-canvas-rule";
+                rule.textContent = "#sdl-test-canvas-size { width: 240px; }";
+                document.head.appendChild(rule);
+                canvas.style.setProperty("contain", "layout", "important");
+                canvas.getContext("2d").fillRect(0, 0, 1, 1);
+            });
+            SDL_DestroyWindow(window);
+            SDL_ShowWindow(peer);
+            SDL_GetWindowSize(peer, &w, &h);
+            SDL_GetWindowSizeInPixels(peer, &pixels_w, &pixels_h);
+            SDLTest_AssertCheck(w == 240 && pixels_w == canvas_w && pixels_h == canvas_h,
+                                "The peer preserves the aspect ratio (%d x %d, %d x %d pixels)", w, h, pixels_w, pixels_h);
+            SDLTest_AssertCheck(MAIN_THREAD_EM_ASM_INT({
+                const canvas = document.querySelector("#sdl-test-canvas-size");
+                document.querySelector("#sdl-test-canvas-rule").remove();
+                return canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3] === 255;
+            }), "Showing the peer preserves rendered pixels");
+            SDL_DestroyWindow(peer);
+            SDLTest_AssertCheck(MAIN_THREAD_EM_ASM_INT({
+                const style = document.querySelector("#sdl-test-canvas-size").style;
+                return !("contain" in style) || (style.contain === "layout" && style.getPropertyPriority("contain") === "important");
+            }), "Destroying the peer restores the page's inline styles");
+        } else {
+            SDL_DestroyWindow(window);
+        }
+    }
+    // Rounding 137.5 to 138 pixels must not change the automatic width
+    // on every subsequent layout update.
+    MAIN_THREAD_EM_ASM({
+        const canvas = document.querySelector("#sdl-test-canvas-size");
+        canvas.width = 300;
+        canvas.height = 150;
+        canvas.style.cssText = "position:absolute;visibility:hidden;height:137.5px";
+    });
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_WINDOW_RESIZABLE);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, false);
+    window = SDL_CreateWindowWithProperties(props);
+    if (SDLTest_AssertCheck(window != NULL, "Create a canvas with one automatic dimension")) {
+        for (int i = 0; i < 3; ++i) {
+            SDL_HideWindow(window);
+            SDL_ShowWindow(window);
+        }
+        SDL_GetWindowSize(window, &w, &h);
+        SDL_GetWindowSizeInPixels(window, &pixels_w, &pixels_h);
+        SDLTest_AssertCheck(w == 165 && h == 138 && pixels_w == w && pixels_h == h,
+                            "The automatic width stays stable (%d x %d, %d x %d pixels)", w, h, pixels_w, pixels_h);
+        SDL_SetWindowSize(window, 640, 480);
+        SDLTest_AssertCheck(MAIN_THREAD_EM_ASM_INT({
+            const rect = document.querySelector("#sdl-test-canvas-size").getBoundingClientRect();
+            return Math.abs(rect.width - rect.height * 4 / 3) < 0.1;
+        }), "The automatic width follows the requested aspect ratio");
+        SDL_DestroyWindow(window);
+        SDLTest_AssertCheck(MAIN_THREAD_EM_ASM_INT({
+            return !document.querySelector("#sdl-test-canvas-size").style.aspectRatio;
+        }), "Destroying the window restores the original aspect ratio");
+    }
+    // The backing store must not affect how a container lays out the canvas.
+    static const struct
+    {
+        const char *name, *container, *canvas;
+        int w, h;
+        bool sibling;
+    } layouts[] = {
+        { "a small flex container", "display:flex;width:200px;height:300px;align-items:center", "", 240, 200, false },
+        { "a maximum that includes the border", "width:200px", "box-sizing:border-box;border:1px solid;max-width:100%", 240, 200, false },
+        { "a stretched grid area", "display:grid;width:300px;height:250px", "place-self:stretch", 300, 250, false },
+        { "a row with a taller flex item", "display:flex;width:600px", "", 240, 240, true },
+        { "a stretched border box", "display:flex;width:600px", "box-sizing:border-box;border:5px solid;max-width:100%", 250, 240, true },
+        { "a grid with two flexible columns", "display:grid;width:600px;grid-template-columns:auto auto", "width:100%", 420, 350, true }
+    };
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+    for (int i = 0; i < SDL_arraysize(layouts); ++i) {
+        MAIN_THREAD_EM_ASM({
+            const canvas = document.querySelector("#sdl-test-canvas-size");
+            const container = document.createElement("div");
+            container.id = "sdl-test-container";
+            container.style.cssText = "position:absolute;visibility:hidden;" + UTF8ToString($0);
+            const sibling = document.createElement("div");
+            sibling.style.height = "240px";
+            canvas.style.cssText = UTF8ToString($1);
+            canvas.width = 800;
+            canvas.height = 600;
+            document.body.appendChild(container);
+            container.append(canvas);
+            if ($2) {
+                container.append(sibling);
+            }
+        }, layouts[i].container, layouts[i].canvas, (int)layouts[i].sibling);
+        window = SDL_CreateWindowWithProperties(props);
+        if (SDLTest_AssertCheck(window != NULL, "Create a window in %s", layouts[i].name)) {
+            const double ratio = emscripten_get_device_pixel_ratio();
+            for (int j = 0; j < 3; ++j) {
+                SDL_HideWindow(window);
+                SDL_ShowWindow(window);
+            }
+            SDL_GetWindowSize(window, &w, &h);
+            SDL_GetWindowSizeInPixels(window, &pixels_w, &pixels_h);
+            SDLTest_AssertCheck(w == layouts[i].w && h == layouts[i].h && pixels_w == SDL_lround(w * ratio) && pixels_h == SDL_lround(h * ratio),
+                                "The size stays stable in %s (%d x %d, %d x %d pixels)", layouts[i].name, w, h, pixels_w, pixels_h);
+            SDL_DestroyWindow(window);
+        }
+        MAIN_THREAD_EM_ASM({
+            document.body.append(document.querySelector("#sdl-test-canvas-size"));
+            document.querySelector("#sdl-test-container").remove();
+        });
+    }
+    SDL_DestroyProperties(props);
+    MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-canvas-size").remove(); });
+    return TEST_COMPLETED;
+}
+
+static int SDLCALL video_emscriptenPointerCancel(void *arg)
+{
+    SDL_PropertiesID props;
+    SDL_Window *window;
+
+    if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "emscripten") != 0 || SDL_GetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR) ||
+        !MAIN_THREAD_EM_ASM_INT({ return typeof PointerEvent !== "undefined"; })) {
+        return TEST_SKIPPED;
+    }
+    MAIN_THREAD_EM_ASM({
+        var canvas = document.createElement("canvas");
+        canvas.id = "sdl-test-pointer";
+        canvas.style.cssText = "position:fixed;top:0;left:0;visibility:hidden;width:320px;height:200px";
+        document.body.appendChild(canvas);
+    });
+    props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_EMSCRIPTEN_CANVAS_ID_STRING, "#sdl-test-pointer");
+    window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+
+    if (SDLTest_AssertCheck(window != NULL, "Create a canvas for pointer input")) {
+        const SDL_WindowID id = SDL_GetWindowID(window);
+        for (int eraser = 0; eraser < 2; ++eraser) {
+            SDL_Event event;
+            int count = 0;
+            MAIN_THREAD_EM_ASM({
+                var canvas = document.querySelector("#sdl-test-pointer");
+                function send(type, button, buttons, x, y) {
+                    canvas.dispatchEvent(new PointerEvent(type, {
+                        pointerType: "pen", pointerId: 42, button, buttons, clientX: x, clientY: y
+                    }));
+                }
+                canvas.style.display = "block";
+                send("pointerenter", -1, 0, 10, 15);
+                send("pointerdown", $0 ? 5 : 0, $0 ? 32 : 1, 10, 15);
+                send("pointermove", -1, $0 ? 32 : 1, 80, 60);
+                canvas.style.display = "none";
+                send("pointercancel", -1, 0, 0, 0);
+                send("pointerleave", -1, 0, 0, 0);
+            }, eraser);
+            while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_PEN_DOWN, SDL_EVENT_PEN_UP) == 1) {
+                if (event.ptouch.windowID == id) {
+                    SDLTest_AssertCheck(event.type == (count == 0 ? SDL_EVENT_PEN_DOWN : SDL_EVENT_PEN_UP) &&
+                                        event.ptouch.eraser == eraser, "Preserve the active tip and event order");
+                    if (event.type == SDL_EVENT_PEN_UP) {
+                        SDLTest_AssertCheck(event.ptouch.x == 80.0f && event.ptouch.y == 60.0f,
+                                            "Cancel at the last pen position (%f, %f)", event.ptouch.x, event.ptouch.y);
+                    }
+                    ++count;
+                }
+            }
+            SDLTest_AssertCheck(count == 2, "Each canceled stroke has one down and one up (%d events)", count);
+        }
+
+        // A pen can still be holding an emulated mouse button after the
+        // real one is released. That must not extend mouse capture.
+        MAIN_THREAD_EM_ASM({
+            var canvas = document.querySelector("#sdl-test-pointer");
+            function send(type, device, button, buttons) {
+                canvas.dispatchEvent(new PointerEvent(type, {
+                    pointerType: device, pointerId: device === "pen" ? 42 : 1, button, buttons,
+                    clientX: 10, clientY: 15, bubbles: type === "pointerup"
+                }));
+            }
+            canvas.style.display = "block";
+            send("pointerenter", "pen", -1, 0);
+            send("pointerdown", "pen", 0, 1);
+            send("pointerdown", "mouse", 0, 1);
+            send("pointerup", "mouse", 0, 0);
+            send("pointerup", "pen", 0, 0);
+            send("pointerleave", "pen", -1, 0);
+            send("pointerleave", "mouse", -1, 0);
+        });
+        SDLTest_AssertCheck(!(SDL_GetWindowFlags(window) & SDL_WINDOW_MOUSE_CAPTURE) && !SDL_GetMouseFocus(),
+                            "Release capture and focus after overlapping pen and mouse drags");
+
+        // Releasing the first button outside the canvas need not send
+        // a pointerup until the last button is released.
+        MAIN_THREAD_EM_ASM({
+            var canvas = document.querySelector("#sdl-test-pointer");
+            canvas.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "mouse", button: 0, buttons: 1 }));
+            canvas.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", button: 2, buttons: 3 }));
+            document.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse", button: 2, buttons: 0 }));
+        });
+        SDLTest_AssertCheck(!SDL_GetMouseState(NULL, NULL) && !(SDL_GetWindowFlags(window) & SDL_WINDOW_MOUSE_CAPTURE),
+                            "The final off-canvas pointerup releases every mouse button");
+
+        for (int cancel = 0; cancel < 2; ++cancel) {
+            SDL_ShowWindow(window);
+            MAIN_THREAD_EM_ASM({
+                var canvas = document.querySelector("#sdl-test-pointer");
+                canvas.style.display = "block";
+                canvas.dispatchEvent(new PointerEvent("pointerdown", {
+                    pointerType: "mouse", pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 15
+                }));
+            });
+            SDLTest_AssertCheck((SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK) != 0, "Start a mouse drag");
+            SDLTest_AssertCheck(SDL_HideWindow(window) && !SDL_GetMouseFocus(), "Hide the window during the drag");
+            SDL_FlushEvent(SDL_EVENT_MOUSE_BUTTON_UP);
+            SDL_FlushEvent(SDL_EVENT_WINDOW_MOUSE_ENTER);
+            MAIN_THREAD_EM_ASM({
+                document.querySelector("#sdl-test-pointer").dispatchEvent(new PointerEvent($0 ? "pointercancel" : "pointerup", {
+                    pointerType: "mouse", pointerId: 1, button: $0 ? -1 : 0, buttons: 0, bubbles: true
+                }));
+            }, cancel);
+            SDLTest_AssertCheck(!(SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK) && SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_UP),
+                                "Release the mouse button on %s", cancel ? "cancel" : "up");
+            SDLTest_AssertCheck(!SDL_GetMouseFocus() && !SDL_HasEvent(SDL_EVENT_WINDOW_MOUSE_ENTER),
+                                "Keep mouse focus off the hidden window");
+        }
+        SDL_DestroyWindow(window);
+    }
+    MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-pointer").remove(); });
+    return TEST_COMPLETED;
+}
+#endif
+
 /* ================= Test References ================== */
 
 /* Video test cases */
+#ifdef SDL_PLATFORM_EMSCRIPTEN
+static const SDLTest_TestCaseReference videoTestEmscriptenPointerCancel = {
+    video_emscriptenPointerCancel, "video_emscriptenPointerCancel", "Checks canceled pen and mouse input after hiding a canvas or window", TEST_ENABLED
+};
+
+static const SDLTest_TestCaseReference videoTestEmscriptenCanvasSize = {
+    video_emscriptenCanvasSize, "video_emscriptenCanvasSize", "Checks fractional and hidden canvas sizes", TEST_ENABLED
+};
+#endif
+
 static const SDLTest_TestCaseReference videoTestEnableDisableScreensaver = {
     video_enableDisableScreensaver, "video_enableDisableScreensaver", "Enable and disable screenaver while checking state", TEST_ENABLED
 };
@@ -2792,6 +3269,10 @@ static const SDLTest_TestCaseReference *videoTests[] = {
     &videoTestGetWindowSurface,
     &videoTestGetWindowSurfaceRetry,
     &videoTestRaiseWindow,
+#ifdef SDL_PLATFORM_EMSCRIPTEN
+    &videoTestEmscriptenCanvasSize,
+    &videoTestEmscriptenPointerCancel,
+#endif
     NULL
 };
 

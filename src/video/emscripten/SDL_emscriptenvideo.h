@@ -35,19 +35,38 @@ struct SDL_WindowData
 
     SDL_GLContext gl_context;
 
-    int non_fill_document_width;
-    int non_fill_document_height;
+    int requested_width;
+    int requested_height;
+    double non_fill_document_width;
+    double non_fill_document_height;
 
     char *canvas_id;
     char *keyboard_element;
 
-    float pixel_ratio;
+    double pixel_ratio;
+    int pixel_w, pixel_h;
+#ifdef __EMSCRIPTEN_PTHREADS__
+    int size_generation;
+    bool watching_size;
+#endif
 
     bool external_size;
+    enum {
+        CANVAS_SIZE_KNOWN,
+        CANVAS_WAITING_FOR_LAYOUT,
+        CANVAS_FULLSCREEN_CSS
+    } size_state;
+    bool owns_canvas;
+    bool hidden_by_document;
 
-    Uint32 fullscreen_mode_flags;
-    bool fullscreen_resize;
-    bool fullscreen_change_in_progress;
+    int queued_fullscreen_request; // -1=nothing pending, 0=want windowed, 1=want fullscreen
+    enum {
+        FULLSCREEN_IDLE,
+        FULLSCREEN_ENTERING,
+        FULLSCREEN_LEAVING
+    } fullscreen_change_in_progress;
+    bool fullscreen_on_parent;
+    bool fullscreen_size_pending;
 
     bool has_pointer_lock;
 
@@ -55,6 +74,11 @@ struct SDL_WindowData
 };
 
 extern SDL_Window *Emscripten_fill_document_window;
+extern void Emscripten_ActivateCanvas(SDL_VideoDevice *_this, SDL_Window *window);
+extern bool Emscripten_GetCanvasCSSSize(SDL_WindowData *data, double *w, double *h);
+extern bool Emscripten_DetectCanvasSize(SDL_WindowData *data, double *w, double *h);
+extern void Emscripten_UpdateCanvasSize(SDL_WindowData *data, const EmscriptenUiEvent *uiEvent);
+extern void Emscripten_SetCanvasSize(SDL_WindowData *data, double w, double h);
 
 bool Emscripten_ShouldSetSwapInterval(int interval);
 int Emscripten_GetPendingSwapInterval(void);
