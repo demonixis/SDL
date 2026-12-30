@@ -53,9 +53,21 @@ static void X11_VideoQuit(SDL_VideoDevice *_this);
 
 // X11 driver bootstrap functions
 
+static int X11_IgnoreAllErrors(Display *d, XErrorEvent *e)
+{
+    return 0;
+}
+
 static void X11_DeleteDevice(SDL_VideoDevice *device)
 {
     SDL_VideoData *data = device->internal;
+
+    // We ran into a really broken X11+Mesa+remoteGLX that triggers an X11 error on
+    //  shutdown. Doesn't hurt to catch, and ignore, the error here. It probably leaks in
+    //  Xlib, but it's better than crashing in Xlib! Normal X11 setups don't ever trigger
+    //  an error here, so this is purely defensive.
+    int (*prev_handler)(Display *, XErrorEvent *) = X11_XSetErrorHandler(X11_IgnoreAllErrors);
+
     if (device->vulkan_config.loader_handle) {
         device->Vulkan_UnloadLibrary(device);
     }
@@ -65,6 +77,8 @@ static void X11_DeleteDevice(SDL_VideoDevice *device)
     if (data->request_display) {
         X11_XCloseDisplay(data->request_display);
     }
+    X11_XSetErrorHandler(prev_handler);
+
     SDL_free(data->windowlist);
     SDL_free(device->internal);
     SDL_free(device);
@@ -195,6 +209,7 @@ static SDL_VideoDevice *X11_CreateDevice(void)
     device->SetWindowFullscreen = X11_SetWindowFullscreen;
     device->SetWindowMouseGrab = X11_SetWindowMouseGrab;
     device->SetWindowKeyboardGrab = X11_SetWindowKeyboardGrab;
+    device->ReconfigureWindow = X11_ReconfigureWindow;
     device->DestroyWindow = X11_DestroyWindow;
     device->CreateWindowFramebuffer = X11_CreateWindowFramebuffer;
     device->UpdateWindowFramebuffer = X11_UpdateWindowFramebuffer;
@@ -223,6 +238,7 @@ static SDL_VideoDevice *X11_CreateDevice(void)
     device->GL_SetSwapInterval = X11_GL_SetSwapInterval;
     device->GL_GetSwapInterval = X11_GL_GetSwapInterval;
     device->GL_SwapWindow = X11_GL_SwapWindow;
+    device->GL_GetDrawableSize = X11_GL_GetDrawableSize;
     device->GL_DestroyContext = X11_GL_DestroyContext;
     device->GL_GetEGLSurface = NULL;
 #endif
@@ -238,6 +254,7 @@ static SDL_VideoDevice *X11_CreateDevice(void)
         device->GL_SetSwapInterval = X11_GLES_SetSwapInterval;
         device->GL_GetSwapInterval = X11_GLES_GetSwapInterval;
         device->GL_SwapWindow = X11_GLES_SwapWindow;
+        device->GL_GetDrawableSize = X11_GLES_GetDrawableSize;
         device->GL_DestroyContext = X11_GLES_DestroyContext;
         device->GL_GetEGLSurface = X11_GLES_GetEGLSurface;
         device->GL_SetDefaultProfileConfig = X11_GLES_SetDefaultProfileConfig;

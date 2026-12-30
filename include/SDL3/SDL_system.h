@@ -732,7 +732,7 @@ extern SDL_DECLSPEC bool SDLCALL SDL_RequestOpenHarmonyPermission(const char *pe
  *
  * \since This function is available since SDL 3.6.0.
  *
- * \sa SDL_IsTablet
+ * \sa SDL_GetDeviceFormFactor
  */
 extern SDL_DECLSPEC bool SDLCALL SDL_IsPhone(void);
 
@@ -747,7 +747,7 @@ extern SDL_DECLSPEC bool SDLCALL SDL_IsPhone(void);
  *
  * \since This function is available since SDL 3.2.0.
  *
- * \sa SDL_IsPhone
+ * \sa SDL_GetDeviceFormFactor
  */
 extern SDL_DECLSPEC bool SDLCALL SDL_IsTablet(void);
 
@@ -761,13 +761,15 @@ extern SDL_DECLSPEC bool SDLCALL SDL_IsTablet(void);
  * \threadsafety It is safe to call this function from any thread.
  *
  * \since This function is available since SDL 3.2.0.
+ *
+ * \sa SDL_GetDeviceFormFactor
  */
 extern SDL_DECLSPEC bool SDLCALL SDL_IsTV(void);
 
 /**
  * The possible form factors for a device.
  *
- * \since This enum is available since SDL 3.4.0.
+ * \since This enum is available since SDL 3.6.0.
  *
  * \sa SDL_GetDeviceFormFactor
  * \sa SDL_GetDeviceFormFactorName
@@ -835,7 +837,7 @@ typedef enum SDL_Sandbox
     SDL_SANDBOX_FLATPAK,
     SDL_SANDBOX_SNAP,
     SDL_SANDBOX_MACOS,
-    SDL_SANDBOX_LOMIRI
+    SDL_SANDBOX_LOMIRI      /**< Available since SDL 3.6.0 */
 } SDL_Sandbox;
 
 /**
