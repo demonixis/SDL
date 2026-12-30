@@ -345,12 +345,6 @@ static void D3D11_ReleaseAll(SDL_Renderer *renderer)
     if (data) {
         int i;
 
-        // Make sure the swap chain is fully released
-        if (data->d3dContext) {
-            ID3D11DeviceContext_ClearState(data->d3dContext);
-            ID3D11DeviceContext_Flush(data->d3dContext);
-        }
-
         SAFE_RELEASE(data->vertexShaderConstants);
         SAFE_RELEASE(data->clippedRasterizer);
         SAFE_RELEASE(data->mainRasterizer);
@@ -379,6 +373,12 @@ static void D3D11_ReleaseAll(SDL_Renderer *renderer)
         SAFE_RELEASE(data->inputLayout);
         SAFE_RELEASE(data->mainRenderTargetView);
         SAFE_RELEASE(data->swapChain);
+
+        // Make sure the swap chain is fully released, destruction is deferred until the context is flushed
+        if (data->d3dContext) {
+            ID3D11DeviceContext_ClearState(data->d3dContext);
+            ID3D11DeviceContext_Flush(data->d3dContext);
+        }
 
         SAFE_RELEASE(data->d3dContext);
         SAFE_RELEASE(data->d3dDevice);
@@ -983,10 +983,9 @@ static void D3D11_UpdatePresentFlags(SDL_Renderer *renderer)
 {
     D3D11_RenderData *data = (D3D11_RenderData *)renderer->internal;
 
-    if (data->syncInterval > 0) {
-        data->presentFlags = 0;
-    } else {
-        data->presentFlags = DXGI_PRESENT_DO_NOT_WAIT;
+    data->presentFlags = 0;
+
+    if (data->syncInterval == 0) {
 #ifdef HAVE_DXGI1_5_H
         // Present tearing requires sync interval 0, a swap chain flag, and not in exclusive fullscreen mode.
         if ((data->swapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
@@ -3134,7 +3133,7 @@ static bool D3D11_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL
 
     data->swapChainFlags = 0;
     data->syncInterval = 0;
-    data->presentFlags = DXGI_PRESENT_DO_NOT_WAIT;
+    data->presentFlags = 0;
 
     /* HACK: make sure the SDL_Renderer references the SDL_Window data now, in
      * order to give init functions access to the underlying window handle:
