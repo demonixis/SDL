@@ -2004,8 +2004,20 @@ static int SDLCALL surface_testBlitBitmap(void *arg)
         SDL_PIXELFORMAT_INDEX4LSB,
         SDL_PIXELFORMAT_INDEX4MSB
     };
+    const struct
+    {
+        const char *name;
+        SDL_BlendMode blend;
+        Uint8 alpha;
+        bool colorkey;
+        Uint32 expected;
+    } modes[] = {
+        { "copy", SDL_BLENDMODE_NONE, 0xFF, false, 0xFFFFFFFF },
+        { "blend alpha mod", SDL_BLENDMODE_BLEND, 0x80, false, 0x80808080 },
+        { "blend alpha mod colorkey", SDL_BLENDMODE_BLEND, 0x80, true, 0x80808080 }
+    };
     Uint8 pixel;
-    int i, j;
+    int i, j, k;
     bool result;
     SDL_Surface *dst = SDL_CreateSurface(1, 1, SDL_PIXELFORMAT_ARGB8888);
     SDL_Color colors[] = {
@@ -2013,7 +2025,7 @@ static int SDLCALL surface_testBlitBitmap(void *arg)
         { 0xFF, 0xFF, 0xFF, 0xFF }
     };
     SDL_Palette *palette;
-    Uint32 value, expected = 0xFFFFFFFF;
+    Uint32 value;
 
     palette = SDL_CreatePalette(SDL_arraysize(colors));
     SDLTest_AssertCheck(palette != NULL, "SDL_CreatePalette() != NULL, result = %p", palette);
@@ -2048,11 +2060,16 @@ static int SDLCALL surface_testBlitBitmap(void *arg)
             SDL_Rect rect = { j, 0, 1, 1 };
             SDL_Surface *src = SDL_CreateSurfaceFrom(width, 1, format, &pixel, 1);
             SDL_SetSurfacePalette(src, palette);
-            *(Uint32 *)dst->pixels = 0;
-            result = SDL_BlitSurface(src, &rect, dst, NULL);
-            SDLTest_AssertCheck(result, "SDL_BlitSurface(%s pixel %d), result = %s", SDL_GetPixelFormatName(format), j, result ? "true" : "false");
-            value = *(Uint32 *)dst->pixels;
-            SDLTest_AssertCheck(value == expected, "Expected value == 0x%" SDL_PRIx32 ", actually = 0x%" SDL_PRIx32, expected, value);
+            for (k = 0; k < SDL_arraysize(modes); ++k) {
+                SDL_SetSurfaceBlendMode(src, modes[k].blend);
+                SDL_SetSurfaceAlphaMod(src, modes[k].alpha);
+                SDL_SetSurfaceColorKey(src, modes[k].colorkey, 0);
+                *(Uint32 *)dst->pixels = 0;
+                result = SDL_BlitSurface(src, &rect, dst, NULL);
+                SDLTest_AssertCheck(result, "SDL_BlitSurface(%s pixel %d, %s), result = %s", SDL_GetPixelFormatName(format), j, modes[k].name, result ? "true" : "false");
+                value = *(Uint32 *)dst->pixels;
+                SDLTest_AssertCheck(value == modes[k].expected, "Expected value == 0x%" SDL_PRIx32 ", actually = 0x%" SDL_PRIx32, modes[k].expected, value);
+            }
             SDL_DestroySurface(src);
 
             if (SDL_PIXELORDER(format) == SDL_BITMAPORDER_1234) {
@@ -2879,6 +2896,54 @@ static int SDLCALL surface_test16BitTo32Bit(void *arg)
     return TEST_COMPLETED;
 }
 
+static int SDLCALL surface_testYUVColorspaceConversion(void *arg)
+{
+    SDL_Colorspace colorspaces[] = {
+        SDL_COLORSPACE_BT601_LIMITED, SDL_COLORSPACE_BT709_LIMITED, SDL_COLORSPACE_JPEG
+    };
+    SDL_PixelFormat formats[] = {
+        SDL_PIXELFORMAT_YUY2, SDL_PIXELFORMAT_IYUV, SDL_PIXELFORMAT_NV12
+    };
+    SDL_Surface *rgb, *yuy2, *yuv, *expected, *actual;
+    SDL_Colorspace colorspace;
+    SDL_PixelFormat format;
+    int i, j, ret;
+
+    // Use a solid color so chroma subsampling doesn't affect the result
+    rgb = SDL_CreateSurface(8, 8, SDL_PIXELFORMAT_RGB24);
+    SDLTest_AssertCheck(rgb != NULL, "SDL_CreateSurface()");
+    ret = SDL_FillSurfaceRect(rgb, NULL, SDL_MapSurfaceRGB(rgb, 200, 50, 100));
+    SDLTest_AssertCheck(ret == true, "SDL_FillSurfaceRect()");
+
+    for (i = 0; i < SDL_arraysize(colorspaces); ++i) {
+        colorspace = colorspaces[i];
+
+        yuy2 = SDL_ConvertSurfaceAndColorspace(rgb, SDL_PIXELFORMAT_YUY2, NULL, colorspace, 0);
+        SDLTest_AssertCheck(yuy2 != NULL, "SDL_ConvertSurfaceAndColorspace()");
+        expected = SDL_ConvertSurface(yuy2, SDL_PIXELFORMAT_RGB24);
+        SDLTest_AssertCheck(expected != NULL, "SDL_ConvertSurface()");
+
+        for (j = 0; j < SDL_arraysize(formats); ++j) {
+            format = formats[j];
+
+            SDLTest_Log("Checking conversion from SDL_PIXELFORMAT_YUY2 to %s with colorspace 0x%.8x", SDL_GetPixelFormatName(format), colorspace);
+            yuv = SDL_ConvertSurface(yuy2, format);
+            SDLTest_AssertCheck(yuv != NULL, "SDL_ConvertSurface(), expected: non-NULL, got: %s", yuv ? "non-NULL" : SDL_GetError());
+            SDLTest_AssertCheck(SDL_GetSurfaceColorspace(yuv) == colorspace, "Validate colorspace, expected: 0x%.8x, got: 0x%.8x", colorspace, SDL_GetSurfaceColorspace(yuv));
+            actual = SDL_ConvertSurface(yuv, SDL_PIXELFORMAT_RGB24);
+            ret = SDLTest_CompareSurfaces(actual, expected, 0);
+            SDLTest_AssertCheck(ret == 0, "Validate result from SDLTest_CompareSurfaces, expected: 0, got: %i", ret);
+            SDL_DestroySurface(actual);
+            SDL_DestroySurface(yuv);
+        }
+        SDL_DestroySurface(expected);
+        SDL_DestroySurface(yuy2);
+    }
+    SDL_DestroySurface(rgb);
+
+    return TEST_COMPLETED;
+}
+
 
 /* ================= Test References ================== */
 
@@ -3023,6 +3088,10 @@ static const SDLTest_TestCaseReference surfaceTest16BitTo32Bit = {
     surface_test16BitTo32Bit, "surface_test16BitTo32Bit", "Test conversion from 16-bit to 32-bit pixels.", TEST_ENABLED
 };
 
+static const SDLTest_TestCaseReference surfaceTestYUVColorspaceConversion = {
+    surface_testYUVColorspaceConversion, "surface_testYUVColorspaceConversion", "Test that converting between YUV formats preserves the colorspace.", TEST_ENABLED
+};
+
 /* Sequence of Surface test cases */
 static const SDLTest_TestCaseReference *surfaceTests[] = {
     &surfaceTestInvalidFormat,
@@ -3060,6 +3129,7 @@ static const SDLTest_TestCaseReference *surfaceTests[] = {
     &surfaceTestPremultiplyAlpha,
     &surfaceTestScale,
     &surfaceTest16BitTo32Bit,
+    &surfaceTestYUVColorspaceConversion,
     NULL
 };
 
