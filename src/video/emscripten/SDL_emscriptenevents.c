@@ -342,6 +342,21 @@ static EM_BOOL Emscripten_HandleWheel(int eventType, const EmscriptenWheelEvent 
         break;
     }
 
+    if (wheelEvent->mouse.ctrlKey && SDL_EventEnabled(SDL_EVENT_PINCH_UPDATE)) {
+        // Browsers emit "wheel" event with "ctrlKey" flag active when the user does a pinch gesture.
+
+        // makes touch and wheel zoom events match better
+        double scale = SDL_sqrt(deltaY > 0 ? deltaY : -deltaY); 
+        if (deltaY < 0) { scale *= -1.0; }
+        scale = SDL_pow(0.885, scale);
+
+        // We send all events as web target doesn't accumulate scale value like desktop targets.
+        SDL_SendPinch(SDL_EVENT_PINCH_BEGIN, 0, window_data->window, 0.0f, -1.0f, -1.0f, -1.0f, -1.0f);
+        SDL_SendPinch(SDL_EVENT_PINCH_UPDATE, 0, window_data->window, (float)scale, -1.0f, -1.0f, -1.0f, -1.0f);
+        SDL_SendPinch(SDL_EVENT_PINCH_END, 0, window_data->window, 0.0f, -1.0f, -1.0f, -1.0f, -1.0f);
+        return true;
+    }
+
     SDL_SendMouseWheel(0, window_data->window, SDL_DEFAULT_MOUSE_ID, deltaX, -deltaY, SDL_MOUSEWHEEL_NORMAL);
     return SDL_EventEnabled(SDL_EVENT_MOUSE_WHEEL);
 }
@@ -475,6 +490,98 @@ static EM_BOOL Emscripten_HandleKeyPress(int eventType, const EmscriptenKeyboard
     return EM_FALSE;
 }
 
+static void Emscripten_UnlockOrientation(void)
+{
+    const bool had_screen_orientation_unlock = MAIN_THREAD_EM_ASM_INT({
+        if (!screen?.orientation?.unlock) {
+            return 0;  // not supported on this browser.
+        }
+        screen.orientation.unlock();
+        return 1;  // we don't care if it worked, we care if the API existed.
+    }) != 0;
+
+    if (!had_screen_orientation_unlock) {
+        emscripten_unlock_orientation();  // probably will work with older APIs Emscripten currently supports.
+    }
+}
+
+static void Emscripten_LockOrientation(void)
+{
+    const char *consthint = SDL_GetHint(SDL_HINT_ORIENTATIONS);
+    if (!consthint) {
+        return;  // nothing to do.
+    }
+
+    char *hint = SDL_strdup(consthint);  // need to be non-const for SDL_strtok_r to modify.
+    if (!hint) {
+        return;   // oh well.
+    }
+
+    int allowed_orientations = 0;
+    char *saveptr = NULL;
+    for (char *tok = SDL_strtok_r(hint, " ", &saveptr); tok != NULL; tok = SDL_strtok_r(NULL, " ", &saveptr)) {
+        if (SDL_strcmp(tok, "LandscapeLeft") == 0) {
+            allowed_orientations |= EMSCRIPTEN_ORIENTATION_LANDSCAPE_PRIMARY;
+        } else if (SDL_strcmp(tok, "LandscapeRight") == 0) {
+            allowed_orientations |= EMSCRIPTEN_ORIENTATION_LANDSCAPE_SECONDARY;
+        } else if (SDL_strcmp(tok, "Portrait") == 0) {
+            allowed_orientations |= EMSCRIPTEN_ORIENTATION_PORTRAIT_PRIMARY;
+        } else if (SDL_strcmp(tok, "PortraitUpsideDown") == 0) {
+            allowed_orientations |= EMSCRIPTEN_ORIENTATION_PORTRAIT_SECONDARY;
+        }
+    }
+
+    SDL_free(hint);
+
+    if (allowed_orientations) {
+        // !!! FIXME: Emscripten doesn't offer screen.orientation.lock yet:
+        // !!! FIXME: https://github.com/emscripten-core/emscripten/issues/18693
+        //#define EMSCRIPTEN_ORIENTATION_PORTRAIT_PRIMARY    1
+        //#define EMSCRIPTEN_ORIENTATION_PORTRAIT_SECONDARY  2
+        //#define EMSCRIPTEN_ORIENTATION_LANDSCAPE_PRIMARY   4
+        //#define EMSCRIPTEN_ORIENTATION_LANDSCAPE_SECONDARY 8
+        const bool had_screen_orientation_lock = MAIN_THREAD_EM_ASM_INT({
+            if (!screen?.orientation?.lock) {
+                return 0;  // not supported on this browser.
+            }
+
+            const allowed_orientations = $0;
+            let orientation = 'any';
+            switch (allowed_orientations) {
+                case 1: orientation = 'portrait-primary'; break;
+                case 2: orientation = 'portrait-secondary'; break;
+                case 3: orientation = 'portrait'; break;
+                case 4: orientation = 'landscape-primary'; break;
+                case 8: orientation = 'landscape-secondary'; break;
+                case 12: orientation = 'landscape'; break;
+                default: break;
+            }
+
+            screen.orientation.lock(orientation);
+            return 1;  // we don't care if it worked, we care if the API existed.
+        }, allowed_orientations) != 0;
+
+        if (!had_screen_orientation_lock) {
+            emscripten_lock_orientation(allowed_orientations);  // probably will work with older APIs Emscripten currently supports.
+        }
+    }
+}
+
+static void SDLCALL Emscripten_OrientationsHintChanged(void *userdata, const char *name, const char *oldValue, const char *hint)
+{
+    // Skip the initial callback when the hint callback is added
+    if (oldValue == hint) {
+        return;
+    }
+
+    // The orientation can only be locked while fullscreen, otherwise it's applied when entering fullscreen
+    EmscriptenFullscreenChangeEvent fsevent;
+    if (emscripten_get_fullscreen_status(&fsevent) == EMSCRIPTEN_RESULT_SUCCESS && fsevent.isFullscreen) {
+        Emscripten_UnlockOrientation();
+        Emscripten_LockOrientation();
+    }
+}
+
 static EM_BOOL Emscripten_HandleFullscreenChange(int eventType, const EmscriptenFullscreenChangeEvent *fullscreenChangeEvent, void *userData)
 {
     SDL_WindowData *window_data = userData;
@@ -489,6 +596,25 @@ static EM_BOOL Emscripten_HandleFullscreenChange(int eventType, const Emscripten
     }
 
     SDL_UpdateFullscreenMode(window_data->window, fullscreenChangeEvent->isFullscreen, false);
+
+    // if there was a fullscreen change request while we were still animating over to the new state, fire it now that we're officially idle again.
+    bool settled = true;
+    if (window_data->queued_fullscreen_request != -1) {  // -1==nothing pending.
+        const bool want_fullscreen = (window_data->queued_fullscreen_request != 0);
+        window_data->queued_fullscreen_request = -1;
+        if (want_fullscreen != fullscreenChangeEvent->isFullscreen) {  // if we aren't already there...
+            SDL_SetWindowFullscreen(window_data->window, want_fullscreen);
+            settled = false;
+        }
+    }
+
+    if (settled) {   // not changing fullscreen mode again right now? Set up orientation locks.
+        Emscripten_UnlockOrientation();
+        if (fullscreenChangeEvent->isFullscreen) {
+            Emscripten_LockOrientation();
+        }
+
+    }
 
     return 0;
 }
@@ -1122,16 +1248,10 @@ static void Emscripten_unset_global_mouseup_callback(SDL_VideoDevice *device)
     });
 }
 
-// IF YOU CHANGE THIS STRUCTURE, YOU NEED TO UPDATE THE JAVASCRIPT THAT FILLS IT IN: makeDropEventCStruct, below.
-typedef struct Emscripten_DropEvent
+EMSCRIPTEN_KEEPALIVE void Emscripten_SendDragEvent(SDL_WindowData *window_data, float x, float y)
 {
-    int x;
-    int y;
-} Emscripten_DropEvent;
-
-EMSCRIPTEN_KEEPALIVE void Emscripten_SendDragEvent(SDL_WindowData *window_data, const Emscripten_DropEvent *event)
-{
-    SDL_SendDropPosition(window_data->window, event->x, event->y);
+    SDL_Window *window = window_data->window;
+    SDL_SendDropPosition(window, x * window->w, y * window->h);
 }
 
 EMSCRIPTEN_KEEPALIVE void Emscripten_SendDragCompleteEvent(SDL_WindowData *window_data)
@@ -1149,130 +1269,226 @@ EMSCRIPTEN_KEEPALIVE void Emscripten_SendDragFileEvent(SDL_WindowData *window_da
     SDL_SendDropFile(window_data->window, NULL, filename);
 }
 
-EM_JS_DEPS(dragndrop, "$writeArrayToMemory");
+EM_JS_DEPS(dragndrop, "$stringToNewUTF8");
 
 static void Emscripten_set_drag_event_callbacks(SDL_WindowData *data)
 {
     MAIN_THREAD_EM_ASM({
-        var target = document.querySelector(UTF8ToString($1));
-        if (target) {
-            var data = $0;
-            var SDL3 = Module['SDL3'];
-
-            var makeDropEventCStruct = function(event) {
-                var ptr = 0;
-                ptr = _SDL_malloc($2);
-                if (ptr != 0) {
-                    var idx = ptr >> 2;
-                    var rect = target.getBoundingClientRect();
-                    HEAP32[idx++] = event.clientX - rect.left;
-                    HEAP32[idx++] = event.clientY - rect.top;
-                }
-                return ptr;
-            };
-
-            SDL3.eventHandlerDropDragover = function(event) {
-                event.preventDefault();
-                var d = makeDropEventCStruct(event); if (d != 0) { _Emscripten_SendDragEvent(data, d); _SDL_free(d); }
-            };
-            target.addEventListener("dragover", SDL3.eventHandlerDropDragover);
-
-            SDL3.drop_count = 0;
-
-            // FS.* functions throw exceptions when there are errors (such as the temp dir already existing),
-            //  but we ignore all of these in a catch handler; you just won't get the drop event if there's a problem.
-            try { FS.mkdir("/tmp/filedrop"); } catch (e) {}
-
-            SDL3.eventHandlerDropDrop = function(event) {
-                event.preventDefault();
-                if (event.dataTransfer.types.includes("text/plain")) {
-                    let plain_text = stringToNewUTF8(event.dataTransfer.getData("text/plain"));
-                    _Emscripten_SendDragTextEvent(data, plain_text);
-                    _Emscripten_force_free(plain_text);
-                } else if (event.dataTransfer.types.includes("Files")) {
-                    let files_read = 0;
-                    const files_to_read = event.dataTransfer.files.length;
-                    for (let i = 0; i < files_to_read; i++) {
-                        const file = event.dataTransfer.files.item(i);
-                        const file_reader = new FileReader();
-                        file_reader.readAsArrayBuffer(file);
-                        file_reader.onload = function(event) {
-                            const fs_dropdir = `/tmp/filedrop/${SDL3.drop_count}`;
-                            SDL3.drop_count += 1;
-
-                            const fs_filepath = `${fs_dropdir}/${file.name}`;
-                            const c_fs_filepath = stringToNewUTF8(fs_filepath);
-                            const contents_array8 = new Uint8Array(event.target.result);
-
-                            try {
-                                FS.mkdir(fs_dropdir);
-                                var stream = FS.open(fs_filepath, "w");
-                                FS.write(stream, contents_array8, 0, contents_array8.length, 0);
-                                FS.close(stream);
-                                _Emscripten_SendDragFileEvent(data, c_fs_filepath);
-                            } catch (e) {
-                                // if this threw an exception at any point, we skip this drop event. Sorry!
-                            }
-                            _Emscripten_force_free(c_fs_filepath);
-                            onFileRead();
-                        };
-                        file_reader.onerror = function(event) {
-                            // Handle when error occurs to ensure that the drag event can still complete
-                            onFileRead();
-                        };
-                    }
-                    function onFileRead() {
-                        ++files_read;
-                        if (files_read === files_to_read) {
-                            _Emscripten_SendDragCompleteEvent(data);
-                        }
-                    }
-                }
-                _Emscripten_SendDragCompleteEvent(data);
-            };
-            target.addEventListener("drop", SDL3.eventHandlerDropDrop);
-
-            SDL3.eventHandlerDropDragend = function(event) {
-                event.preventDefault();
-                _Emscripten_SendDragCompleteEvent(data);
-            };
-            target.addEventListener("dragend", SDL3.eventHandlerDropDragend);
-            target.addEventListener("dragleave", SDL3.eventHandlerDropDragend);
+        const target = document.querySelector(UTF8ToString($1));
+        if (!target) {
+            return;
         }
-    }, data, data->canvas_id, sizeof (Emscripten_DropEvent));
+
+        const SDL3 = Module['SDL3'];
+        const drops = SDL3.drops || (SDL3.drops = { windows: new Map(), next: 0 });
+        const root = "/tmp/filedrop";
+        const paths = [];
+        const queue = [];
+        let data = SDL3.JSVarToCPtr($0);
+        let dragging = false;
+        let dispatching = false;
+        let reader = null;
+
+        function sendString(send, value) {
+            const ptr = SDL3.JSVarToCPtr(stringToNewUTF8(value));
+            if (ptr) {
+                try {
+                    send(data, ptr);
+                } finally {
+                    _Emscripten_force_free(ptr);
+                }
+            }
+        }
+
+        function stat(path) {
+            try { return FS.lstat(path); } catch (e) { return null; }
+        }
+
+        // The application can move or replace a dropped file before destroying the window.
+        function removePath(path, ino) {
+            try {
+                const info = FS.lstat(path);
+                if (info.ino === ino) {
+                    if (FS.isDir(info.mode)) {
+                        FS.rmdir(path);
+                    } else {
+                        FS.unlink(path);
+                    }
+                }
+            } catch (e) {} // Already gone, or the directory contains other files.
+        }
+
+        function saveFile(name, buffer) {
+            if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0")) {
+                return;
+            }
+
+            let path;
+            try {
+                const info = stat(root);
+                if (!info) {
+                    FS.mkdir(root);
+                    drops.root = FS.lstat(root).ino;
+                } else if (!FS.isDir(info.mode)) {
+                    return;
+                }
+
+                // Give each file its own directory, even when several have the same name.
+                let dir;
+                do {
+                    dir = root + "/" + drops.next++;
+                } while (stat(dir));
+                FS.mkdir(dir);
+                paths.push([dir, FS.lstat(dir).ino]);
+
+                path = dir + "/" + name;
+                const stream = FS.open(path, "w");
+                try {
+                    paths.push([path, FS.lstat(path).ino]);
+                    const bytes = new Uint8Array(buffer);
+                    if (FS.write(stream, bytes, 0, bytes.length, 0) !== bytes.length) {
+                        return;
+                    }
+                } finally {
+                    FS.close(stream);
+                }
+            } catch (e) {
+                return; // Skip this file if the filesystem is unavailable or the write failed.
+            }
+            sendString(_Emscripten_SendDragFileEvent, path);
+        }
+
+        // Serialize reads and subsequent drag events so each drop completes in FileList order.
+        function dispatch() {
+            if (dispatching) {
+                return;
+            }
+            dispatching = true;
+            try {
+                while (data && !reader && queue.length) {
+                    queue.shift()();
+                }
+            } finally {
+                dispatching = false;
+                // Let a throwing event watcher unwind before continuing the queue.
+                if (data && !reader && queue.length) {
+                    queueMicrotask(dispatch);
+                }
+            }
+        }
+
+        function readFile(file) {
+            try {
+                reader = new FileReader();
+                reader.onloadend = function() {
+                    if (!data) {
+                        return;
+                    }
+                    try {
+                        if (reader.result) {
+                            saveFile(file.name, reader.result);
+                        }
+                    } finally {
+                        reader = null;
+                        // Finish unwinding this callback before the next event can throw.
+                        queueMicrotask(dispatch);
+                    }
+                };
+                reader.readAsArrayBuffer(file);
+            } catch (e) {
+                reader = null;
+            }
+        }
+
+        function queuePosition(event) {
+            const rect = target.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+                const x = (event.clientX - rect.left) / rect.width;
+                const y = (event.clientY - rect.top) / rect.height;
+                queue.push(() => _Emscripten_SendDragEvent(data, x, y));
+            }
+        }
+
+        function dragover(event) {
+            event.preventDefault();
+            dragging = true;
+            queuePosition(event);
+            dispatch();
+        }
+
+        function complete() {
+            _Emscripten_SendDragCompleteEvent(data);
+        }
+
+        function drop(event) {
+            event.preventDefault();
+            if (!dragging) {
+                queuePosition(event);
+            }
+            dragging = false;
+            // DataTransfer is only readable during the drop event.
+            const transfer = event.dataTransfer;
+            if (transfer && transfer.types.includes("text/plain")) {
+                const text = transfer.getData("text/plain");
+                queue.push(() => sendString(_Emscripten_SendDragTextEvent, text));
+            } else if (transfer && transfer.files) {
+                for (const file of transfer.files) {
+                    queue.push(() => readFile(file));
+                }
+            }
+            queue.push(complete);
+            dispatch();
+        }
+
+        function dragend(event) {
+            event.preventDefault();
+            if (dragging) {
+                dragging = false;
+                queue.push(complete);
+                dispatch();
+            }
+        }
+
+        target.addEventListener("dragover", dragover);
+        target.addEventListener("drop", drop);
+        target.addEventListener("dragend", dragend);
+        target.addEventListener("dragleave", dragend);
+
+        // Keep the original target even if the canvas is detached or replaced.
+        drops.windows.set(data, function() {
+            drops.windows.delete(data);
+            data = null;
+            target.removeEventListener("dragover", dragover);
+            target.removeEventListener("drop", drop);
+            target.removeEventListener("dragend", dragend);
+            target.removeEventListener("dragleave", dragend);
+            queue.length = 0;
+            if (reader) {
+                reader.onloadend = null;
+                reader.abort();
+            }
+            while (paths.length) {
+                removePath(...paths.pop());
+            }
+            if (!drops.windows.size) {
+                if (drops.root !== undefined) {
+                    removePath(root, drops.root);
+                }
+                delete SDL3.drops;
+            }
+        });
+    }, data, data->canvas_id);
 }
 
 static void Emscripten_unset_drag_event_callbacks(SDL_WindowData *data)
 {
     MAIN_THREAD_EM_ASM({
-        var target = document.querySelector(UTF8ToString($0));
-        if (target) {
-            var SDL3 = Module['SDL3'];
-            target.removeEventListener("dragleave", SDL3.eventHandlerDropDragend);
-            target.removeEventListener("dragend", SDL3.eventHandlerDropDragend);
-            target.removeEventListener("drop", SDL3.eventHandlerDropDrop);
-            SDL3.drop_count = undefined;
-
-            function recursive_remove(dirpath) {
-                FS.readdir(dirpath).forEach((filename) => {
-                    const p = `${dirpath}/${filename}`;
-                    const p_s = FS.stat(p);
-                    if (FS.isFile(p_s.mode)) {
-                        FS.unlink(p);
-                    } else if (FS.isDir(p)) {
-                        recursive_remove(p);
-                    }
-                });
-                FS.rmdir(dirpath);
-            }("/tmp/filedrop");
-
-            FS.rmdir("/tmp/filedrop");
-            target.removeEventListener("dragover", SDL3.eventHandlerDropDragover);
-            SDL3.eventHandlerDropDragover = undefined;
-            SDL3.eventHandlerDropDrop = undefined;
-            SDL3.eventHandlerDropDragend = undefined;
+        const SDL3 = Module['SDL3'];
+        const unset = SDL3.drops && SDL3.drops.windows.get(SDL3.JSVarToCPtr($0));
+        if (unset) {
+            unset();
         }
-    }, data->canvas_id);
+    }, data);
 }
 
 static const char *Emscripten_GetKeyboardTargetElement(const char *target)
@@ -1301,6 +1517,8 @@ void Emscripten_RegisterGlobalEventHandlers(SDL_VideoDevice *device)
 
     emscripten_set_fullscreenchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, device, 0, Emscripten_HandleFullscreenChangeGlobal);
 
+    SDL_AddHintCallback(SDL_HINT_ORIENTATIONS, Emscripten_OrientationsHintChanged, NULL);
+
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleResizeGlobal);
 }
 
@@ -1314,6 +1532,8 @@ void Emscripten_UnregisterGlobalEventHandlers(SDL_VideoDevice *device)
     emscripten_set_pointerlockchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, NULL, 0, NULL);
 
     emscripten_set_fullscreenchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, NULL, 0, NULL);
+
+    SDL_RemoveHintCallback(SDL_HINT_ORIENTATIONS, Emscripten_OrientationsHintChanged, NULL);
 
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL);
 }
